@@ -1,0 +1,32 @@
+# third-party reference sources, not part of this project
+/mlcolvar/
+/plumed4dev/
+
+# internal local-agent working notes
+/CLAUDE.md
+/.commit_drafts/
+
+# python
+__pycache__/
+*.pyc
+
+# test run artifacts
+/tests/_out/
+
+# experiment run artifacts (keep RESULTS.md, scripts and small json evidence)
+/experiments/**/*.log
+/experiments/**/pids.txt
+/experiments/**/*.npy
+/experiments/**/*.chk
+/experiments/**/COLVAR
+/experiments/**/bck.*
+/experiments/**/colvar.dat
+/experiments/**/frames.xyz
+/experiments/**/bias_versions.jsonl
+/experiments/**/sidecar_sync.jsonl
+/experiments/**/state.json
+/experiments/**/config.resolved.yaml
+/experiments/**/sidecar/
+/experiments/**/plumed/
+/experiments/**/diag_plumed/
+/experiments/**/ala2_*/
