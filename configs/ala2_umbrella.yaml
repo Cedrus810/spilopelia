@@ -1,0 +1,22 @@
+# ala2 2D phi/psi umbrella sampling (Phase 1 completion example, OpenMM_ES_Plan_v0.3.md §10).
+# Declare CVs and the bias; no TorchScript. Run: examples/ala2_phi_psi/umbrella.py configs/ala2_umbrella.yaml ...
+# Units: rad, kJ/mol/rad^2. Atom shortcuts "phi:R"/"psi:R" use the 0-based residue index (ALA = 1 in ala2).
+cvs:
+  - {name: phi, kind: torsion, atoms: "phi:1"}
+  - {name: psi, kind: torsion, atoms: "psi:1"}
+biases:
+  - {name: us, kind: harmonic, cvs: [phi, psi], kappa: [60.0, 60.0], at: [0.0, 0.0]}  # at is set per window
+umbrella:
+  bias: us
+  centers:  # 12 x 12 grid, 30 degree spacing; sigma = sqrt(kT/kappa) = 0.20 rad at 300 K
+    phi: [-3.1416, -2.618, -2.0944, -1.5708, -1.0472, -0.5236, 0.0, 0.5236, 1.0472, 1.5708, 2.0944, 2.618]
+    psi: [-3.1416, -2.618, -2.0944, -1.5708, -1.0472, -0.5236, 0.0, 0.5236, 1.0472, 1.5708, 2.0944, 2.618]
+run:
+  steps: 500000            # per window (1 ns at 2 fs)
+  segment_steps: 500       # CV readout / commit / bookkeeping interval
+  checkpoint_every: 20     # segments
+  precision: mixed
+  cuda_graphs: true
+  temperature_K: 300.0
+  timestep_ps: 0.002
+  friction_per_ps: 1.0

@@ -1,0 +1,23 @@
+# ala2 2D phi/psi well-tempered MetaD on path B (Phase 3, OpenMM_ES_Plan_v0.3.md §10; contract docs/physics_contract.md §5).
+# PLUMED equivalent:  METAD ARG=phi,psi SIGMA=0.35,0.35 HEIGHT=1.2 PACE=500 BIASFACTOR=6 TEMP=300
+#                           GRID_MIN=-pi,-pi GRID_MAX=pi,pi GRID_BIN=100,100
+# pace must equal run.segment_steps * sidecar.update_stride (hills are deposited at update boundaries).
+cvs:
+  - {name: phi, kind: torsion, atoms: "phi:1"}
+  - {name: psi, kind: torsion, atoms: "psi:1"}
+biases:
+  - {name: mtd, kind: metad, cvs: [phi, psi], sigma: [0.35, 0.35], height: 1.2, pace: 500, biasfactor: 6.0,
+     temperature: 300.0, grid_min: ["-pi", "-pi"], grid_max: ["pi", "pi"], grid_bin: [100, 100]}
+sidecar:
+  method: metad
+  update_stride: 1
+run:
+  steps: 5000000           # 10 ns at 2 fs
+  segment_steps: 500       # = pace / update_stride
+  checkpoint_every: 100    # segments
+  mode: strict             # strict | async
+  precision: mixed
+  cuda_graphs: true
+  temperature_K: 300.0
+  timestep_ps: 0.002
+  friction_per_ps: 1.0
