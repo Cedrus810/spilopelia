@@ -8,15 +8,23 @@ JSON). Checks:
   2. strict with the Sidecar slow (injected delay), paused (SIGSTOP 2 s) and crashed (exits while processing a sample;
      relaunched, resynced from its checkpoint) == L bitwise, and its sample/result/commit logs == those of 1;
   3. MD crash after its checkpoint + resume with a fresh System/Context/runner == L bitwise, Sidecar logs == 1;
-  4. async with a slow Sidecar: the MD never waits at boundaries (only READY / start / final checkpoint); lagged
-     commits record produced_at_step < activation step; colvar versions follow the version file; no sample lost;
-     async with the Sidecar killed and no relaunch: the MD finishes, keeps the unacknowledged messages in state.json;
+  4. async with a slow Sidecar: the MD never waits at boundaries (only READY / start / final checkpoint, and a
+     checkpoint when backpressure applies); lagged commits record produced_at_step < activation step; colvar versions
+     follow the version file; no sample lost;
+     async with the Sidecar killed and no relaunch (decision D4): the MD stops at the next checkpoint with the
+     unacknowledged messages in state.json (SidecarError); the same command resumes, a new Sidecar receives every
+     sample exactly once;
   5. strict with update_stride 4 and a slow analysis lane: RESULT waits stay below D / 2 (D = injected delay); basis
      as in tests/protocol: a waited-out delay would show up as >= D;
   6. a start step that is not a multiple of n (Context stepped 30 steps first) and a short last segment: strict ==
      L bitwise (update boundaries are counted in segments, not by step % n);
   7. async, MD crash with unacknowledged messages in state.json, resume, and a Sidecar crash + relaunch after the
-     resume: every sample reaches the Sidecar exactly once, in order.
+     resume: every sample reaches the Sidecar exactly once, in order;
+  8. backpressure (protocol §5, decision D4): async, checkpoint every segment, Sidecar paused (SIGSTOP) from step 100.
+     With K = 1 the MD waits at a checkpoint (BACKPRESSURE) and its pending buffer never exceeds the derived bound
+     (K + 1)(2c + 1) + 2 = 8 messages; every sample reaches the Sidecar exactly once. Negative control K = null (no
+     bound, Sidecar resumed only at the last boundary): the buffer exceeds the bound, so the check has power.
+     The bound is exact arithmetic on message counts (protocol §5), not a tolerance.
 """
 import json
 import os
@@ -192,13 +200,16 @@ def test_async_lagged(ala2, ref):
         for g, v in us.scheduled_values(x["produced_at_step"]).items():
             assert x["parameters"][g] == v
     waits = _sync(d)
-    kinds = sorted({w["what"] for w in waits})
+    kinds = [w["what"] for w in waits]
+    bp = [w["step"] for w in waits if w["what"] == "BACKPRESSURE"]
     n_samples = sum(1 for _ in open(os.path.join(d, "sidecar", "samples.jsonl")))
-    print(f"  async: {len(recs)} versions, (activated, produced) {lags}; MD waits only at {kinds} "
-          f"({len(waits)} waits); samples received {n_samples} = colvar rows {len(rows)}")
-    assert kinds == ["CHECKPOINT_DONE", "READY", "RESULT"] and len(waits) == 3 and n_samples == len(rows)
+    print(f"  async: {len(recs)} versions, (activated, produced) {lags}; MD waits at {kinds} "
+          f"(backpressure at checkpoints {bp}); samples received {n_samples} = colvar rows {len(rows)}")
+    assert sorted(set(kinds) - {"BACKPRESSURE"}) == ["CHECKPOINT_DONE", "READY", "RESULT"] \
+        and len(waits) == 3 + len(bp) and set(bp) <= {300} and n_samples == len(rows)  # 150: first ckpt; 400: final
 
-    # sidecar killed for good (no relaunch): the MD keeps integrating and keeps the messages
+    # sidecar killed for good (no relaunch): the MD stops at its next checkpoint (D4) with the messages kept
+    from om_sampling.runtime.sidecar_client import SidecarError
     d2 = _outdir("A_dead")
     bias, ctx = _setup(ala2, cfg)
 
@@ -209,16 +220,28 @@ def test_async_lagged(ala2, ref):
             super()._boundary(step)
 
     k = K(ctx, bias, N, d2, run_id="A", mode="async", checkpoint_every=3, config=cfg, max_relaunches=0)
-    k.run(TOTAL)
+    with pytest.raises(SidecarError, match="gone"):
+        k.run(TOTAL)
     st = json.load(open(os.path.join(d2, "state.json")))
     pend = st["sidecar"]["pending"]
     rows2 = np.loadtxt(os.path.join(d2, "colvar.dat"), comments="#")
-    print(f"  async, sidecar killed at 150, max_relaunches 0: MD reached step {st['step']} ({len(rows2)} colvar rows), "
-          f"gone={k.client.gone}, last sidecar checkpoint {st['sidecar']['ckpt_step']}, {len(pend)} pending messages "
-          f"kept (steps {pend[0]['step']}..{pend[-1]['step']})")
-    assert st["step"] == TOTAL and k.client.gone and pend and pend[-1]["step"] == TOTAL
+    print(f"  async, sidecar killed at 150, max_relaunches 0: MD stopped at checkpoint {st['step']} "
+          f"({len(rows2)} colvar rows), gone={k.client.gone}, last sidecar checkpoint {st['sidecar']['ckpt_step']}, "
+          f"{len(pend)} pending messages kept (steps {pend[0]['step']}..{pend[-1]['step']})")
+    assert st["step"] == 150 and rows2[-1, 0] == 150 and k.client.gone and pend \
+        and pend[-1]["message"] == "CHECKPOINT" and pend[-1]["step"] == 150
     from om_sampling.sidecar.state_store import default_workdir, remove_workdir
-    remove_workdir(default_workdir(os.path.join(d2, "sidecar")))  # killed: no BYE cleanup
+    remove_workdir(default_workdir(os.path.join(d2, "sidecar")))  # killed: no BYE cleanup (the mirror seeds the logs)
+    del ctx, bias
+    bias, ctx = _setup(ala2, cfg, positions=False)
+    r = SidecarRunner(ctx, bias, N, d2, run_id="A", mode="async", checkpoint_every=3, config=cfg)
+    r.run(TOTAL)  # the same command: resumes at 150, a new Sidecar gets the pending messages
+    st = json.load(open(os.path.join(d2, "state.json")))
+    rows2 = np.loadtxt(os.path.join(d2, "colvar.dat"), comments="#")
+    got = [json.loads(l)["step"] for l in open(os.path.join(d2, "sidecar", "samples.jsonl"))]
+    print(f"  resumed: step {st['step']}, {len(st['sidecar']['pending'])} pending; sidecar samples {got} vs colvar "
+          f"steps {rows2[:, 0].astype(int).tolist()}")
+    assert st["step"] == TOTAL and not st["sidecar"]["pending"] and got == rows2[:, 0].astype(int).tolist()
 
 
 def test_stride_slow_analysis(ala2, ref):
@@ -283,3 +306,63 @@ def test_async_md_crash_pending(ala2, ref):
     print(f"  resumed (pending replayed), sidecar crashed at 300 and was relaunched ({r.client.relaunches}): sidecar "
           f"samples {got} vs colvar steps {rows[:, 0].astype(int).tolist()}; stats count {stats['count']}")
     assert got == rows[:, 0].astype(int).tolist() and stats["count"] == len(rows) and r.client.relaunches == 1
+
+
+def _paused_run(ala2, name, k):
+    """async, checkpoint every segment (c = 1); the Sidecar is SIGSTOPped at boundary 100. With a bound (k not None)
+    it is continued 1 s after the MD starts waiting at a checkpoint; without one, at the last boundary. Returns
+    (outdir, runner, largest pending buffer seen: after each boundary and right after each CHECKPOINT is sent)."""
+    from om_sampling.runtime.openmm_torchforce import SidecarRunner
+    cfg = _cfg(ala2, {"max_lag_checkpoints": k})
+    d = _outdir(name)
+    bias, ctx = _setup(ala2, cfg)
+
+    class B(SidecarRunner):
+        paused, peak = False, 0
+
+        def _cont(self):
+            if self.paused:
+                self.paused = False
+                self.process.signal(signal.SIGCONT)
+
+        def _boundary(self, step):
+            if step == 100:
+                self.process.signal(signal.SIGSTOP)
+                self.paused = True
+            super()._boundary(step)
+            self.peak = max(self.peak, len(self.client.pending))
+            if step == TOTAL:
+                self._cont()
+
+        def _backpressure(self, step):
+            self.peak = max(self.peak, len(self.client.pending))
+            k, q = self.max_lag, self.ckpt_seqs
+            if self.paused and k is not None and len(q) > k and self.client.sc_ckpt[1] < q[-1 - k][1]:
+                threading.Timer(1.0, self._cont).start()  # the MD is about to wait: release the Sidecar later
+            super()._backpressure(step)
+
+    r = B(ctx, bias, N, d, run_id=name, mode="async", checkpoint_every=1, config=cfg)
+    r.run(TOTAL)
+    return d, r, r.peak
+
+
+def test_async_backpressure(ala2, ref):
+    k, c = 1, 1
+    bound = (k + 1) * (2 * c + 1) + 2  # protocol §5: messages per checkpoint interval, K + 1 intervals, fresh start
+    for name, kk in (("A_bp", k), ("A_bp_unbounded", None)):
+        d, r, peak = _paused_run(ala2, name, kk)
+        waits = _sync(d)
+        bp = [w for w in waits if w["what"] == "BACKPRESSURE"]
+        rows = np.loadtxt(os.path.join(d, "colvar.dat"), comments="#")
+        got = [json.loads(l)["step"] for l in open(os.path.join(d, "sidecar", "samples.jsonl"))]
+        recs = [json.loads(l) for l in open(os.path.join(d, "bias_versions.jsonl"))]
+        print(f"  {name} (max_lag_checkpoints {kk}): largest pending buffer {peak} (bound {bound}); backpressure "
+              f"waits {[(w['step'], w['behind'], w['pending'], round(w['wait_s'], 2)) for w in bp]} "
+              f"(step, waited for, pending, s); samples {len(got)} = colvar rows {len(rows)}")
+        assert got == rows[:, 0].astype(int).tolist()  # every sample exactly once, in order
+        assert all(x["produced_at_step"] <= x["step"] for x in recs)
+        if kk is not None:
+            # the wait on the paused Sidecar lasts until the 1 s timer releases it; later waits may be short
+            assert bp and max(w["wait_s"] for w in bp) > 0.5 and peak <= bound
+        else:
+            assert not bp and peak > bound  # negative control: the check would see a missing bound

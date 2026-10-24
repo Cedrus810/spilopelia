@@ -65,9 +65,190 @@ def test_hills_match_plumed(d, biasfactor, wide):
     """wide: sigma 1.2 on a 12-bin grid, so a hill's support (2 * 9 + 1 points) wraps onto itself and PLUMED adds
     some grid points twice; the port must do the same."""
     cfg = _config(biasfactor, d, nbin=(12,), sigma=(1.2,)) if wide else _config(biasfactor, d)
+    cv = _walk(400, d, seed=11 + d)
+    _compare_with_plumed(cfg, cv, [2 * math.pi] * d, f"replay_d{d}_bf{biasfactor}{'_wide' if wide else ''}")
+
+
+# non-periodic grids (docs/design_nonperiodic_tables.md §6 V2): PLUMED keeps nbin + 1 nodes from GRID_MIN to GRID_MAX
+# and clips a hill's support at the grid edges (tools/Grid.cpp:279-283, 78-83); the Sidecar port has these branches
+NP_MIN, NP_MAX, NP_BIN, NP_SIGMA = (0.2, 0.3), (1.4, 1.0), (48, 35), (0.08, 0.06)
+
+
+def _config_np(biasfactor, d):
+    cvs = [{"name": "d1", "kind": "distance", "atoms": [0, 1]}, {"name": "d2", "kind": "distance", "atoms": [2, 3]}][:d]
+    b = {"name": "mtd", "kind": "metad", "cvs": [c["name"] for c in cvs], "sigma": list(NP_SIGMA[:d]), "height": 1.2,
+         "pace": PACE, "grid_min": list(NP_MIN[:d]), "grid_max": list(NP_MAX[:d]), "grid_bin": list(NP_BIN[:d]),
+         "temperature": 300.0}
+    if biasfactor is not None:
+        b["biasfactor"] = biasfactor
+    return config_from_dict({"cvs": cvs, "biases": [b], "sidecar": {"method": "metad"}})
+
+
+def _walk_np(n, d, seed):
+    """Random walk reflected into [GRID_MIN, GRID_MAX] (every sample inside the grid, as PLUMED requires), with steps
+    large enough that many hills sit within one support of an edge."""
+    rng = np.random.default_rng(seed)
+    lo, hi = np.array(NP_MIN[:d]), np.array(NP_MAX[:d])
+    x = np.empty((n, d))
+    x[0] = lo + rng.uniform(0, 1, d) * (hi - lo)
+    for k in range(1, n):
+        y = x[k - 1] + rng.normal(0.0, 0.12, d)
+        y = np.where(y < lo, 2 * lo - y, y)
+        y = np.where(y > hi, 2 * hi - y, y)
+        x[k] = np.clip(y, lo, hi)
+    return x
+
+
+@pytest.mark.parametrize("d,biasfactor", [(1, 8.0), (2, 6.0), (2, None)])
+def test_hills_match_plumed_nonperiodic(d, biasfactor):
+    from om_sampling.sidecar.methods.metad import SUPPORT
+    cfg = _config_np(biasfactor, d)
+    cv = _walk_np(400, d, seed=21 + d)
+    near = [np.mean((cv[:, i] - NP_MIN[i] < SUPPORT * NP_SIGMA[i]) | (NP_MAX[i] - cv[:, i] < SUPPORT * NP_SIGMA[i]))
+            for i in range(d)]
+    print(f"\nnon-periodic d={d}: fraction of samples whose support is clipped by an edge, per axis: "
+          + ", ".join(f"{f:.2f}" for f in near))
+    assert min(near) > 0.05, "the edge clipping must actually be exercised"
+    _compare_with_plumed(cfg, cv, [0.0] * d, f"replay_np_d{d}_bf{biasfactor}")
+
+
+def test_nonperiodic_negative_control():
+    """The non-periodic comparison must detect an axis treated as periodic (support wrapped instead of clipped): the
+    same samples on a grid built with periodic=True change V(s_k) near the edges by far more than the rounding bound."""
+    from om_sampling.sidecar.methods.metad import PlumedGrid
+    d = 1
+    cfg = _config_np(8.0, d)
+    cv = _walk_np(200, d, seed=7)
+    p = cfg.biases[0].parameters
+    m = MetaDMethod(cfg, {})
+    for k in range(len(cv)):
+        m.on_sample({"step": k * PACE, "sim_time_ps": 0.0, "cv": list(cv[k]), "update": True, "initial": k == 0})
+    wrong = PlumedGrid(p["grid_min"], p["grid_max"], p["grid_bin"], [True])
+    for _, _, c, h, _w in m.hills:
+        wrong.add_hill(c, p["sigma"], h)
+    xs = np.linspace(NP_MIN[0], NP_MAX[0] - 1e-9, 97)
+    diff = max(abs(m.grid.get_value([x]) - wrong.get_value([x])) for x in xs)
+    tol_v, _ = rounding_bound(len(m.hills), 1.2, float(np.abs(m.grid.value).max()), d, 8.0)
+    print(f"\n  negative control (periodic axis on a non-periodic CV): max |dV| {diff:.2e} kJ/mol (bound {tol_v:.1e})")
+    assert diff > 100 * tol_v
+
+
+NP_INTERVAL = (0.35, 1.2)
+
+
+def _config_interval(biasfactor, interval=NP_INTERVAL):
+    cfg = _config_np(biasfactor, 1)
+    d = cfg.to_dict()
+    d["biases"][0]["interval"] = list(interval) if interval is not None else None
+    return config_from_dict(d)
+
+
+@pytest.mark.parametrize("biasfactor", [8.0, None])
+def test_interval_matches_plumed(biasfactor):
+    """PLUMED METAD INTERVAL (design N2, §6 V3) on a 1D non-periodic grid: samples inside and outside [lo, hi]; hills
+    whose support crosses a limit update the whole grid (MetaD::getGaussianSupport). Same bounds as above."""
+    from om_sampling.sidecar.methods.metad import SUPPORT
+    cfg = _config_interval(biasfactor)
+    cv = _walk_np(400, 1, seed=31)
+    lo, hi = NP_INTERVAL
+    out = np.mean((cv[:, 0] < lo) | (cv[:, 0] > hi))
+    cross = np.mean((cv[:, 0] + SUPPORT * NP_SIGMA[0] > hi) | (cv[:, 0] - SUPPORT * NP_SIGMA[0] < lo))
+    print(f"\ninterval {NP_INTERVAL}: samples outside {out:.2f}, hills updating the whole grid {cross:.2f}")
+    assert out > 0.05 and cross > out
+    _compare_with_plumed(cfg, cv, [0.0], f"replay_interval_bf{biasfactor}")
+
+
+def test_interval_negative_control():
+    """Without INTERVAL the same hills give a different bias outside [lo, hi] (far beyond the rounding bound), so the
+    INTERVAL comparison has power. With it, every grid node outside [lo, hi] holds the value at the limit with
+    derivative 0, so PLUMED's spline is constant in cells whose two nodes are both outside; the cell next to a limit
+    is not flat (its inner node keeps its derivative) -- that is PLUMED's grid, and the MD clamp differs there
+    (contract §5)."""
+    cv = _walk_np(200, 1, seed=8)
+    grids = {}
+    for tag, iv in (("with", NP_INTERVAL), ("without", None)):
+        m = MetaDMethod(_config_interval(8.0, iv), {})
+        for k in range(len(cv)):
+            m.on_sample({"step": k * PACE, "sim_time_ps": 0.0, "cv": list(cv[k]), "update": True, "initial": k == 0})
+        grids[tag] = m
+    lo, hi = NP_INTERVAL
+    xs = np.concatenate([np.linspace(NP_MIN[0], lo, 20, endpoint=False), np.linspace(hi, NP_MAX[0] - 1e-9, 20)[1:]])
+    diff = max(abs(grids["with"].grid.get_value([x]) - grids["without"].grid.get_value([x])) for x in xs)
+    tol_v, _ = rounding_bound(len(grids["with"].hills), 1.2, float(np.abs(grids["with"].grid.value).max()), 1, 8.0)
+    g = grids["with"].grid
+    dx = float(g.dx[0])
+    far_lo, far_hi = xs[xs < lo - dx], xs[xs > hi + dx]
+    flat_lo = max(abs(g.get_value([x]) - g.get_value([lo])) for x in far_lo)
+    flat_hi = max(abs(g.get_value([x]) - g.get_value([hi])) for x in far_hi)
+    near = max(abs(g.get_value([x]) - g.get_value([lo])) for x in np.linspace(lo - dx, lo, 7)[1:-1])
+    print(f"\n  negative control (no INTERVAL): max |dV| outside {diff:.2e} kJ/mol (bound {tol_v:.1e}); with INTERVAL, "
+          f"V - V(limit) more than one cell outside: {flat_lo:.1e} / {flat_hi:.1e}; in the cell next to lo: {near:.1e}")
+    assert diff > 100 * tol_v
+    assert len(far_lo) and len(far_hi) and flat_lo <= tol_v and flat_hi <= tol_v
+
+
+def test_interval_validation():
+    from om_sampling.spec import config_from_dict as cfd
+    with pytest.raises(ValueError, match="only for one CV"):
+        d = _config_np(None, 2).to_dict()
+        d["biases"][0]["interval"] = [0.4, 0.9]
+        cfd(d)
+    with pytest.raises(ValueError, match="grid_min <= lo < hi <= grid_max"):
+        _config_interval(None, (0.1, 1.0))
+    with pytest.raises(ValueError, match="periodic"):
+        d = _config(None, 1).to_dict()
+        d["biases"][0]["interval"] = [-1.0, 1.0]
+        MetaDMethod(cfd(d), {})
+
+
+def test_outside_grid_is_a_typed_error():
+    """A CV outside a non-periodic grid raises CVOutsideGridError (the Sidecar maps it to ERROR CV_OUTSIDE_GRID, the
+    MD's readout check raises it before sending); the edge itself is inside, as in PLUMED (getIndices)."""
+    from om_sampling.sidecar.methods.metad import CVOutsideGridError
+    m = MetaDMethod(_config_np(8.0, 1), {})
+    m.on_sample({"step": 0, "sim_time_ps": 0.0, "cv": [0.5], "update": True, "initial": True})
+    for x in (NP_MIN[0], NP_MAX[0]):
+        m.on_sample({"step": PACE, "sim_time_ps": 0.0, "cv": [x], "update": True, "initial": False})
+    for x in (NP_MIN[0] - 1e-9, NP_MAX[0] + 1.0):
+        with pytest.raises(CVOutsideGridError):
+            m.on_sample({"step": 2 * PACE, "sim_time_ps": 0.0, "cv": [x], "update": True, "initial": False})
+    assert len(m.hills) == 2  # the failing samples deposited nothing
+
+
+def test_multiwalker_rounds_nonperiodic_match_plumed():
+    """3 walkers on the 2D non-periodic grid, WALKERS_MPI rounds vs PLUMED (same bounds as the periodic case)."""
+    from om_sampling.diagnostics.plumed_driver import metad_replay_multi
+    nw, n, d = 3, 120, 2
+    cfg = _config_np(6.0, d)
     bias = cfg.biases[0]
-    n = 400
-    cv = _walk(n, d, seed=11 + d)
+    cvs = [_walk_np(n, d, seed=200 + w) for w in range(nw)]
+    steps = [k * PACE for k in range(n)]
+    times = [s * DT for s in steps]
+    m = MetaDMethod(cfg, {})
+    for k in range(n):
+        m.on_round([{"step": steps[k], "sim_time_ps": times[k], "cv": list(cvs[w][k]), "update": True,
+                     "initial": k == 0, "walker_id": w} for w in range(nw)], rescale=True)
+    ours = np.array([[t] + list(c) + list(bias.parameters["sigma"]) + [h] for _, t, c, h, _w in m.hills])
+    pl = metad_replay_multi(os.path.join(OUT, "metad", "replay_multi_np"), steps, times, cvs, list(bias.cvs),
+                            [0.0] * d, bias, PACE, DT)
+    H = pl["hills"]
+    assert len(H) == len(ours) == nw * (n - 1)
+    dc = np.abs(H[:, 1:1 + d] - ours[:, 1:1 + d]).max()
+    h_rel = (np.abs(H[:, -1] - ours[:, -1]) / ours[:, -1]).max()
+    vmax = float(max(max(np.abs(b).max() for b in pl["bias"]), 1.0))
+    _, tol_h = rounding_bound(len(ours), 1.2, vmax, d, 6.0)
+    print(f"\n  {nw} walkers x {n - 1} rounds, non-periodic: centres max |d| {dc:.1e}, heights max rel d {h_rel:.1e} "
+          f"(bound {tol_h:.1e})")
+    assert dc == 0.0 and h_rel <= tol_h
+
+
+def _compare_with_plumed(cfg, cv, periods, tag):
+    """Feed cv (n, d) to MetaDMethod and to PLUMED METAD (diagnostics.metad_replay); compare hills, V and dV/ds at
+    every sample against the rounding bounds of the module docstring."""
+    bias = cfg.biases[0]
+    p = bias.parameters
+    biasfactor = p.get("biasfactor")
+    n, d = cv.shape
     steps = [k * PACE for k in range(n)]
     times = [s * DT for s in steps]
     m = MetaDMethod(cfg, {})
@@ -77,11 +258,10 @@ def test_hills_match_plumed(d, biasfactor, wide):
         v_ours.append(v)
         g_ours.append(g)
         m.on_sample({"step": steps[k], "sim_time_ps": times[k], "cv": list(cv[k]), "update": True, "initial": k == 0})
-    ours = np.array([[t] + list(c) + list(bias.parameters["sigma"]) + [h] for _, t, c, h, _w in m.hills])
-    pl = metad_replay(os.path.join(OUT, "metad", f"replay_d{d}_bf{biasfactor}{'_wide' if wide else ''}"), steps, times, cv,
-                      list(bias.cvs), [2 * math.pi] * d, bias, PACE, DT)
+    ours = np.array([[t] + list(c) + list(p["sigma"]) + [h] for _, t, c, h, _w in m.hills])
+    pl = metad_replay(os.path.join(OUT, "metad", tag), steps, times, cv, list(bias.cvs), periods, bias, PACE, DT)
     H = pl["hills"]
-    print(f"\nd={d} biasfactor={biasfactor} wide={wide}: {len(ours)} hills (ours), {len(H)} (PLUMED)")
+    print(f"\n{tag}: {len(ours)} hills (ours), {len(H)} (PLUMED)")
     assert len(H) == len(ours) == n - 1, "PLUMED deposits at every PACE except the first step"
     dc = np.abs(H[:, 1:1 + d] - ours[:, 1:1 + d]).max()
     dt = np.abs(H[:, 0] - ours[:, 0]).max()
@@ -95,8 +275,8 @@ def test_hills_match_plumed(d, biasfactor, wide):
     gmax = float(max(np.abs(pl["dbias"]).max(), 1.0))
     print(f"  centres max|d| {dc:.1e} rad (bound {TOL_CENTRE:.1e}), times {dt:.1e}, sigma {ds:.1e}")
     print(f"  V(s_k): max|d| {dv:.2e} kJ/mol (Vmax {vmax:.1f}; rounding bound {tol_v:.1e})")
-    dx_min = 2 * math.pi / max(bias.parameters["grid_bin"])
-    tol_g = 2 ** d * 4 * len(ours) * EPS64 * ((10 * 1.2 + vmax) * 1.5 / dx_min + 10 * 1.2 / min(bias.parameters["sigma"]) + gmax)
+    dx_min = min((hi - lo) / nb for lo, hi, nb in zip(p["grid_min"], p["grid_max"], p["grid_bin"]))
+    tol_g = 2 ** d * 4 * len(ours) * EPS64 * ((10 * 1.2 + vmax) * 1.5 / dx_min + 10 * 1.2 / min(p["sigma"]) + gmax)
     print(f"  dV/ds (bias force on the CVs): max|d| {dg:.2e} kJ/mol/rad (max |dV/ds| {gmax:.1f}; rounding bound {tol_g:.1e})")
     assert dg <= tol_g
     print(f"  heights: max rel d {h_rel.max():.2e} (bound {tol_h:.1e}); h range {ours[:, -1].min():.4f}..{ours[:, -1].max():.4f}")
