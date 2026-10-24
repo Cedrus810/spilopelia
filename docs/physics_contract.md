@@ -8,7 +8,7 @@ This file fixes the semantics that every runtime and backend must reproduce. Eac
 | 2 | Static bias conventions | 1 |
 | 3 | Parameter versions, commit timing, segment grid, restart, CV readout | 1 |
 | 4 | Sidecar timing: update boundaries, strict / async, failures | 2 |
-| 5 | MetaD on path B: PLUMED semantics, hill timing (decision D1), table interpolation | 3 |
+| 5 | MetaD on path B: PLUMED semantics, hill timing (decision D1), table interpolation, non-periodic CVs; §5.1 OPES_METAD; §5.2 eABF | 3, 4 |
 | 6 | Multiple walkers (decision D2) | 3 |
 
 The message-level rules are in `docs/protocol.md`; the decisions D1–D3 are in design doc §0.1.1.
@@ -26,6 +26,39 @@ The message-level rules are in `docs/protocol.md`; the decisions D1–D3 are in 
 | PBC (`pbc: true`, the default) | minimum image for vectors between points. Group atoms are unwrapped relative to the group's first atom; PLUMED chains consecutive atoms instead. The two agree when the group spans less than half a box | image-invariance test; PLUMED. Ignored for non-periodic Systems |
 
 **Why cross-molecule CVs need the minimum image:** the CUDA platform passes TorchForce coordinates that have been wrapped back into the box per molecule. See smoke 4 (`experiments/2026-10-15_ala2_smoke`).
+
+### 1.1 Pair CVs (initial Phase 4, 2026-10-18)
+
+`coordination`: unique unordered non-self pairs from two atom groups' Cartesian product; overlapping groups count
+each pair once. `contacts`: explicit unique unordered atom pairs, with optional finite per-pair weights (default 1).
+Both return the scalar sum of weighted switches, non-periodic and dimensionless. `contact_map()` declares one scalar
+contacts CV per pair, preserving order. These groups are sets of atoms, not COM points.
+
+Switch: `1/(1+(r/r0)^nn)`, `r0>0` in nm, even integer `nn>=2`. Optional cutoff requires both
+`0 <= cutoff_start < cutoff`, and multiplies by `(1-t)^3*(1+3*t+6*t²)`, where
+`t=clamp((r²-cutoff_start²)/(cutoff²-cutoff_start²),0,1)`. Value and first/second derivatives of the taper join
+smoothly; value/gradient are exactly zero outside cutoff. This is a different definition from PLUMED D_MAX stretch.
+Squared-distance evaluation gives finite gradients at coincident atoms; minimum-image branch surfaces remain
+nondifferentiable. Existing PBC conventions apply to every pair independently.
+
+Complete fixed pair sets are constructed once; shared pair distances are reused across pair CVs. No initial-distance
+pruning or dynamic neighbour list is used. Cost O(P), tensor shapes fixed. Evidence: `tests/torch_backend/test_pairs.py`
+(independent NumPy values, finite differences, PBC, pair counting, cutoff, coincidences, native OpenMM Reference
+energy/forces). TorchScript tested; GPU/CUDA Graph measurements are still pending. Interfaces and restrictions:
+`docs/phase4_initial.md`. Full CV identity on resume is an existing runtime gap, not fixed by this batch.
+
+### 1.2 RMSD and path CVs (Phase 4, 2026-10-19; `docs/rmsd_path.md`)
+
+`rmsd` = PLUMED RMSD (`type` optimal | simple, required; align / displace weights normalised to 1; both structures
+centred with the align weights; OPTIMAL = Kearsley quaternion rotation; `squared` → nm², else nm). `pathmsd` = PLUMED
+PATHMSD (OPTIMAL MSD to frames 1..N, λ in nm⁻²; s dimensionless, z nm²), one scalar CV per component (`cv.path_cv`).
+PBC: atoms made whole by chaining in the given order (PLUMED makeWhole). Non-periodic outputs. Evidence:
+`experiments/2026-10-19_rmsd_path/RESULTS.md` (vs numpy SVD Kabsch ≤ 2.2e-15; vs `plumed driver` CVs ≤ 1e-14, forces
+≤ 2.4e-10 except near d = 0, where PLUMED's own derivative loses ~1e-8 relative to eigenvalue cancellation).
+
+**Backend rule (all TorchForce modules):** openmm-torch runs every module through `torch.jit.freeze`, which strips
+`.detach()`; stop gradients with `torch.no_grad()` only (`experiments/2026-10-19_rmsd_path/s1.log`). Do not use
+`torch.linalg.eigh` (or other host-syncing linear algebra) in a TorchForce module: it breaks CUDA-graph capture (`s0.log`).
 
 ## 2. Bias conventions (`src/om_sampling/spec/bias.py`)
 
@@ -105,7 +138,9 @@ are the §5.5 readout: the same CVSet graph in float64.
   p < b; p = b only if the reply beats the drain), and records `produced_at_step = p`. The version committed at b
   still governs (b, b + n].
 - This is a different protocol from strict (v0.3 §5.3). Results must state the mode and the lag.
-- Sync points are only the start and the final checkpoint (with several walkers also every checkpoint, §6).
+- Sync points are only the start and the final checkpoint (with several walkers also every checkpoint, §6), plus
+  backpressure: at a checkpoint, the MD waits if the Sidecar is more than K checkpoints behind (`max_lag_checkpoints`,
+  default 1; protocol §5). Waiting changes no value, only wall-clock time.
 
 **Version records** in sidecar mode add `update_id` (the Sidecar's monotonic target counter) and `produced_at_step`.
 Version numbers are still assigned by the MD.
@@ -120,7 +155,9 @@ Version numbers are still assigned by the MD.
   produce another target (several walkers: another arrival order); it is accepted.
 - **No relaunch left.**
   - strict: `SidecarError`.
-  - async: the MD continues without the Sidecar and keeps every unacknowledged message in `state.json`.
+  - async: the MD continues with the last committed version to its next checkpoint, writes it with every
+    unacknowledged message, and raises `SidecarError` (decision D4, 2026-10-17). The same command resumes and replays
+    those messages to a new Sidecar.
 
 **Restart.** `state.json` adds the Sidecar checkpoint `(step, seq)` it is consistent with **and that checkpoint's
 state** (protocol esc.v2, decision D3: the Sidecar keeps no checkpoint files), the MD seq and the pending messages. On
@@ -199,9 +236,80 @@ table at R_{b+1}; the runner logs a warning for any CustomIntegrator.
 (e.g. another sigma, which would silently reinterpret the stored hills) is refused with `CONFIG_MISMATCH`. A path A
 `update_schedule` cannot be combined with method `metad` (one method per Sidecar): refused at start.
 
-**Limits.** Periodic CVs with grid [−π, π] only (G0 validated periodic tables only). 1–3 CVs. One MetaD bias per run.
+**Non-periodic CVs (2026-10-19; user decisions N1–N4, `docs/design_nonperiodic_tables.md`; evidence
+`experiments/2026-10-19_nonperiodic_tables/RESULTS.md`).**
+
+| Item | Contract | Evidence |
+|---|---|---|
+| Grid | PLUMED's: nbin + 1 nodes from GRID_MIN to GRID_MAX, hill support clipped at the edges | Sidecar vs `plumed driver`: centres identical, V ≤ 7e-15 kJ/mol (`test_metad_grid.py` non-periodic cases, 3 walkers WALKERS_MPI too) |
+| MD table | non-periodic `Continuous{1,2,3}DFunction` = natural cubic spline through the nodes; OpenMM gives 0 (value and force) outside its range | S1 (Reference, CUDA double/mixed; not-a-knot control 0.10) |
+| Clamp (N1) | the table argument is `min(max(cv, lo), hi)`, [lo, hi] = the interval if given, else the grid range: beyond it the bias keeps its boundary value and its force is 0 (no drop to 0) | `test_metad_nonperiodic.py` check 1: E ≤ 5e-13, F ≤ 3e-12 vs an independent spline |
+| Clamp at a table end | pulled 8 ulp inside: OpenMM computes the last node as min + (n−1)·(max−min)/(n−1), which rounding can put below max, and its SplineFitter throws for an argument in between — **on every platform** (the CustomCVForce expression is evaluated on the host), which aborts the process. This also hits an unclamped CV that lands exactly there | `s1b.log`: grid [−0.8, −0.3]/20 aborts on Reference and CUDA at −0.3, not at −0.3 − 8 ulp |
+| Outside the grid (N1) | a §5.5 readout outside the grid (the Sidecar's / PLUMED's test: a non-periodic axis accepts [min, max + dx)) stops the run with `CVOutsideGridError` before the colvar row or the sample of that step is written or sent; the last checkpoint is a clean resume point. Second line: the Sidecar answers `ERROR CV_OUTSIDE_GRID`, the MD raises `SidecarError` without relaunching (protocol §3). PLUMED stops at the first step outside; we only see the CV at boundaries, so an excursion between two boundaries is not detected (the clamp keeps it continuous) | check 5 (Reference), ala2 CUDA smoke c, `test_sidecar_outside_grid_error_code` |
+| INTERVAL (N2) | PLUMED `METAD INTERVAL` (one non-periodic CV, `grid_min ≤ lo < hi ≤ grid_max`): grid nodes outside [lo, hi] hold the kernel at the nearest limit with derivative 0; a hill whose support crosses a limit updates the whole grid. The MD clamps at [lo, hi] | Sidecar vs PLUMED INTERVAL: identical centres, V ≤ 7e-15 (`test_interval_matches_plumed`); strict run vs PLUMED (check 3) |
+| Mixed periodicity (N3) | refused at construction: an OpenMM table has one periodic flag | check 6 |
+
+**FES (V6, `experiments/2026-10-19_wtmetad_fes/RESULTS.md`):** strict WT-MetaD on the exact x of the analytic double
+well (barrier 8 kT), 32 replicas × 8 ns: the c(t)-reweighted FES equals the exact F(x) within statistical error over
+U ≤ 12 kT (RMSE 0.037 kJ/mol, rms z 1.05; a 1 kJ/mol barrier error would be ~8× the 3-SE resolution). The bias
+estimate −γ/(γ−1)V deviates by up to 0.56 kJ/mol on the steep sides (finite-σ smoothing suspected, not verified).
+
+**Stated differences (V4, `v4.log`; 1D, grid [−1, 1]/80, σ = 0.05 = 2 dx, 299 WT hills, max |dV/ds| 121
+kJ/mol/nm), vs the exact truncated-kernel sum:**
+- interior cells: OpenMM V ≤ 3.9e-3 kJ/mol, dV/ds ≤ 0.57; PLUMED V ≤ 2.3e-3, dV/ds ≤ 0.39;
+- the two cells at each grid edge: OpenMM's natural end condition (V'' = 0) gives dV/ds up to 6.4 (rms 1.6),
+  PLUMED (stored derivatives) stays at 0.31. Keep the walls away from the last two cells.
+- with INTERVAL, in the cell next to a limit: PLUMED's spline is not flat there (its inner node keeps its
+  derivative): it differs from the clamped definition by up to 18 kJ/mol/nm, the MD's clamped natural spline by up to
+  7.5; MD − PLUMED up to 0.07 kJ/mol and 18 kJ/mol/nm in that cell. Beyond one cell both are exactly constant.
+
+**Limits.** Periodic CVs need the grid [−π, π]; non-periodic CVs as above; no mixing. 1–3 CVs. One MetaD bias per run.
 Multiple walkers: §6. `state.json` grows with the hills and carries two copies of the
 table (active and the Sidecar's last target): 373 KB for a 101 × 101 grid with 60 hills.
+
+### 5.1 OPES_METAD on path B (Phase 4, 2026-10-20; `sidecar/methods/opes.py`, method `opes`; design `docs/design_opes.md`, decisions P1–P4)
+
+`kind: opes_metad` = PLUMED OPES_METAD with fixed SIGMA (P1). Canonical state = the compressed kernels (height, centre,
+σ) in PLUMED's order + counter, sum_weights, sum_weights², Zed; it travels in the Sidecar state (D3), exact restart.
+
+| Item | Contract (= PLUMED 2.10 `OPESmetad.cpp`) | Evidence |
+|---|---|---|
+| Constants | γ = BARRIER/kT unless BIASFACTOR (> 1 or `inf`); ε = e^{−BARRIER/((1−1/γ)kT)}; cutoff √(2 BARRIER/((1−1/γ)kT)); threshold 1; sum_weights₀ = ε^{1−1/γ} (NO_ZED: 1); kB = PLUMED's | O-V1 |
+| V and weight | V = kT(1−1/γ) log(P/Z + ε), P = Σ kernels / sum_weights, **summed directly** (no grid); log weight at boundary b = V_b(s_b)/kT before kernel b | O-V1: every kernel, V, rct, zed, neff vs `plumed driver` within 10× measured rounding noise; nker identical |
+| Deposition, timing | as MetaD (§5): every update boundary except the start of a fresh run; kernel b in the table committed at b + 1 (D1); pace = segment_steps × update_stride | O-V3: strict == local lag-1 reference bitwise; lag 0 diverges at the first boundary after the first kernel |
+| σ, height, compression, Zed | σ = σ₀ (N_eff (d+2)/4)^{−1/(4+d)} unless FIXED_SIGMA, ≥ SIGMA_MIN; h = w Π σ₀/σ; merge into the nearest kernel (distance in its σ) below the threshold, recursively unless RECURSIVE_MERGE_OFF, periodic centres via `bringBackInPbc`; Zed by PLUMED's full or delta-kernel sum | O-V1 incl. merge decisions; negative controls ≥ 1.7e5× the tolerance |
+| MD table | V at the grid nodes (user grid, P3), path B rules of §5 (periodic [−π, π], clamp, readout outside the grid stops the run, no mixing); table name `opes_<bias>` | O-V2 (nodes = direct sum 4.4e-16), O-V3 (outside-grid stop), GPU smoke |
+
+**Stated differences (O-V2, `experiments/2026-10-20_opes/RESULTS.md`).** (1) PLUMED's force is not −dV/ds: it
+differentiates the shifted kernel as −d/σ·(shifted value); the gap kT(1−1/γ)/(q Z KDEnorm)·Σ h e^{−c²/2} d/σ
+(q = P/Z + ε) is verified to 1e-13, and since e^{−c²/2} = ε by default it is of the order of the force where q ~ ε
+(unexplored regions). (2) V has a derivative jump at each kernel cutoff; the table (a spline of V) smooths it. Double
+well, 80 bins: table dV/dx − exact ≤ 6.8 kJ/mol/nm where q > 1e3 ε (max |dV/dx| 215), ≤ 45 where q < 10 ε; PLUMED's
+force − exact ≤ 0.58 and ≤ 60 there. **FES effect (O-V4, 2026-10-20, `experiments/2026-10-20_opes_fes/RESULTS.md`):** on the double well (8 kT, 32 × 8 ns) the reweighted FES equals the exact F within statistical error (RMSE 0.028 kJ/mol, rms z 0.81), and reweighting with the table instead of the direct sum changes it by ≤ 0.016 kJ/mol (half its SE): not visible at FES level there.
+
+**Limits.** One walker (no `on_round`); no ADAPTIVE σ, NLIST, EXCLUDED_REGION, EXTRA_BIAS, CALC_WORK, EXPLORE (P1/P2).
+The Sidecar rebuilds the whole table at every deposition (Z and KDEnorm change V everywhere): O(nodes × kernels).
+
+### 5.2 Subsampled eABF + CZAR on path B (Phase 4, 2026-10-20; `sidecar/methods/eabf.py`, `PathBEABF`, method `eabf`; design `docs/design_abf.md`, decisions A1–A6)
+
+`kind: eabf`, one CV (A3). PLUMED DRR semantics (2.10 `src/drr`) except where stated; no PLUMED oracle (the local build
+has no DRR action).
+
+| Item | Contract | Evidence |
+|---|---|---|
+| Extended variable | λ = x₂ − x₁ of a dummy pair (mass 2m each, m = κτ²/4π²; k = 0 bond; zero charge / LJ in NonbondedForce; other all-particle forces refused; without PBC a tether on the pair's centre and y, z, which exerts no force on x₂ − x₁) | A-V2; smoke 3 |
+| Force | `½κ d² + U(λ')`, d = ξ − λ (wrapped for a periodic CV), λ' = λ wrapped (periodic) or clamped 8 ulp inside the grid; optional walls κ_w (λ − at)² beyond `at`; defaults κ = kT/width², τ = 0.5 ps | A-V2: E ≤ 2.3e-13, F ≤ 2.8e-13 vs analytic |
+| Statistics | every boundary sample (incl. the start) feeds the ABF grid over λ (brought back into the domain) and the CZAR grid over ξ with the spring force κ(ξ − λ); samples outside a grid are not counted, the run goes on (A5) | A-V1 vs numpy reference, negative controls |
+| Bias table | U at the λ bin edges, U(e_{j+1}) = U(e_j) + factor_j ⟨κ(ξ−λ)⟩_j width, factor = clamp(2 count / FULLSAMPLES − 1, 0, MAXFACTOR); periodic: mean slope removed (closure) | A-V1 |
+| Timing | as MetaD D1 (A2): the table of boundary b is committed at b + 1 | A-V3: strict == local lag-1 reference bitwise; lag 0 diverges |
+| Restart | Sidecar state = both grids (counts, sums) + sample count; dummies in the OpenMM checkpoint | A-V3: crash + resume bitwise |
+
+**Stated differences from PLUMED DRR:** statistics only at segment boundaries (FULLSAMPLES counts boundary samples);
+λ integrated by the system's integrator (its temperature and friction, not DRR's FRICTION / EXTTEMP); the bias acts
+through a spline of its integral (PLUMED applies the piecewise-constant force directly); periodic closure of the table.
+FES-level check (A-V4, double well 8 kT, 32 × 48 ns, `experiments/2026-10-20_eabf_fes/RESULTS.md`): the CZAR FES
+equals the exact F within statistical error (RMSE 0.020 kJ/mol, rms z 0.50, resolution 3 SE ≈ 0.11 kJ/mol); naive ABF
+over λ deviates up to 4.8 kJ/mol and equals the spring-convolved A_λ within its SE (the expected finite-κ bias).
 
 ## 6. Multiple walkers (Phase 3, decision D2: one shared Sidecar, ZeroMQ instead of MPI; protocol in `docs/protocol.md` §7)
 
