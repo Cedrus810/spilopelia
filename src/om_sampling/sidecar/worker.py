@@ -38,6 +38,7 @@ import zmq
 from ..spec import load_config
 from ..transport import protocol as P
 from ..transport.zmq import RouterChannel
+from .methods.metad import CVOutsideGridError
 from . import state_store as S
 from .methods import SampleStatistics, make_method
 
@@ -88,7 +89,8 @@ class Worker:
         self.method = make_method(self.method_name, self.cfg, self.opts)
         self.update_id, self.last_target, self.target_step = 0, None, None
         self.stats = SampleStatistics(self.cv_names, self.periods)
-        names = ["results", "commits", "samples"] + (["hills"] if hasattr(self.method, "new_hills") else [])
+        names = ["results", "commits", "samples"] + (["hills"] if hasattr(self.method, "new_hills") else []) \
+            + ([self.method.log_name] if hasattr(self.method, "log_name") else [])  # string: string.jsonl
         self.logs = {n: S.JsonlLog(os.path.join(self.workdir, f"{n}.jsonl"), os.path.join(outdir, f"{n}.jsonl"),
                                    warn=self.log) for n in names}
         self.method_logs = [n for n in names if n != "samples"]
@@ -250,18 +252,21 @@ class Worker:
                 # queued), and the joint completes later in the slower lane (review P0-1, 2026-10-16)
                 if j is not None and j.put(lane, _snapshot(getattr(self, f"_{lane}_part")(kind))):
                     getattr(self, f"_complete_{j.kind}")(j)
-            except Exception:
+            except Exception as exc:
                 tb = traceback.format_exc()
                 self.log(f"FATAL in {lane} lane on {kind} step {m.get('step')}:\n{tb}")
+                # a CV outside the MetaD grid is the run's error, not a Sidecar crash: the MD stops instead of
+                # relaunching (a replay would fail the same way); docs/protocol.md §3
+                code = "CV_OUTSIDE_GRID" if isinstance(exc, CVOutsideGridError) else "INTERNAL"
                 try:
-                    self._fatal(ctx, tb, m)
+                    self._fatal(ctx, str(exc) if code == "CV_OUTSIDE_GRID" else tb, m, code)
                     time.sleep(0.2)  # let the I/O thread send it
                 finally:
                     os._exit(2)
             self.processing[lane] = None
 
-    def _fatal(self, ctx, tb: str, m: dict) -> None:
-        self.emit(ctx, self.msg(P.ERROR, ctx, code="INTERNAL", detail=tb[-2000:], ref_seq=m.get("seq")))
+    def _fatal(self, ctx, tb: str, m: dict, code: str = "INTERNAL") -> None:
+        self.emit(ctx, self.msg(P.ERROR, ctx, code=code, detail=tb[-2000:], ref_seq=m.get("seq")))
 
     def _inject(self, lane: str, step: int) -> None:
         sec = self.inject_delay.get((lane, step))
@@ -294,8 +299,11 @@ class Worker:
         if m["update"]:  # the MD decides which boundaries are update boundaries (it counts segments)
             self._result(m, ctx)  # send first (D3), log after
         if "hills" in self.logs:
-            for step, t, center, h, walker in self.method.new_hills:
-                self.logs["hills"].append({"step": step, "time_ps": t, "center": center, "height": h, "walker": walker})
+            for rec in self.method.new_hills:
+                if not isinstance(rec, dict):  # MetaD: [step, time, centre, height, walker]
+                    step, t, center, h, walker = rec
+                    rec = {"step": step, "time_ps": t, "center": center, "height": h, "walker": walker}
+                self.logs["hills"].append(rec)
             self.method.new_hills = []
 
     def _result(self, m, ctx):

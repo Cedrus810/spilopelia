@@ -64,7 +64,12 @@ def resolve_cv(cv: CVSpec, topology=None, n_atoms: int | None = None) -> CVSpec:
         bad = [a for a in flat if not 0 <= a < n_atoms]
         if bad:
             raise ValueError(f"CV {cv.name}: atom indices {bad} out of range (System has {n_atoms})")
-    return dataclasses.replace(cv, atoms=atoms)
+    out = dataclasses.replace(cv, atoms=atoms)
+    if cv.kind in ("coordination", "contacts"):
+        from .pairs import pair_indices
+        if not pair_indices(out):
+            raise ValueError(f"CV {cv.name}: no non-self pairs")
+    return out
 
 
 def resolve(cvs, topology=None, n_atoms: int | None = None) -> list:

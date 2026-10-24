@@ -1,13 +1,15 @@
 """OpenMM TorchForce runtime.
   path A (v0.3 §4.1): one TorchForce = all CVs + all static / scheduled biases (PathABias);
-  path B (v0.3 §4.2): MetaD = CustomCVForce over one TorchForce per CV + a periodic table (PathBMetaD), whose grid comes
-          from the Sidecar's hills (method "metad") and is committed with updateParametersInContext.
+  path B (v0.3 §4.2): MetaD = CustomCVForce over one TorchForce per CV + a table (PathBMetaD), whose grid comes
+          from the Sidecar's hills (method "metad") or OPES kernels (method "opes") and is committed with
+          updateParametersInContext.
 
   bias = PathABias(cvs, biases, system, topology)   # resolves atoms, builds + scripts the module, adds the TorchForce
   runner = SegmentRunner(context, bias, segment_steps=500, outdir="out/")
   runner.run(total_steps)                           # resumable: same call continues from the last checkpoint
 
-  metad = PathBMetaD(bias, metad_spec, system)      # MetaD: also needs SidecarRunner(..., metad=metad), method metad
+  metad = PathBMetaD(bias, metad_spec, system)      # MetaD / OPES: also needs SidecarRunner(..., metad=metad), method
+                                                    # metad / opes
 
 Facts this relies on (measured, see experiments/):
   * TorchForce passes global parameters positionally after (positions[, boxvectors]), each as a shape-(1,) tensor in the
@@ -24,6 +26,7 @@ from __future__ import annotations
 
 import json
 import linecache
+import math
 import os
 import time
 
@@ -35,9 +38,9 @@ from openmmtorch import TorchForce
 
 from ..backends.torch import BiasModel, BiasSet, CVSet
 from ..cv.selection import resolve
-from ..sidecar.methods.metad import PlumedGrid
+from ..sidecar.methods.metad import CVOutsideGridError, PlumedGrid
 from ..sidecar.process import SidecarProcess
-from ..spec.bias import STATIC_KINDS
+from ..spec.bias import STATIC_KINDS, TABLE_KINDS
 from ..spec.config import Config, dump_config
 from ..transport import protocol as P
 from ..transport.zmq import default_endpoint
@@ -137,6 +140,21 @@ class PathABias:
         box = st.getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer) if self.use_pbc else None
         return self.evaluate_cvs(st.getPositions(asNumpy=True).value_in_unit(u.nanometer), box)
 
+    def metric_from_state(self, st: mm.State) -> np.ndarray:
+        """CV metric tensor M_ab = sum_k (1/m_k) dtheta_a/dx_k . dtheta_b/dx_k at the State's positions (float64 CVSet
+        graph, autograd; restrained string, docs/design_string.md S3). Particles of mass 0 (fixed) do not contribute."""
+        box = st.getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer) if self.use_pbc else None
+        x = torch.as_tensor(np.asarray(st.getPositions(asNumpy=True).value_in_unit(u.nanometer), dtype=np.float64),
+                            device=self.readout_device).clone().requires_grad_(True)
+        b = torch.zeros((3, 3), dtype=torch.float64, device=self.readout_device) if box is None else \
+            torch.as_tensor(np.asarray(box, dtype=np.float64), device=self.readout_device)
+        s = self.readout(x, b)
+        rows = [torch.autograd.grad(s[a], x, retain_graph=a < len(s) - 1)[0].reshape(-1) for a in range(len(s))]
+        jac = torch.stack(rows).detach().cpu().numpy()                     # (d, 3N)
+        m = np.asarray(self.masses, dtype=np.float64)
+        inv = np.where(m > 0, 1.0 / np.where(m > 0, m, 1.0), 0.0).repeat(3)
+        return (jac * inv[None, :]) @ jac.T
+
     # ---- global parameters
     def parameters(self, context: mm.Context) -> dict:
         return {g: context.getParameter(g) for g in self.param_names}
@@ -167,42 +185,79 @@ class _OneCV(torch.nn.Module):
         return self.cvset(positions, box)[self.index]
 
 
-class PathBMetaD:
-    """Path B (v0.3 §4.2, G0): CustomCVForce("metad_<bias>(cv_<cv1>, ...)") with one TorchForce per CV and a
-    periodic Continuous{1,2,3}DFunction metad_<bias>. The table nodes are the PLUMED grid nodes of the Sidecar's
-    MetaD grid (sidecar/methods/metad.py); OpenMM interpolates them with its periodic cubic spline (PLUMED uses its own
-    Hermite form; the difference is quantified in tests/metad, v0.3 §7.2).
+def _cv_torchforce(pa: PathABias, byname: dict, cv: str, cuda_graphs: bool) -> TorchForce:
+    """A TorchForce whose energy is the value of CV `cv` (a CustomCVForce collective variable, path B)."""
+    spec_cv = byname[cv]
+    subset = [byname[a] for a in spec_cv.parameters["args"]] + [spec_cv] if spec_cv.kind == "combine" else [spec_cv]
+    mod = _OneCV(CVSet(subset, pa.masses, pa.use_pbc), len(subset) - 1)
+    f = TorchForce(torch.jit.script(_wrapper_class(0, pa.use_pbc)(mod)))
+    f.setUsesPeriodicBoundaryConditions(pa.use_pbc)
+    if cuda_graphs:
+        f.setProperty("useCUDAGraphs", "true")
+    return f
 
-    Only periodic CVs with grid [-pi, pi] are supported: G0 validated periodic tables only.
+
+class PathBMetaD:
+    """Path B (v0.3 §4.2, G0): CustomCVForce("metad_<bias>(<arg1>, ...)") with one TorchForce per CV and a
+    Continuous{1,2,3}DFunction metad_<bias>. The table nodes are the PLUMED grid nodes of the Sidecar's MetaD grid
+    (sidecar/methods/metad.py); OpenMM interpolates them with its cubic spline, periodic or natural (PLUMED uses its
+    own Hermite form; the difference is quantified in tests/metad, v0.3 §7.2).
+
+    The same force carries an OPES_METAD bias (kind opes_metad, Sidecar method "opes", docs/design_opes.md, decision
+    P3): the table holds V of the Sidecar's kernels at the same grid nodes; table name opes_<bias>.
+
+    Periodic CVs need the grid [-pi, pi]. Non-periodic CVs (docs/design_nonperiodic_tables.md, user decisions N1-N3,
+    2026-10-19; contract §5):
+      * the table argument is clamped, min(max(cv, lo), hi), with [lo, hi] = the interval if given, else the grid
+        range: beyond it the bias keeps its boundary value and its force is 0 (an unclamped OpenMM table drops to 0
+        outside its range, experiments/2026-10-19_nonperiodic_tables S1);
+      * a CV read outside the grid at a segment boundary stops the run (check_inside, CVOutsideGridError), as PLUMED
+        does at any step; between boundaries such an excursion is not seen;
+      * one table has one periodic flag in OpenMM, so a bias mixing periodic and non-periodic CVs is refused.
     """
 
     def __init__(self, pa: PathABias, spec, system: mm.System, *, cuda_graphs: bool = True,
                  force_group: int | None = None):
-        if spec.kind != "metad":
-            raise ValueError(f"{spec.name}: not a metad bias")
+        if spec.kind not in TABLE_KINDS:
+            raise ValueError(f"{spec.name}: not a path B table bias ({TABLE_KINDS})")
+        self.method = {"metad": "metad", "opes_metad": "opes"}[spec.kind]  # the Sidecar method that fills the table
         byname = {c.name: c for c in pa.cvs}
         self.spec, self.name, self.cv_names = spec, spec.name, list(spec.cvs)
+        self.cv_index = [pa.cv_names.index(cv) for cv in self.cv_names]  # positions in the §5.5 readout
         p = spec.parameters
+        self.periodic = [byname[cv].period > 0 for cv in self.cv_names]
+        if any(self.periodic) and not all(self.periodic):
+            raise ValueError(f"metad {spec.name}: CVs {self.cv_names} mix periodic and non-periodic; an OpenMM table "
+                             "has one periodic flag for all its axes (user decision N3, 2026-10-19: not supported)")
         for i, cv in enumerate(self.cv_names):
-            if byname[cv].period <= 0:
-                raise NotImplementedError(f"metad {spec.name}: CV {cv} is not periodic; non-periodic path B tables "
-                                          "are not validated yet (G0 covered periodic tables only)")
-            if abs(p["grid_min"][i] + np.pi) > 1e-12 or abs(p["grid_max"][i] - np.pi) > 1e-12:
+            if self.periodic[i] and (abs(p["grid_min"][i] + np.pi) > 1e-12 or abs(p["grid_max"][i] - np.pi) > 1e-12):
                 raise ValueError(f"metad {spec.name}: periodic CV {cv} needs grid [-pi, pi] (as PLUMED)")
-        self.grid_shape = PlumedGrid(p["grid_min"], p["grid_max"], p["grid_bin"], [True] * len(self.cv_names)).table_shape()
+        if p.get("interval") is not None and self.periodic[0]:
+            raise ValueError(f"metad {spec.name}: interval cannot be used with a periodic CV (as PLUMED)")
+        self.grid = PlumedGrid(p["grid_min"], p["grid_max"], p["grid_bin"], self.periodic)  # geometry only
+        self.grid_shape = self.grid.table_shape()
         self.values = [0.0] * int(np.prod(self.grid_shape))
         # prefixed names: CV / bias names must not collide with OpenMM expression built-ins (min, step, delta, ...)
-        self.table_name = f"metad_{self.name}"
-        self.cvforce = mm.CustomCVForce(f"{self.table_name}({','.join('cv_' + c for c in self.cv_names)})")
+        self.table_name = f"{'metad' if spec.kind == 'metad' else 'opes'}_{self.name}"
+        args = []
+        for i, cv in enumerate(self.cv_names):
+            if self.periodic[i]:
+                args.append("cv_" + cv)
+            else:
+                lo, hi = p["interval"] if p.get("interval") is not None else (p["grid_min"][i], p["grid_max"][i])
+                # OpenMM evaluates a non-periodic table up to its last spline node min + (n-1)*(max-min)/(n-1),
+                # which rounding can put below max (grid [-0.8, -0.3], 20 bins: -0.30000000000000004); the
+                # Reference/CPU SplineFitter throws for an argument between that node and max, which aborts the
+                # process (2026-10-19, experiments/2026-10-19_nonperiodic_tables). The node formula is off by at
+                # most ~3 ulp of the range's magnitude, so a clamp limit at a table end is pulled 8 ulp inside.
+                gmin, gmax = float(p["grid_min"][i]), float(p["grid_max"][i])
+                m = 8 * math.ulp(max(abs(gmin), abs(gmax)))
+                lo, hi = max(float(lo), gmin + m), min(float(hi), gmax - m)
+                args.append(f"min(max(cv_{cv}, {lo!r}), {hi!r})")
+        self.cvforce = mm.CustomCVForce(f"{self.table_name}({', '.join(args)})")
         self.cv_forces = []
         for cv in self.cv_names:
-            spec_cv = byname[cv]
-            subset = [byname[a] for a in spec_cv.parameters["args"]] + [spec_cv] if spec_cv.kind == "combine" else [spec_cv]
-            mod = _OneCV(CVSet(subset, pa.masses, pa.use_pbc), len(subset) - 1)
-            f = TorchForce(torch.jit.script(_wrapper_class(0, pa.use_pbc)(mod)))
-            f.setUsesPeriodicBoundaryConditions(pa.use_pbc)
-            if cuda_graphs:
-                f.setProperty("useCUDAGraphs", "true")
+            f = _cv_torchforce(pa, byname, cv, cuda_graphs)
             self.cvforce.addCollectiveVariable("cv_" + cv, f)
             self.cv_forces.append(f)
         self.table = self._make_table(self.values)
@@ -219,13 +274,13 @@ class PathBMetaD:
         return out
 
     def _make_table(self, values):
-        d, sh, lim = len(self.cv_names), self.grid_shape, self._limits()
+        d, sh, lim, per = len(self.cv_names), self.grid_shape, self._limits(), all(self.periodic)
         vals = [float(v) for v in values]
         if d == 1:
-            return mm.Continuous1DFunction(vals, *lim, True)
+            return mm.Continuous1DFunction(vals, *lim, per)
         if d == 2:
-            return mm.Continuous2DFunction(sh[0], sh[1], vals, *lim, True)
-        return mm.Continuous3DFunction(sh[0], sh[1], sh[2], vals, *lim, True)
+            return mm.Continuous2DFunction(sh[0], sh[1], vals, *lim, per)
+        return mm.Continuous3DFunction(sh[0], sh[1], sh[2], vals, *lim, per)
 
     def set_values(self, context: mm.Context, values) -> None:
         """Commit a new table (only between step() calls)."""
@@ -245,6 +300,136 @@ class PathBMetaD:
     def cv_values(self, context: mm.Context) -> np.ndarray:
         """§5.5 path B readout (the CustomCVForce's own CV values, in the platform precision)."""
         return np.array(self.cvforce.getCollectiveVariableValues(context))
+
+    def check_inside(self, s, step: int) -> None:
+        """The §5.5 readout `s` (all CVs of the PathABias) must lie on the MetaD grid, with the Sidecar's and PLUMED's
+        test (Grid::getIndices after applyPeriodicity; a non-periodic axis accepts [min, max + dx)). Otherwise
+        CVOutsideGridError: PLUMED stops there too (user decision N1, 2026-10-19)."""
+        x = [self.grid.bring_back(k, float(s[i])) for k, i in enumerate(self.cv_index)]
+        try:
+            self.grid.cell(x)
+        except CVOutsideGridError as e:
+            raise CVOutsideGridError(f"metad {self.name} at step {step}: {e} (CVs {self.cv_names} = "
+                                     f"{[float(s[i]) for i in self.cv_index]}); widen the grid or add walls inside "
+                                     f"it, then resume from the last checkpoint") from None
+
+
+# forces that need an entry for every particle of the System; eabf's dummy particles can be added only to these
+_ALL_PARTICLE_FORCES_OK = (mm.NonbondedForce,)
+_ALL_PARTICLE_FORCES_REFUSED = tuple(getattr(mm, n) for n in ("CustomNonbondedForce", "GBSAOBCForce", "CustomGBForce",
+                                                               "AmoebaMultipoleForce", "AmoebaVdwForce",
+                                                               "AmoebaGeneralizedKirkwoodForce", "HippoNonbondedForce")
+                                     if hasattr(mm, n))
+
+
+class PathBEABF:
+    """Subsampled eABF on path B (design v0.3 §7.3 ②-a; docs/design_abf.md, user decisions A1-A6, 2026-10-20).
+
+    Adds to the System, for the one CV xi of the bias (A3):
+      * two dummy particles of mass 2 m (reduced mass of their x difference = m = kappa tau^2 / (4 pi^2), PLUMED DRR's
+        fictitious mass), bonded with k = 0 so OpenMM treats them as one molecule; zero charge / LJ in every
+        NonbondedForce (other all-particle forces are refused);
+      * lambda = x2 - x1 (CustomCompoundBondForce; smoke 3: a single particle's absolute x jumps by a box length on CUDA);
+      * CustomCVForce("0.5 kappa d^2 + eabf_<bias>(lambda') [+ walls]"), d = xi - lambda wrapped for a periodic CV,
+        lambda' = lambda wrapped into [-pi, pi) (periodic) or clamped to the grid (pulled 8 ulp inside, as PathBMetaD):
+        outside a non-periodic grid the table is flat, i.e. the ABF bias force is 0 there, as PLUMED (decision A5);
+      * without PBC only: a tether 0.5 k_t (((x1 + x2)/2)^2 + y1^2 + z1^2 + y2^2 + z2^2) (k_t = 100 kJ/mol/nm^2) so the
+        pair cannot drift away; it acts on the centre of mass and y, z only, so with equal masses it exerts no force on
+        x2 - x1 (with PBC the pair is wrapped like any molecule and needs no tether).
+    The table holds U at the lambda bin edges (sidecar/methods/eabf.py); the Sidecar fills it (method "eabf"); commits
+    follow MetaD's lag 1 (A2). The Sidecar needs lambda at every boundary: aux_from_state() returns it from positions.
+    Call before creating the Context; dummy positions from dummy_positions().
+    """
+
+    TETHER_K = 100.0
+
+    def __init__(self, pa: PathABias, spec, system: mm.System, *, cuda_graphs: bool = True,
+                 force_group: int | None = None):
+        from ..sidecar.methods.eabf import eabf_constants
+        if spec.kind != "eabf":
+            raise ValueError(f"{spec.name}: not an eabf bias")
+        byname = {c.name: c for c in pa.cvs}
+        self.spec, self.name, self.method = spec, spec.name, "eabf"
+        self.cv_name = spec.cvs[0]
+        self.cv_names = [self.cv_name]
+        p = spec.parameters
+        self.periodic = byname[self.cv_name].period > 0
+        lo, hi, nb = float(p["grid_min"][0]), float(p["grid_max"][0]), int(p["grid_bin"][0])
+        if self.periodic and (abs(lo + np.pi) > 1e-12 or abs(hi - np.pi) > 1e-12):
+            raise ValueError(f"eabf {spec.name}: periodic CV {self.cv_name} needs grid [-pi, pi]")
+        walls = [k for k in ("lambda_lower_wall", "lambda_upper_wall") if p.get(k) is not None]
+        if self.periodic and walls:
+            raise ValueError(f"eabf {spec.name}: walls on lambda need a non-periodic CV")
+        c = eabf_constants(p)
+        self.kappa, self.mass = c["kappa"], c["mass"]
+        self.limits = (lo, hi)
+        self.values = [0.0] * (nb + 1)
+        self.aux_names = [f"{self.cv_name}_lambda"]
+        # dummy particles
+        n0 = system.getNumParticles()
+        for f in system.getForces():
+            if isinstance(f, _ALL_PARTICLE_FORCES_REFUSED):
+                raise ValueError(f"eabf: the System has a {type(f).__name__}, which needs parameters for the dummy "
+                                 "particles; not supported in this version")
+        self.dummies = [system.addParticle(2.0 * self.mass), system.addParticle(2.0 * self.mass)]
+        for f in system.getForces():
+            if isinstance(f, _ALL_PARTICLE_FORCES_OK):
+                for _ in self.dummies:
+                    f.addParticle(0.0, 0.1, 0.0)
+        self.n_real = n0
+        bond = mm.HarmonicBondForce()
+        bond.addBond(self.dummies[0], self.dummies[1], 0.0, 0.0)  # k = 0: one molecule (wrapping, barostat)
+        system.addForce(bond)
+        self.uses_pbc = system.usesPeriodicBoundaryConditions()
+        if not self.uses_pbc:
+            tether = mm.CustomCompoundBondForce(2, f"0.5*{self.TETHER_K!r}*(((x1+x2)/2)^2+y1^2+z1^2+y2^2+z2^2)")
+            tether.addBond(self.dummies, [])
+            system.addForce(tether)
+        lam = mm.CustomCompoundBondForce(2, "x2-x1")
+        lam.addBond(self.dummies, [])
+        self.table_name = f"eabf_{self.name}"
+        two_pi = 2 * math.pi
+        cv = "cv_" + self.cv_name
+        if self.periodic:
+            expr = (f"0.5*{self.kappa!r}*d^2 + {self.table_name}(lw); "
+                    f"d = ds - {two_pi!r}*floor((ds+{math.pi!r})/{two_pi!r}); ds = {cv} - lam; "
+                    f"lw = lam - {two_pi!r}*floor((lam+{math.pi!r})/{two_pi!r})")
+        else:
+            m = 8 * math.ulp(max(abs(lo), abs(hi)))
+            expr = f"0.5*{self.kappa!r}*({cv} - lam)^2 + {self.table_name}(min(max(lam, {lo + m!r}), {hi - m!r}))"
+            for k in walls:
+                at, kw = p[k]["at"], p[k]["kappa"]
+                arg = f"(lam - {at!r})" if k == "lambda_upper_wall" else f"({at!r} - lam)"
+                expr += f" + {kw!r}*step({arg})*{arg}^2"
+        self.cvforce = mm.CustomCVForce(expr)
+        self.cvforce.addCollectiveVariable(cv, _cv_torchforce(pa, byname, self.cv_name, cuda_graphs))
+        self.cvforce.addCollectiveVariable("lam", lam)
+        self.table = mm.Continuous1DFunction(list(self.values), lo, hi, self.periodic)
+        self.cvforce.addTabulatedFunction(self.table_name, self.table)
+        if force_group is not None:
+            self.cvforce.setForceGroup(force_group)
+        self.force_index = system.addForce(self.cvforce)
+
+    def dummy_positions(self, xi0: float, box=None) -> list:
+        """Positions (nm) of the two dummies with lambda = xi0: centred in the box (PBC) or at the tether's origin."""
+        c = [0.0, 0.0, 0.0] if box is None else [0.5 * float(box[i][i]) for i in range(3)]
+        return [mm.Vec3(c[0] - 0.5 * xi0, c[1], c[2]), mm.Vec3(c[0] + 0.5 * xi0, c[1], c[2])]
+
+    def aux_from_state(self, st: mm.State) -> list:
+        """lambda = x2 - x1 from the State's positions (float64), for the Sidecar sample and colvar.dat."""
+        x = st.getPositions(asNumpy=True).value_in_unit(u.nanometer)
+        return [float(x[self.dummies[1], 0] - x[self.dummies[0], 0])]
+
+    def set_values(self, context: mm.Context, values) -> None:
+        if len(values) != len(self.values):
+            raise ValueError(f"eabf {self.name}: table has {len(values)} values, expected {len(self.values)}")
+        vals = [float(v) for v in values]
+        self.table.setFunctionParameters(vals, *self.limits)
+        self.cvforce.updateParametersInContext(context)
+        self.values = vals
+
+    def check_inside(self, s, step: int) -> None:
+        """Decision A5: lambda or xi outside the grid does not stop the run (PLUMED: no samples, no bias there)."""
 
 
 def _now():
@@ -284,11 +469,17 @@ class SegmentRunner:
         self.version = 0
         self.start_step = None  # step of the fresh start; segment boundaries are start_step + k * n
         self._files = {}
+        self.aux = None         # an object with aux_names / aux_from_state(State) (eabf: lambda), read with the CVs
+        self.last_aux = []
+        self.metric_source = None  # PathABias whose metric_from_state(State) is read with the CVs (string)
+        self.last_metric = None
 
     # ---- files (kept open during run(): re-opening per row costs ~20 ms on NFS)
     def _readout(self) -> tuple:
         """CV values (float64) and time (ps) at the current boundary (v0.3 §5.5)."""
         st = self.context.getState(getPositions=True)
+        self.last_aux = self.aux.aux_from_state(st) if self.aux is not None else []
+        self.last_metric = self.metric_source.metric_from_state(st) if self.metric_source is not None else None
         return self.bias.cv_values_from_state(st), st.getTime().value_in_unit(u.picosecond)
 
     @staticmethod
@@ -478,7 +669,9 @@ class SidecarRunner(SegmentRunner):
       strict: at update boundaries the MD waits for RESULT(b) before the commit. Checkpoints wait for the Sidecar
               checkpoint at b (joint checkpoint).
       async:  the MD never waits at boundaries; it commits the newest RESULT received so far and records
-              produced_at_step. Checkpoints persist the pending messages instead of waiting.
+              produced_at_step. Checkpoints persist the pending messages instead of waiting, unless the Sidecar is
+              more than K = sidecar.max_lag_checkpoints checkpoints behind (backpressure, decision D4; default 1,
+              None = no bound). A Sidecar gone for good stops the run at the next checkpoint (SidecarError).
     The start of a fresh run (READY + initial RESULT = version 0) and the end of the run (final Sidecar checkpoint)
     are sync points in both modes. Every wait is recorded in sidecar_sync.jsonl.
 
@@ -513,6 +706,9 @@ class SidecarRunner(SegmentRunner):
         opts = dict(config.extra.get("sidecar", {}) or {})
         self.mode, self.walker_id = mode, int(walker_id)
         self.update_stride = int(opts.get("update_stride", 1))
+        self.max_lag = opts.get("max_lag_checkpoints", 1)  # backpressure (protocol §5); strict / several walkers: 0
+        if self.max_lag is not None and (not isinstance(self.max_lag, int) or self.max_lag < 0):
+            raise ValueError(f"sidecar.max_lag_checkpoints {self.max_lag!r}: an integer >= 0, or null for no bound")
         self.sidecar_outdir = sidecar_outdir or os.path.join(outdir, "sidecar")
         self.sidecar_work_base = sidecar_work_base
         self.endpoint, self.launch = endpoint, launch
@@ -522,18 +718,25 @@ class SidecarRunner(SegmentRunner):
         self.cv_units = [c.units for c in bias.cvs]
         self.metad = metad
         self.lag = 1 if metad is not None else 0
-        if self.method_name == "metad" and metad is None:
-            raise ValueError("sidecar method 'metad' needs the PathBMetaD force: SidecarRunner(..., metad=PathBMetaD(...))")
+        self.aux = metad if metad is not None and hasattr(metad, "aux_from_state") else None
+        if self.method_name == "string":  # restrained string (docs/design_string.md): metric at every readout, strict
+            if mode != "strict":
+                raise ValueError("sidecar method 'string' runs in strict mode only (every iteration waits for all images)")
+            self.metric_source = bias
+        if self.method_name in ("metad", "opes", "eabf") and metad is None:
+            raise ValueError(f"sidecar method {self.method_name!r} needs the PathBMetaD force: "
+                             "SidecarRunner(..., metad=PathBMetaD(...))")
         if metad is not None:
             sched = [b.name for b in self.bias.biases if b.update_schedule]
             if sched:
-                raise ValueError(f"update_schedule of {sched} is not applied when the Sidecar runs method 'metad' "
+                raise ValueError(f"update_schedule of {sched} is not applied when the Sidecar runs method {metad.method!r} "
                                  "(one method per Sidecar); remove the schedule or run it separately")
             if isinstance(self.integrator, mm.CustomIntegrator):
                 self.log("WARNING: the MetaD hill timing (D1) assumes forces are evaluated at the start of each step "
                          "(OpenMM's built-in integrators); check it for this CustomIntegrator")
-            if self.method_name != "metad":
-                raise ValueError(f"a path B MetaD bias needs sidecar method 'metad', config has {self.method_name!r}")
+            if self.method_name != metad.method:
+                raise ValueError(f"a path B {metad.spec.kind} bias needs sidecar method {metad.method!r}, config has "
+                                 f"{self.method_name!r}")
             pace = metad.spec.parameters["pace"]
             if pace != self.n * self.update_stride:
                 raise ValueError(f"metad {metad.name}: pace {pace} != segment_steps {self.n} * update_stride "
@@ -542,6 +745,8 @@ class SidecarRunner(SegmentRunner):
         self.applied_step = None  # sample step of the last RESULT applied
         self.segment_index = 0    # segment boundaries since the start of the fresh run
         self.lag_pending = None   # lag 1: {"step": b, "update": bool, "update_id": int | None}, committed at b + 1
+        self.ckpt_seqs = []       # (step, seq) of the CHECKPOINT messages not yet known to be covered (backpressure)
+        self.ckpts_written = 0    # MD checkpoints written by this run() call
         self.wait_total = 0.0
         self._total = None
 
@@ -559,14 +764,17 @@ class SidecarRunner(SegmentRunner):
                                            "total_steps": self._total} if self.n_walkers > 1 else None,
                                     parent_pid=self.launcher_pid)
 
-    def _sync(self, step: int, what: str, wait_s: float) -> None:
+    def _sync(self, step: int, what: str, wait_s: float, **extra) -> None:
         self.wait_total += wait_s
         self._append(self.p_sync, json.dumps({"step": step, "what": what, "wait_s": round(wait_s, 6),
-                                              "incarnation": self.client.incarnation}) + "\n")
+                                              "incarnation": self.client.incarnation, **extra}) + "\n")
 
     def _send_sample(self, step: int, t: float, s, initial: bool, update: bool) -> None:
+        extra = {"aux": {"lambda": [float(x) for x in self.last_aux]}} if self.aux is not None else {}
+        if self.last_metric is not None:
+            extra["metric"] = [[float(v) for v in row] for row in self.last_metric]
         self.client.send(P.CV_SAMPLE, step, sim_time_ps=float(t), bias_version_used=self.version,
-                         cv=[float(x) for x in s], cv_units=self.cv_units, initial=initial, update=update)
+                         cv=[float(x) for x in s], cv_units=self.cv_units, initial=initial, update=update, **extra)
 
     def _wait_result(self, step: int, sync_step: int | None = None) -> dict:
         w = self.client.wait(lambda: step in self.client.results, f"RESULT step {step}", want=("result", step))
@@ -612,13 +820,16 @@ class SidecarRunner(SegmentRunner):
         if self.config is not None:
             dump_config(self.config, os.path.join(self.outdir, "config.resolved.yaml"))
         with open(self.p_colvar, "w") as fh:
-            fh.write("#! FIELDS step time_ps bias_version " + " ".join(self.bias.cv_names) + "\n")
+            fh.write("#! FIELDS step time_ps bias_version " + " ".join(self.bias.cv_names + self._aux_names()) + "\n")
         open(self.p_sync, "w").close()
         self._sync(step, "READY", self.client.open(None, 0, 0, ()))
         s, t = self._readout()
+        if self.metad is not None:
+            self.metad.check_inside(s, step)
         self.version = 0
         self.segment_index = 0
         self.lag_pending = None
+        self.ckpt_seqs, self.ckpts_written = [], 0
         self._send_sample(step, t, s, initial=True, update=True)
         r = self._wait_result(step)
         self._set_target(r["parameters"])
@@ -626,7 +837,7 @@ class SidecarRunner(SegmentRunner):
         with open(self.p_versions, "w"):
             pass
         self._record_version(step, r)  # version 0 = initial parameters incl. the Sidecar target at the start step
-        self._append(self.p_colvar, self._format_row(step, t, self.version, s))
+        self._append(self.p_colvar, self._format_row(step, t, self.version, list(s) + list(self.last_aux)))
         if self.n_walkers > 1:  # every walker has a checkpoint from the start on (common resume point; review P2-5)
             self._checkpoint(step)
         self.log(f"start run {self.run_id} at step {step} with sidecar ({self.mode}), segment {self.n} steps, "
@@ -644,6 +855,9 @@ class SidecarRunner(SegmentRunner):
         self.applied_step = sc["applied_step"]
         self.segment_index = sc["segment_index"]
         self.lag_pending = sc.get("lag_pending")
+        # checkpoints the Sidecar had not covered before the MD checkpoint still count for backpressure
+        self.ckpt_seqs = [(m["step"], m["seq"]) for m in sc["pending"] if m["message"] == P.CHECKPOINT]
+        self.ckpts_written = 0
         w = self.client.open(sc["ckpt_step"], sc["ckpt_seq"], sc["seq"], sc["pending"], resume_state=sc["state"])
         self._sync(step, "READY", w)
         # READY's target was put into client.results by the client. Strict only: in async (several walkers) the
@@ -667,7 +881,9 @@ class SidecarRunner(SegmentRunner):
             raise SidecarError(f"the launcher (pid {self.launcher_pid}) of the walkers is gone; stopping walker "
                                f"{self.walker_id} at step {step}")
         s, t = self._readout()
-        self._append(self.p_colvar, self._format_row(step, t, self.version, s))  # version in force at R_step
+        if self.metad is not None:  # before anything is written or sent: the last checkpoint stays a clean resume point
+            self.metad.check_inside(s, step)
+        self._append(self.p_colvar, self._format_row(step, t, self.version, list(s) + list(self.last_aux)))  # version in force at R_step
         if (step - self.start_step) % self.n == 0:  # a boundary on the segment grid
             self.segment_index += 1
             update = self.segment_index % self.update_stride == 0
@@ -687,6 +903,9 @@ class SidecarRunner(SegmentRunner):
                 self.client.poll()
         else:
             self._commit_newest(step)
+
+    def _aux_names(self) -> list:
+        return list(self.aux.aux_names) if self.aux is not None else []
 
     def _commit_newest(self, step: int) -> None:
         self.client.poll()
@@ -714,7 +933,8 @@ class SidecarRunner(SegmentRunner):
 
     def _checkpoint(self, step: int) -> None:
         final = self._total is not None and step >= self._total
-        self.client.send(P.CHECKPOINT, step)
+        m = self.client.send(P.CHECKPOINT, step)
+        self.ckpt_seqs.append((step, m["seq"]))
         # several walkers: async checkpoints are sync points too, so the walkers stay within one checkpoint interval
         # of each other (they keep two checkpoints) and the shared Sidecar never holds a walker for long (review P1-3)
         if self.mode == "strict" or self.n_walkers > 1 or (final and not self.client.gone):
@@ -723,13 +943,34 @@ class SidecarRunner(SegmentRunner):
             self._sync(step, "CHECKPOINT_DONE", w)
         else:
             self.client.poll()
+            self._backpressure(step)
+        self.ckpt_seqs = [(s, q) for s, q in self.ckpt_seqs if q > self.client.sc_ckpt[1]]
         lp = self.lag_pending
         if self.mode == "strict" and lp is not None and lp["update"] and lp["step"] == step and step in self.client.results:
             lp["update_id"] = self.client.results[step]["update_id"]  # RESULT(b) precedes DONE(b) on the connection
-        if final and self.client.gone:
-            self.log(f"WARNING sidecar gone: its last checkpoint is step {self.client.sc_ckpt[0]}; "
-                     f"{len(self.client.pending)} pending messages kept in state.json")
         super()._checkpoint(step)
+        self.ckpts_written += 1
+        if self.client.gone:  # async only (strict raised when it happened); decision D4: stop with a bounded backlog
+            raise SidecarError(f"the sidecar is gone (relaunches used up); MD checkpoint written at step {step} with "
+                               f"{len(self.client.pending)} pending messages (last sidecar checkpoint: step "
+                               f"{self.client.sc_ckpt[0]}). Run the same command again to resume: a new sidecar "
+                               f"receives the pending messages")
+
+    def _backpressure(self, step: int) -> None:
+        """async, one walker (protocol §5, decision D4): the Sidecar may lag at most K = max_lag_checkpoints MD
+        checkpoints. Every queue (Sidecar lanes, sockets) lies inside the pending buffer, which then never exceeds
+        (K + 1) checkpoint intervals of messages."""
+        k = self.max_lag
+        if k is None or self.client.gone or len(self.ckpt_seqs) <= k:
+            return
+        bstep, bseq = self.ckpt_seqs[-1 - k]
+        if self.client.sc_ckpt[1] >= bseq:
+            return
+        n = len(self.client.pending)
+        w = self.client.wait(lambda: self.client.sc_ckpt[1] >= bseq,
+                             f"CHECKPOINT_DONE step {bstep} (backpressure: sidecar more than {k} checkpoints behind)",
+                             want=("done", bstep), allow_gone=True)
+        self._sync(step, "BACKPRESSURE", w, behind=bstep, pending=n)
 
     def _extra_state(self) -> dict:
         c = self.client
@@ -740,6 +981,13 @@ class SidecarRunner(SegmentRunner):
         if self.metad is not None:
             sc["tables"] = {self.metad.name: self.metad.values}
         return {"sidecar": sc}
+
+    def _run(self, total_steps: int) -> None:
+        super()._run(total_steps)
+        if self.client.pending and not self.ckpts_written and self.context.getStepCount() >= total_steps:
+            # resumed at the last step with messages the Sidecar never checkpointed (e.g. it was gone, D4): the
+            # replay happened in open(); a final joint checkpoint records it
+            self._checkpoint(self.context.getStepCount())
 
     def run(self, total_steps: int) -> None:
         self._total = int(total_steps)

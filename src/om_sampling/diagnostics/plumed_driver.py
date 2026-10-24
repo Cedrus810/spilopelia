@@ -1,8 +1,11 @@
 """Offline numerical oracle: run `plumed driver` on frames for the same CV/bias specs (v0.3 §8; no openmm-plumed).
 
 Translation: groups -> COM (mass) / CENTER (geometric) virtual atoms; distance/angle/torsion -> DISTANCE/ANGLE/TORSION;
-combine -> COMBINE ... PERIODIC=NO; harmonic -> RESTRAINT; walls -> UPPER_WALLS / LOWER_WALLS; pbc=False -> NOPBC.
+combine -> COMBINE ... PERIODIC=NO; rmsd -> RMSD REFERENCE=<pdb> TYPE=...; pathmsd -> PATHMSD (components via an
+identity COMBINE); reference PDBs are written by run_driver (Angstrom %8.3f, weights %6.2f: give pre-rounded
+references to compare like with like); harmonic -> RESTRAINT; walls -> UPPER_WALLS / LOWER_WALLS; pbc=False -> NOPBC.
 metad -> METAD with GRID_*, replayed on a CV time series with READ (`metad_replay`, v0.3 §8 hill-history replay).
+opes_metad -> OPES_METAD (fixed SIGMA, no grid), replayed the same way (`opes_replay`, docs/design_opes.md O-V1).
 Atom indices are 0-based in specs and 1-based in PLUMED. Units: nm, kJ/mol (PLUMED defaults).
 Frames are written to xyz with 12 decimals and read back, so callers can feed both programs identical coordinates.
 """
@@ -19,9 +22,11 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")
 PLUMED_ROOT = os.path.join(ROOT, "plumed4dev")
 
 
-def plumed_input(cvs, biases, params: dict | None = None, use_pbc: bool = True) -> str:
+def plumed_input(cvs, biases, params: dict | None = None, use_pbc: bool = True, files: dict | None = None) -> str:
+    """files: filled with {file name: text} of the reference PDBs that rmsd / pathmsd need (run_driver writes them)."""
+    from ..spec.pdb import frames_text
     params = params or {}
-    lines, labels = [], {}
+    lines, labels, paths = [], {}, {}
 
     def ref(entry, center, pbc):
         if isinstance(entry, int):
@@ -34,6 +39,26 @@ def plumed_input(cvs, biases, params: dict | None = None, use_pbc: bool = True) 
         return labels[key]
 
     for cv in cvs:
+        if cv.kind in ("coordination", "contacts"):
+            raise NotImplementedError("pair CVs use a squared-distance quintic taper; PLUMED D_MAX is a different CV")
+        if cv.kind in ("rmsd", "pathmsd"):
+            if files is None:
+                raise ValueError("rmsd / pathmsd need reference files: pass files={} (run_driver does)")
+            p = cv.parameters
+            nopbc = "" if (use_pbc and cv.pbc) else " NOPBC"
+            if cv.kind == "rmsd":
+                files[f"ref_{cv.name}.pdb"] = frames_text(cv.atoms, [p["reference"]], [p["align"]], [p["displace"]])
+                lines.append(f"{cv.name}: RMSD REFERENCE=ref_{cv.name}.pdb TYPE={p['type'].upper()}"
+                             f"{' SQUARED' if p['squared'] else ''}{nopbc}")
+                continue
+            key = (cv.atoms, p["frames"], p["align"], p["displace"], p["lambda"], nopbc)
+            if key not in paths:
+                paths[key] = f"pm{len(paths)}"
+                files[f"{paths[key]}.pdb"] = frames_text(cv.atoms, p["frames"], p["align"], p["displace"])
+                lines.append(f"{paths[key]}: PATHMSD REFERENCE={paths[key]}.pdb LAMBDA={p['lambda']!r}{nopbc}")
+            comp = "sss" if p["component"] == "s" else "zzz"
+            lines.append(f"{cv.name}: COMBINE ARG={paths[key]}.{comp} PERIODIC=NO")
+            continue
         if cv.kind == "combine":
             p = cv.parameters
             fmt = lambda xs: ",".join(repr(float(x)) for x in xs)
@@ -95,8 +120,13 @@ def run_driver(workdir: str, frames: np.ndarray, box: np.ndarray | None, masses,
         fh.write("#! FIELDS index mass charge\n")
         for i, m in enumerate(masses):
             fh.write(f"{i} {float(m):.10f} 0.0\n")
+    files = {}
+    text = plumed_input(cvs, biases, params, use_pbc, files)
+    for name, content in files.items():
+        with open(os.path.join(workdir, name), "w") as fh:
+            fh.write(content)
     with open(os.path.join(workdir, "plumed.dat"), "w") as fh:
-        fh.write(plumed_input(cvs, biases, params, use_pbc))
+        fh.write(text)
     for f in ("COLVAR", "forces.dat"):
         if os.path.exists(os.path.join(workdir, f)):
             os.remove(os.path.join(workdir, f))
@@ -152,6 +182,8 @@ def metad_replay(workdir: str, steps, times, cv, cv_names, periods, bias, stride
             f"PACE={p['pace']} GRID_MIN={','.join(_plumed_bound(x) for x in p['grid_min'])} "
             f"GRID_MAX={','.join(_plumed_bound(x) for x in p['grid_max'])} "
             f"GRID_BIN={','.join(str(b) for b in p['grid_bin'])} FILE=HILLS FMT=%25.17g")
+    if p.get("interval") is not None:
+        line += f" INTERVAL={fmt(p['interval'])}"
     if "biasfactor" in p:
         line += f" BIASFACTOR={p['biasfactor']!r} TEMP={p['temperature']!r}"
     elif "temperature" in p:
@@ -208,6 +240,8 @@ def metad_replay_multi(workdir: str, steps, times, cvs_per_walker, cv_names, per
                 f"PACE={p['pace']} GRID_MIN={','.join(_plumed_bound(x) for x in p['grid_min'])} "
                 f"GRID_MAX={','.join(_plumed_bound(x) for x in p['grid_max'])} "
                 f"GRID_BIN={','.join(str(b) for b in p['grid_bin'])} WALKERS_MPI FILE=HILLS FMT=%25.17g")
+        if p.get("interval") is not None:
+            line += f" INTERVAL={fmt(p['interval'])}"
         if "biasfactor" in p:
             line += f" BIASFACTOR={p['biasfactor']!r} TEMP={p['temperature']!r}"
         lines += [line, f"PRINT ARG={','.join(cv_names)},{bias.name}.bias FILE=COLVAR FMT=%25.17g"]
@@ -231,3 +265,84 @@ def metad_replay_multi(workdir: str, steps, times, cvs_per_walker, cv_names, per
         hills[:, 1 + 2 * len(cv_names)] *= (g - 1.0) / g
     bias_w = [np.atleast_2d(np.loadtxt(os.path.join(workdir, f"COLVAR.{r}"), comments="#"))[:, -1] for r in range(nw)]
     return {"hills": hills[:, :2 + 2 * len(cv_names)], "bias": bias_w}
+
+
+OPES_FLAGS = (("fixed_sigma", "FIXED_SIGMA"), ("no_zed", "NO_ZED"), ("recursive_merge_off", "RECURSIVE_MERGE_OFF"))
+
+
+def opes_replay(workdir: str, steps, times, cv, cv_names, periods, bias, stride: int, timestep_ps: float,
+                plumed_root: str = PLUMED_ROOT) -> dict:
+    """Feed a CV time series to PLUMED OPES_METAD (same parameters, fixed SIGMA) with `plumed driver --noatoms`
+    (docs/design_opes.md O-V1). The grid parameters of the bias are ours (path B table) and are not passed: PLUMED's
+    OPES sums the kernels directly.
+
+    steps / times / cv as in metad_replay. Returns
+      "kernels": (n - 1, 1 + 2 d + 2) KERNELS rows [time, centres..., sigmas..., height, logweight] as deposited;
+      "colvar": rows [time, cv..., bias, rct, zed, neff, nker]; bias is V(s_k) before the kernel of step k, the other
+                components are set in update(), i.e. after it;
+      "dbias": (n, d) dV/ds at s_k (DUMPDERIVATIVES of the bias = -PLUMED's output force);
+      "state": the STATE file at the last step: {"zed", "sum_weights", "sum_weights2", "counter", "kernels":
+               rows [centres..., sigmas..., height]}.
+    """
+    os.makedirs(workdir, exist_ok=True)
+    steps = list(steps)
+    if steps != [k * stride for k in range(len(steps))]:
+        raise ValueError(f"samples must be at 0, {stride}, 2*{stride}, ...; got {steps[:4]}...")
+    p = bias.parameters
+    with open(os.path.join(workdir, "cv.dat"), "w") as fh:
+        fh.write("#! FIELDS time " + " ".join(cv_names) + "\n")
+        for n, per in zip(cv_names, periods):
+            if per > 0:
+                fh.write(f"#! SET min_{n} -pi\n#! SET max_{n} pi\n")
+        for t, row in zip(times, cv):
+            fh.write(f"{t:.17g} " + " ".join(f"{v:.17g}" for v in row) + "\n")
+    fmt = lambda xs: ",".join(repr(float(x)) for x in xs)
+    lines = [f"{n}: READ FILE=cv.dat VALUES={n} IGNORE_TIME IGNORE_FORCES" for n in cv_names]
+    line = (f"{bias.name}: OPES_METAD ARG={','.join(cv_names)} PACE={p['pace']} BARRIER={p['barrier']!r} "
+            f"TEMP={p['temperature']!r} SIGMA={fmt(p['sigma'])} FILE=KERNELS FMT=%25.17g "
+            f"STATE_WFILE=STATE STATE_WSTRIDE={steps[-1]}")
+    if p.get("biasfactor") is not None:
+        line += f" BIASFACTOR={'inf' if p['biasfactor'] == 'inf' else repr(float(p['biasfactor']))}"
+    for key, kw in (("epsilon", "EPSILON"), ("kernel_cutoff", "KERNEL_CUTOFF"),
+                    ("compression_threshold", "COMPRESSION_THRESHOLD")):
+        if p.get(key) is not None:
+            line += f" {kw}={float(p[key])!r}"
+    if p.get("sigma_min") is not None:
+        line += f" SIGMA_MIN={fmt(p['sigma_min'])}"
+    for key, kw in OPES_FLAGS:
+        if p.get(key):
+            line += f" {kw}"
+    lines.append(line)
+    comps = ",".join(f"{bias.name}.{c}" for c in ("bias", "rct", "zed", "neff", "nker"))
+    lines.append(f"PRINT ARG={','.join(cv_names)},{comps} FILE=COLVAR FMT=%25.17g")
+    lines.append(f"DUMPDERIVATIVES ARG={bias.name}.bias FILE=DERIV FMT=%25.17g")
+    with open(os.path.join(workdir, "plumed.dat"), "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    for f in ("COLVAR", "KERNELS", "DERIV", "STATE"):
+        if os.path.exists(os.path.join(workdir, f)):
+            os.remove(os.path.join(workdir, f))
+    env = dict(os.environ, LD_LIBRARY_PATH=os.path.join(plumed_root, "lib"), PLUMED_NUM_THREADS="1")
+    cmd = [os.path.join(plumed_root, "bin", "plumed"), "driver", "--noatoms", "--plumed", "plumed.dat",
+           "--trajectory-stride", str(stride), "--timestep", repr(float(timestep_ps))]
+    r = subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, text=True)
+    with open(os.path.join(workdir, "driver.log"), "w") as fh:
+        fh.write(r.stdout + r.stderr)
+    if r.returncode != 0:
+        raise RuntimeError(f"plumed driver rc={r.returncode}, see {workdir}/driver.log")
+    d = len(cv_names)
+    kernels = np.atleast_2d(np.loadtxt(os.path.join(workdir, "KERNELS"), comments="#"))
+    col = np.atleast_2d(np.loadtxt(os.path.join(workdir, "COLVAR"), comments="#"))
+    der = np.atleast_2d(np.loadtxt(os.path.join(workdir, "DERIV"), comments="#"))[:, 2].reshape(len(col), d)
+    state, rows = {}, []
+    with open(os.path.join(workdir, "STATE")) as fh:
+        for ln in fh:
+            t = ln.split()
+            if not t:
+                continue
+            if t[0] == "#!":
+                if t[1] == "SET" and t[2] in ("zed", "sum_weights", "sum_weights2", "counter"):
+                    state[t[2]] = float(t[3])
+            else:
+                rows.append([float(v) for v in t[1:2 + 2 * d]])  # drop time; centres, sigmas, height
+    state["kernels"] = np.array(rows).reshape(len(rows), 2 * d + 1)
+    return {"kernels": kernels, "colvar": col, "dbias": der, "state": state}
