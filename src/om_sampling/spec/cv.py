@@ -18,8 +18,12 @@ import re
 from dataclasses import dataclass, field
 
 GEOMETRIC_KINDS = {"distance": 2, "angle": 3, "torsion": 4}
-KINDS = tuple(GEOMETRIC_KINDS) + ("combine",)
-DEFAULT_UNITS = {"distance": "nm", "angle": "rad", "torsion": "rad", "combine": ""}
+PAIR_KINDS = ("coordination", "contacts")
+RMSD_KINDS = ("rmsd", "pathmsd")
+KINDS = tuple(GEOMETRIC_KINDS) + PAIR_KINDS + RMSD_KINDS + ("combine",)
+DEFAULT_UNITS = {"distance": "nm", "angle": "rad", "torsion": "rad", "combine": "",
+                 "coordination": "", "contacts": "", "rmsd": "nm", "pathmsd": ""}
+RMSD_TYPES = ("optimal", "simple")
 CENTERS = ("mass", "geometric")
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")  # used inside OpenMM global-parameter names "<bias>_<p>_<cv>"
 
@@ -38,6 +42,17 @@ class CVSpec:
         those (a group). A torsion may also be given as a single shortcut string "phi:<res>" / "psi:<res>".
     parameters: geometric -> optional "center" ("mass" | "geometric");
         combine -> "args" (names of geometric CVs), "coefficients", "offsets" (PLUMED PARAMETERS), "powers".
+        coordination -> atoms=(group A, group B), unique unordered non-self pairs of the Cartesian product;
+        contacts -> atoms=((a,b),...), explicit unique unordered pairs, optional per-pair "weights".
+        Both pair kinds take "r0" (nm), "nn" (even integer, default 6), and optionally both "cutoff_start"/"cutoff".
+        Switch = 1/(1+(r/r0)^nn), optionally multiplied by a quintic taper in squared distance. Dimensionless.
+        rmsd -> PLUMED RMSD (docs/rmsd_path.md): atoms = single atoms (order = PLUMED's whole-molecule chaining order);
+            "type" (required: "optimal" | "simple"), "squared" (default False), and either "reference" (n x 3, nm) with
+            optional "align" / "displace" weights (default 1), or "reference_pdb" (PLUMED format; then atoms come from
+            the file). nm (nm^2 if squared).
+        pathmsd -> PLUMED PATHMSD component "s" or "z" (use cv.path_cv for both): "lambda" (1/nm^2), and either
+            "frames" (list of n x 3, nm) with optional per-frame "align" / "displace", or "reference_pdb" (frames
+            separated by END). s dimensionless (1..N), z nm^2.
     """
     name: str
     kind: str
@@ -72,6 +87,12 @@ class CVSpec:
             if not (len(p["coefficients"]) == len(p["offsets"]) == len(p["powers"]) == n):
                 raise ValueError(f"CV {self.name}: args/coefficients/offsets/powers lengths differ")
             unknown = set(p) - {"args", "coefficients", "offsets", "powers"}
+        elif self.kind in PAIR_KINDS:
+            self._init_pairs()
+            return
+        elif self.kind in RMSD_KINDS:
+            self._init_rmsd()
+            return
         else:
             if p.get("center", "mass") not in CENTERS:
                 raise ValueError(f"CV {self.name}: center must be one of {CENTERS}")
@@ -81,6 +102,108 @@ class CVSpec:
             unknown = set(p) - {"center"}
         if unknown:
             raise ValueError(f"CV {self.name}: unknown parameters {sorted(unknown)}")
+
+    def _init_pairs(self):
+        """Static complete pairs; see docs/physics_contract.md for the switch and cutoff semantics."""
+        p = self.parameters
+        allowed = {"r0", "nn", "cutoff_start", "cutoff"}
+        if self.kind == "contacts":
+            allowed.add("weights")
+        if set(p) - allowed:
+            raise ValueError(f"CV {self.name}: unknown parameters {sorted(set(p) - allowed)}")
+        if isinstance(self.atoms, str) or not self.atoms:
+            raise ValueError(f"CV {self.name}: {self.kind} needs atom groups/pairs")
+        if self.kind == "coordination":
+            if len(self.atoms) != 2:
+                raise ValueError(f"CV {self.name}: coordination needs two atom groups")
+        elif any(not isinstance(e, tuple) or len(e) != 2 for e in self.atoms):
+            raise ValueError(f"CV {self.name}: contacts needs explicit two-atom pairs")
+        if "r0" not in p or not math.isfinite(float(p["r0"])) or float(p["r0"]) <= 0:
+            raise ValueError(f"CV {self.name}: r0 must be finite and > 0 (nm)")
+        p["r0"] = float(p["r0"])
+        nn = p.get("nn", 6)
+        if isinstance(nn, bool) or not isinstance(nn, int) or nn < 2 or nn % 2:
+            raise ValueError(f"CV {self.name}: nn must be a positive even integer >= 2")
+        p["nn"] = nn
+        if ("cutoff" in p) != ("cutoff_start" in p):
+            raise ValueError(f"CV {self.name}: cutoff and cutoff_start must be specified together")
+        if "cutoff" in p:
+            start, end = float(p["cutoff_start"]), float(p["cutoff"])
+            if not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end):
+                raise ValueError(f"CV {self.name}: need finite 0 <= cutoff_start < cutoff (nm)")
+            p.update(cutoff_start=start, cutoff=end)
+        if self.kind == "contacts":
+            weights = tuple(float(w) for w in p.get("weights", [1.0] * len(self.atoms)))
+            if len(weights) != len(self.atoms) or not all(math.isfinite(w) for w in weights):
+                raise ValueError(f"CV {self.name}: one finite weight per contact required")
+            p["weights"] = weights
+
+    def _init_rmsd(self):
+        """Reference structures, weights and options of rmsd / pathmsd (docs/rmsd_path.md). Inline arrays win over
+        reference_pdb when both are present (to_dict writes both: the file name is provenance)."""
+        import numpy as np
+        p = self.parameters
+        path = self.kind == "pathmsd"
+        key = "frames" if path else "reference"
+        allowed = {key, "reference_pdb", "align", "displace"} | ({"component", "lambda"} if path else {"type", "squared"})
+        if set(p) - allowed:
+            raise ValueError(f"CV {self.name}: unknown parameters {sorted(set(p) - allowed)}")
+        if key in p:
+            refs = list(p[key]) if path else [p[key]]
+            n_frames = len(refs)
+
+            def weights(name):
+                w = p.get(name)
+                if w is None:
+                    return [np.ones(len(refs[0]))] * n_frames
+                w = np.asarray(w, dtype=np.float64)
+                return [w] * n_frames if w.ndim == 1 else list(w)
+            align, displace = weights("align"), weights("displace")
+        elif "reference_pdb" in p:
+            from .pdb import read_frames
+            frames = read_frames(p["reference_pdb"])
+            if not path and len(frames) != 1:
+                raise ValueError(f"CV {self.name}: {p['reference_pdb']} has {len(frames)} frames, rmsd needs one")
+            if any(f["atoms"] != frames[0]["atoms"] for f in frames):
+                raise ValueError(f"CV {self.name}: frames of {p['reference_pdb']} must contain the same atoms in the same order")
+            if self.atoms and tuple(self.atoms) != tuple(frames[0]["atoms"]):
+                raise ValueError(f"CV {self.name}: atoms differ from those of {p['reference_pdb']}; omit atoms to use the file's")
+            object.__setattr__(self, "atoms", tuple(frames[0]["atoms"]))
+            refs = [f["xyz"] for f in frames]
+            align, displace = [f["align"] for f in frames], [f["displace"] for f in frames]
+        else:
+            raise ValueError(f"CV {self.name}: {self.kind} needs '{key}' or 'reference_pdb'")
+        if isinstance(self.atoms, str) or not self.atoms or any(isinstance(e, tuple) for e in self.atoms):
+            raise ValueError(f"CV {self.name}: {self.kind} needs a list of single atoms (no groups)")
+        n = len(self.atoms)
+        if len(set(self.atoms)) != n:
+            raise ValueError(f"CV {self.name}: duplicate atoms")
+        refs = [np.asarray(r, dtype=np.float64) for r in refs]
+        for name, arrs in (("reference", refs), ("align", align), ("displace", displace)):
+            shape = (n, 3) if name == "reference" else (n,)
+            if len(arrs) != len(refs) or any(a.shape != shape or not np.all(np.isfinite(a)) for a in arrs):
+                raise ValueError(f"CV {self.name}: every {name} must be finite with shape {shape}")
+        frz = lambda a: tuple(tuple(float(v) for v in r) for r in a) if a.ndim == 2 else tuple(float(v) for v in a)
+        if path:
+            if p.get("component") not in ("s", "z"):
+                raise ValueError(f"CV {self.name}: pathmsd component must be 's' or 'z' (cv.path_cv makes both)")
+            lam = float(p.get("lambda", float("nan")))
+            if not (math.isfinite(lam) and lam > 0):
+                raise ValueError(f"CV {self.name}: lambda must be finite and > 0 (1/nm^2)")
+            p.update(frames=tuple(frz(r) for r in refs), align=tuple(frz(a) for a in align),
+                     displace=tuple(frz(d) for d in displace), **{"lambda": lam})
+            if p["component"] == "z" and self.units == DEFAULT_UNITS["pathmsd"]:
+                object.__setattr__(self, "units", "nm^2")
+        else:
+            if p.get("type") not in RMSD_TYPES:
+                raise ValueError(f"CV {self.name}: rmsd type must be given explicitly, one of {RMSD_TYPES} "
+                                 "(PLUMED's silent default is simple)")
+            sq = p.get("squared", False)
+            if not isinstance(sq, bool):
+                raise ValueError(f"CV {self.name}: squared must be true or false")
+            p.update(reference=frz(refs[0]), align=frz(align[0]), displace=frz(displace[0]), squared=sq)
+            if sq and self.units == DEFAULT_UNITS["rmsd"]:
+                object.__setattr__(self, "units", "nm^2")
 
     @property
     def period(self) -> float:

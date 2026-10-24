@@ -14,6 +14,8 @@ import math
 
 import openmm as mm
 
+from ..cv.pairs import pair_indices
+
 TWO_PI = repr(2 * math.pi)
 PI = repr(math.pi)
 
@@ -36,7 +38,17 @@ def native_force(cvs, biases, masses, use_pbc: bool = True) -> mm.CustomCVForce:
         if cv.kind == "combine":
             continue
         pbc = use_pbc and cv.pbc
-        if all(isinstance(e, int) for e in cv.atoms):
+        if cv.kind in ("coordination", "contacts"):
+            p = cv.parameters
+            expr = f"w/(1+(r/{p['r0']!r})^{p['nn']})"
+            if "cutoff" in p:
+                start2, end2 = p["cutoff_start"]**2, p["cutoff"]**2
+                expr += f"*(1-t)^3*(1+3*t+6*t^2);t=min(1,max(0,(r*r-{start2!r})/{end2-start2!r}))"
+            f = mm.CustomBondForce(expr)
+            f.addPerBondParameter("w")
+            for i, (a, b) in enumerate(pair_indices(cv)):
+                f.addBond(a, b, [p["weights"][i] if cv.kind == "contacts" else 1.0])
+        elif all(isinstance(e, int) for e in cv.atoms):
             if cv.kind == "distance":
                 f = mm.CustomBondForce("r"); f.addBond(*cv.atoms, [])
             elif cv.kind == "angle":

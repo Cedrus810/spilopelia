@@ -17,7 +17,8 @@ Differences from the single-walker Worker (whose code paths are untouched):
     WALKERS_MPI: heights on the grid before the round, hills added in walker order), then the same table to every
     walker. async = each walker's hill as its sample arrives;
   * statistics per walker (analysis lane); logs carry the walker id.
-Only methods with on_round (metad) support several walkers.
+Only methods with on_round (metad, string) support several walkers. Optional method hooks: on_walker_sample (every
+sample of every walker, before rounds; string) and per_walker_targets (prepare returns {"<walker>": parameters}).
 """
 from __future__ import annotations
 
@@ -78,11 +79,11 @@ class MultiWorker(Worker):
                 self.outbox[w].append(m)
                 self.last_emitted[w]["result" if kind == P.RESULT else "done"] = (s["session"], step)
 
-    def _fatal(self, ctx, tb: str, m: dict) -> None:
+    def _fatal(self, ctx, tb: str, m: dict, code: str = "INTERNAL") -> None:
         for w in range(self.nw):
             s = self.W[w]
             if s["ident"] is not None:
-                self.emit({"ident": s["ident"]}, self.msg(P.ERROR, s["session"], walker=w, code="INTERNAL",
+                self.emit({"ident": s["ident"]}, self.msg(P.ERROR, s["session"], walker=w, code=code,
                                                           detail=tb[-2000:], ref_seq=None))
 
     # ---- I/O thread
@@ -301,6 +302,8 @@ class MultiWorker(Worker):
     def _method_sample(self, m, ctx, j):
         self._inject("method", m["step"])
         w = ctx["walker"]
+        if hasattr(self.method, "on_walker_sample"):  # methods that use every sample, not only rounds (string)
+            self.method.on_walker_sample(m)
         if not m["update"]:
             return
         if self.mode == "strict":
@@ -320,14 +323,22 @@ class MultiWorker(Worker):
             self.last_target = target
         self.target_step = m["step"]
         summary = self.method.summary(target) if target is not None else None
+        per_walker = getattr(self.method, "per_walker_targets", False)  # string: {"<walker>": its own parameters}
         for s in members:
+            params = target[str(s["walker_id"])] if per_walker and target is not None else target
             self.send_to(s["walker_id"], P.RESULT, step=s["step"], sample_seq=s["seq"], update_id=self.update_id,
-                         parameters=target, summary=summary)
+                         parameters=params, summary=summary)
         self.logs["results"].append({"step": m["step"], "walkers": [s["walker_id"] for s in members],
                                      "update_id": self.update_id, "summary": summary})
-        for step, t, center, h, walker in self.method.new_hills:
-            self.logs["hills"].append({"step": step, "time_ps": t, "center": center, "height": h, "walker": walker})
-        self.method.new_hills = []
+        if "hills" in self.logs:
+            for step, t, center, h, walker in self.method.new_hills:
+                self.logs["hills"].append({"step": step, "time_ps": t, "center": center, "height": h, "walker": walker})
+            self.method.new_hills = []
+        log_name = getattr(self.method, "log_name", None)
+        if log_name is not None:  # string: one record per completed iteration
+            for rec in self.method.new_records:
+                self.logs[log_name].append(rec)
+            self.method.new_records = []
 
     def _method_commit(self, m, ctx, j):
         self.method.on_commit(m)
@@ -377,8 +388,11 @@ class MultiWorker(Worker):
         self.log(f"READY {self.nw} walkers at step {step} (update_id {mp['update_id']})")
         for w in range(self.nw):
             newer = base is not None and own[w] != step
+            target = mp["target"]
+            if target is not None and getattr(self.method, "per_walker_targets", False):
+                target = target[str(w)]  # string: each walker gets its own centres
             self.send_to(w, P.READY, step=step, resume_step=step, last_seq=seqs[w], update_id=mp["update_id"],
-                         target=mp["target"], target_step=mp["target_step"], summary=mp["summary"],
+                         target=target, target_step=mp["target_step"], summary=mp["summary"],
                          state=base if newer else None)
 
     def _complete_checkpoint(self, j: Joint) -> None:

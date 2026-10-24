@@ -15,7 +15,11 @@ What is ported from PLUMED 2.10 (src/bias/MetaD.cpp, src/tools/Grid.cpp, src/too
   * bias at a CV value (GridBase::getValueAndDerivatives with spline): PLUMED's product-form cubic Hermite
     interpolation over the 2^d corners of the cell, using the stored derivatives;
   * height (MetaD::getHeight): h0, or h0 * exp(-V(s) / (kB T (gamma - 1))) for well-tempered, V from the grid;
-  * kB = 0.0083144621 kJ/mol/K (PLUMED tools/Tools.h).
+  * kB = 0.0083144621 kJ/mol/K (PLUMED tools/Tools.h);
+  * INTERVAL (one non-periodic CV; MetaD::evaluateGaussianAndDerivatives with doInt_, MetaD::getGaussianSupport): a
+    grid point x outside [lo, hi] gets the kernel evaluated at the nearest limit and derivative 0; a hill whose support
+    (center +- sqrt(12.5) sigma) crosses a limit updates every grid point.
+A CV value outside the grid is an error, as in PLUMED (Grid::getValue): CVOutsideGridError.
 Bit-for-bit identity with PLUMED is not claimed (numpy's vectorised exp may differ from libm by an ulp); the replay
 test (tests/metad) compares hills against `plumed driver` with a rounding-derived tolerance.
 
@@ -33,6 +37,10 @@ DP2CUTOFF = 6.25                         # PLUMED tools/Tools.h dp2cutoff
 STRETCH_A = 1.00193418799744762399       # PLUMED dp2cutoffA = 1 / (1 - exp(-dp2cutoff))
 STRETCH_B = -.00193418799744762399       # PLUMED dp2cutoffB = -exp(-dp2cutoff) / (1 - exp(-dp2cutoff))
 SUPPORT = math.sqrt(2.0 * DP2CUTOFF)
+
+
+class CVOutsideGridError(ValueError):
+    """A CV value outside the MetaD grid (PLUMED stops with "Looking for a value outside the grid")."""
 
 
 def _pbc(x):
@@ -88,23 +96,33 @@ class PlumedGrid:
         idx = [int(math.floor((x[i] - self.min[i]) / self.dx[i])) for i in range(self.d)]
         for i, k in enumerate(idx):
             if not 0 <= k < self.nbin[i]:
-                raise ValueError(f"CV {i} = {x[i]!r} is outside the MetaD grid [{self.min[i]}, {self.max_domain[i]}]")
+                raise CVOutsideGridError(f"CV {i} = {x[i]!r} is outside the MetaD grid [{self.min[i]}, "
+                                         f"{self.max_domain[i]}]")
         return idx
 
-    def add_hill(self, center, sigma, height) -> None:
-        """MetaD::addGaussian on a grid: value and derivatives of the kernel at every grid point of its support."""
+    def add_hill(self, center, sigma, height, interval=None) -> None:
+        """MetaD::addGaussian on a grid: value and derivatives of the kernel at every grid point of its support.
+        interval (lo, hi): PLUMED INTERVAL on a one-dimensional non-periodic grid (module docstring)."""
         c = self.cell(center)
         inv = [1.0 / s for s in sigma]
         per_axis = []
+        outside = None
         for i in range(self.d):
             nn = int(math.ceil(SUPPORT * sigma[i] / self.dx[i]))
-            k = np.arange(c[i] - nn, c[i] + nn + 1)
+            if interval is not None and (center[0] + SUPPORT * sigma[0] > interval[1]
+                                         or center[0] - SUPPORT * sigma[0] < interval[0]):
+                k = np.arange(self.nbin[i])        # getGaussianSupport returns getNbin(): every grid point
+            else:
+                k = np.arange(c[i] - nn, c[i] + nn + 1)
             if self.periodic[i]:
                 k = np.where(k < 0, self.nbin[i] - (-k) % self.nbin[i], k)
                 k = np.where(k >= self.nbin[i], k % self.nbin[i], k)
             else:
                 k = k[(k >= 0) & (k < self.nbin[i])]
             xx = self.min[i] + k.astype(np.float64) * self.dx[i]   # GridBase::getPoint
+            if interval is not None:  # evaluate at the nearest limit; derivative 0 outside (PLUMED int_der)
+                outside = (xx < interval[0]) | (xx > interval[1])
+                xx = np.where(xx < interval[0], interval[0], np.where(xx > interval[1], interval[1], xx))
             per_axis.append((k, self.difference(i, center[i], xx) * inv[i]))
         # every combination of axis neighbours (PLUMED's loop order does not matter for the per-point sums)
         mesh_k = np.meshgrid(*[a[0] for a in per_axis], indexing="ij")
@@ -116,6 +134,8 @@ class PlumedGrid:
         inside = dp2 < DP2CUTOFF
         bias = height * np.exp(-dp2)
         der = [np.where(inside, 0.0 - bias * mesh_dp[i] * inv[i] * STRETCH_A, 0.0) for i in range(self.d)]
+        if outside is not None:
+            der[0] = np.where(outside, 0.0, der[0])
         bias = np.where(inside, STRETCH_A * bias + height * STRETCH_B, 0.0)
         flat = mesh_k[self.d - 1]
         for i in range(self.d - 1, 0, -1):
@@ -211,6 +231,9 @@ class MetaDMethod:
         self.welltemp = self.biasfactor is not None
         self.grid_args = (list(p["grid_min"]), list(p["grid_max"]), [int(n) for n in p["grid_bin"]],
                           [period[cv] > 0 for cv in b.cvs])
+        self.interval = tuple(p["interval"]) if p.get("interval") is not None else None
+        if self.interval is not None and period[b.cvs[0]] > 0:
+            raise ValueError(f"metad {b.name}: interval cannot be used with a periodic CV (as PLUMED)")
         self.grid = PlumedGrid(*self.grid_args)
         self.hills = []          # [step, time_ps, center, height, walker]
         self.new_hills = []      # hills deposited since the worker last collected them (for the HILLS log)
@@ -245,7 +268,7 @@ class MetaDMethod:
                 h = (h * up) * fact
             recs.append([int(s["step"]), float(s["sim_time_ps"]), center, h, int(s.get("walker_id", 0))])
         for rec in recs:
-            self.grid.add_hill(rec[2], self.sigma, rec[3])
+            self.grid.add_hill(rec[2], self.sigma, rec[3], self.interval)
             self.hills.append(rec)
             self.new_hills.append(rec)
 
@@ -267,6 +290,6 @@ class MetaDMethod:
         self.hills = []
         for rec in state["hills"]:
             step, t, center, h = rec[:4]
-            self.grid.add_hill(center, self.sigma, h)
+            self.grid.add_hill(center, self.sigma, h, self.interval)
             self.hills.append([step, t, list(center), h, rec[4] if len(rec) > 4 else 0])
         self.new_hills = []
