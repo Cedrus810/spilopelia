@@ -34,7 +34,13 @@
   - **D3 Sidecar 的存储：** Sidecar 的 checkpoint 内容随 `CHECKPOINT_DONE` 交给 MD，由 MD 和自己的 checkpoint 一起写到 NFS，同步点上只有这一次 NFS 写；Sidecar 的工作目录放 `/dev/shm`，结果日志由后台线程搬回项目目录，不占同步路径；RESULT 先发送，再写日志。
   - **D2 多 walker：所有 walker 连同一个 Sidecar，由它合并 hills；用 ZeroMQ 代替 PLUMED 的 `WALKERS_MPI`**（用户 2026-10-16：“ZeroMQ 代替了 MPI。也行”）。多个 walker 怎么共用一张 GPU（NVIDIA MPS）是部署层面的问题，与 D2 无关，性能在高端卡上测。
 - **性能对照与 Phase 4 CV 设计（2026-10-16）**：读了 PLUMED 的性能教程 [10]。`plumed benchmark` 不进对照（理由见 §12：它排除了 GPU MD 里每步的 CPU–GPU 往返和同步，用户确认）；cutoff / 邻居表 / mask / 共享中间量 / 前向反向分开计时写进 Phase 4 的设计约束（§10）；测量方法写进 §12。
-- **Phase 3 进度（2026-10-16，正确性）**：单 walker 和多 walker（D2）的 strict / async WT-MetaD 完成，两轮 opus 审查（单 walker：1 P0 + 1 P1；多 walker：4 P1）都已修复并补了测试；证据在 `experiments/2026-10-16_phase3/RESULTS.md`，约定在 `docs/physics_contract.md` §5–§6，协议在 `docs/protocol.md`（esc.v2，§7）。剩下背压 / 缓冲溢出。
+- **Phase 3 进度（2026-10-16，正确性）**：单 walker 和多 walker（D2）的 strict / async WT-MetaD 完成，两轮 opus 审查（单 walker：1 P0 + 1 P1；多 walker：4 P1）都已修复并补了测试；证据在 `experiments/2026-10-16_phase3/RESULTS.md`，约定在 `docs/physics_contract.md` §5–§6，协议在 `docs/protocol.md`（esc.v2，§7）。背压 / 缓冲溢出在 2026-10-18 按 D4 完成（见下一条和 §10）。
+- **D4 背压（用户 2026-10-17）**：什么都不丢，背压靠 MD 在自己的 checkpoint 处阻塞。单 walker async 下，MD 最多领先 Sidecar K 个 checkpoint（`max_lag_checkpoints`，默认 K=1），超出就在 checkpoint 等；strict 和多 walker 本来就是 K=0。async 下 Sidecar 彻底消失（relaunch 用完）时，MD 用最后一个版本跑到下一个 checkpoint，写完 checkpoint 后报错退出，用同一条命令续跑，pending 补发给新的 Sidecar。analysis 样本不丢（§5.4 的"可按配置跳过"留到 Phase 4 有重分析时再做）。细节见 `docs/protocol.md` §5。
+- **路径 B 非周期表（用户 2026-10-19，N1–N4，方案 `docs/design_nonperiodic_tables.md`）**：N1 非周期 CV 的表参数夹到网格范围（或 interval）内，段边界读数时 CV 在网格外就停止运行（与 PLUMED 一致，新错误码 `CV_OUTSIDE_GRID`）；N2 支持 PLUMED 的一维 `INTERVAL`；N3 一个 MetaD bias 里周期与非周期 CV 混用时拒绝；N4 先用解析双阱验证，再用 ala2 在 GPU 上冒烟。已实现并验证（正确性），证据在 `experiments/2026-10-19_nonperiodic_tables/RESULTS.md`，约定在 `docs/physics_contract.md` §5。开发环境用 `openmm_dev`（用户 2026-10-19）。
+- **OPES_METAD（用户 2026-10-19，P1–P4，方案 `docs/design_opes.md`）**：P1 第一版只支持固定 SIGMA（ADAPTIVE 要用每步统计量，以后用段边界样本估计，写明和 PLUMED 不同）；P2 第一版只做单 walker 的 strict / async，不做 NLIST、EXCLUDED_REGION、EXTRA_BIAS、EXPLORE、多 walker；P3 MD 端用路径 B 网格表（网格由用户给）；P4 先做 PLUMED 重放、表误差、runner 测试，FES 检查要先报计划。
+- **OPES_METAD 实现（2026-10-20）**：按 P1–P4 完成，O-V1–O-V3 和 GPU 冒烟通过（正确性），见 `experiments/2026-10-20_opes/RESULTS.md`、contract §5.1。O-V4（FES）待报计划。
+- **Restrained string（用户 2026-10-20，S1–S6，方案 `docs/design_string.md`）**：S1 采用迭代式 restrained string，带平均力和度规（Maragliano 2006）；S2 一个 image 就是一个 walker，共用一个 Sidecar，新增方法 `string`，§7.4 的编排层这次不建轨迹池和任务队列（FFS、swarms 时再建）；S3 度规在读数时由 float64 Jacobian 按质量加权算出；S4 自由端点；S5 CV 单位不同时必须给每个 CV 的 `scale`；S6 κ、T、D、Δτ、迭代数都由用户给，不设收敛阈值。**用户要求这次只落设计文档，还没开工。**
+- **方法优先级（用户 2026-10-20）**：ABF 家族（§7.3，先做 ②-a 子采样 eABF/CZAR）要做，方案 `docs/design_abf.md`，用户已定 A1–A6（第一版：eABF + CZAR，单 walker，strict/async；lag 1；只做一维；PLUMED 默认参数；λ 出网格不停止、bias 为 0；先不用 PLUMED oracle——本地 PLUMED 没编进 DRR，用 numpy 参考 + 解析 FES），还没写代码；ML-CV（§8 mlcolvar）以后从其他项目接入，这个项目里不做训练；副本交换家族（§7 没有列）这次没有纳入。
 - **跨节点（`tcp://`）的 walker 暂不做（用户 2026-10-16）**：现在没有做跨节点实验的机器，181 / 183 以后再说。协议本身不依赖 IPC，但没有测过。
 
 ### 0.2 相对 v0.1 的修订（沿用 v0.2）
@@ -410,6 +416,8 @@ ala2 只能做冒烟（用户 2026-10-15："ala2 测不出来任何意义"），
 **OPES（用户 2026-10-15："慢慢实现"）**：OpenMM 本身没有 OPES。查过 openmm_dev：`openmm/app` 里只有 `metadynamics.py`，`openmm/`、`openmm/app/`、`openmmtools/` 的 .py 文件里都没有 "opes"。所以 OPES 要自己做，参考实现是 PLUMED 的 `src/opes/`。
 
 **兼容策略**：Python / YAML API 优先；PLUMED 输入子集的 parser 放在 P1 后期。和 PLUMED 对比时，只要求同一 CV/Bias 的语义一致，不需要第一天就支持完整的 `plumed.dat`。[2]
+2026-10-18 已补首批严格子集（基本几何 CV、非周期输出 COMBINE、静态 restraint/walls；不支持的输入按行报错），
+范围与段边界时序限制见 `docs/phase4_initial.md`；不是完整 PLUMED 执行器。
 
 ## 8. mlcolvar、PySAGES、PLUMED 的分工
 
@@ -608,9 +616,9 @@ openmm-ES/
 - [x] Sidecar 持有并合并 hills，更新 MD 侧的网格。 **（单 walker 和多 walker）**
 - [x] 单 walker `strict`：用 `plumed driver` 重放（`METAD` 参数相同，并开 `GRID_*`），对比 hill 历史和 bias 力。 **（hill 中心、高度、V(s)、dV/ds 都在舍入误差界内一致；表格插值与 PLUMED 网格插值的差异已量化）**
 - [x] 多 walker `strict` 的一致性；`async-lagged` 的版本记录；replay 测试。 **（2026-10-16，按 D2：共用一个 Sidecar（`sidecar/multi.py`），启动器 `runtime/multiwalker.py`；strict 与 PLUMED `WALKERS_MPI` 的 hill 完全一致，walker / Sidecar 崩溃续跑逐位一致；见 `docs/physics_contract.md` §6、`docs/protocol.md` §7）**
-- [ ] 模拟 Sidecar 迟到、消息乱序、缓冲溢出和重启恢复。 **（迟到、乱序、重启恢复已有测试；缓冲溢出 / 背压未做）**
+- [x] 模拟 Sidecar 迟到、消息乱序、缓冲溢出和重启恢复。 **（迟到、乱序、重启恢复已有测试；背压按 D4 实现（2026-10-18）：Sidecar 暂停时 pending 峰值 5 ≤ 推导上界 8，不设上界的反向对照为 14；证据见 `experiments/2026-10-17_phase3_backpressure/RESULTS.md`。两项 PLUMED 重放对照因 180 上 plumed 起不来，待在 181 补跑）**
 
-**Phase 3 进度（2026-10-16，181 / 2080 Ti，只做正确性）**：单 walker 和多 walker 的 strict / async WT-MetaD 完成，证据见 `experiments/2026-10-16_phase3/RESULTS.md`；剩下缓冲溢出 / 背压。
+**Phase 3 进度（2026-10-16，181 / 2080 Ti，只做正确性）**：单 walker 和多 walker 的 strict / async WT-MetaD 完成，证据见 `experiments/2026-10-16_phase3/RESULTS.md`；缓冲溢出 / 背压 2026-10-18 按 D4 完成，证据见 `experiments/2026-10-17_phase3_backpressure/RESULTS.md`。
 - hill 时序按 D1 对齐 PLUMED：边界 b 读 CV，`step(1)` 后提交含 hill b 的网格；strict 运行与测试里独立写的参考逐位一致，提前一步提交的反向对照在第一个 hill 之后的边界就分开。
 - Sidecar 的 METAD 网格是 PLUMED 源码的 numpy 移植，与 `plumed driver` 重放在舍入误差界内一致。
 - 协议升级到 esc.v2（D3）：Sidecar 状态存在 MD 的 checkpoint 里，Sidecar 工作目录在 `/dev/shm`。
@@ -622,7 +630,24 @@ openmm-ES/
 
 ### Phase 4 — 更复杂的 CV / mlcolvar / 性能优化
 
-- [ ] Torch 实现 coordination、contact map、RMSD / path CV 等。
+**首批实现方案（2026-10-18）：固定完整 pair 集。** `coordination` 在构造模块时展开两组原子的笛卡尔积，
+去掉 self-pair、把无序重复 pair 合并；`contacts` 使用显式、唯一的原子 pair（可带权重）。这两种都是标量，
+contact map 用每个 pair 一个 `contacts` CV 表达。pair 索引固定，所有 pair 每步都算，多个 CV 共用距离；
+不按初始构象删 pair，不维护动态邻居表，所以粒子移动或盒子变化不会漏邻居，代价仍是 O(P)。
+首版开关函数定义为 `s(r)=1/(1+(r/r0)^nn)`（正偶整数 nn，默认 6），可选在 `cutoff_start < cutoff` 区间
+乘 quintic smoothstep（`t=(r²-cutoff_start²)/(cutoff²-cutoff_start²)`，钳制在 [0,1]），
+从 1 平滑降到 0，cutoff 外严格为 0。截断区间也是 CV 身份的一部分；它不是
+PLUMED RATIONAL 的 D_MAX stretch，不能直接声称数值等价。前向使用平方距离计算，重合原子的梯度也有限。
+这一步只验证 TorchScript / 固定张量形状、数值和力；CUDA Graphs 实测及性能结论另行记录。
+
+后续若改为稀疏邻居表，必须先补 skin、每步位移/盒子失效检测和容量溢出拒绝的完整协议；
+仅在段边界重建不足以保证段内不漏 pair。首版不把稀疏邻居表或 Phase 4 整体标为完成。
+
+- [x] 首批 coordination / 显式 contacts / contact-map 标量分量（2026-10-18，CPU 数值与梯度验证；`docs/phase4_initial.md`）。
+- [x] RMSD / path CV（2026-10-19，PLUMED RMSD / PATHMSD 语义，与 `plumed driver` 对照；`docs/rmsd_path.md`，`experiments/2026-10-19_rmsd_path/RESULTS.md`）。发现 openmm-torch 的 `torch.jit.freeze` 会去掉 `.detach()`，规则写进 contract §1.2。
+- [x] OPES_METAD（2026-10-20，PLUMED 语义，固定 SIGMA，单 walker，路径 B 网格表；用户决定 P1–P4）：Sidecar 与 `plumed driver` 重放在测得的舍入噪声内一致、每次合并决策一致；strict 逐位一致、续跑逐位一致；ala2 GPU 冒烟。PLUMED 的力不等于 −∂V/∂s、表在 kernel cutoff 处的误差写为已知差异（contract §5.1；`experiments/2026-10-20_opes/RESULTS.md`）。FES 检查（O-V4，2026-10-20，183，32 × 8 ns）：重加权 FES 在统计误差内等于精确解，表与直接求和的差别在 FES 上不可见（`experiments/2026-10-20_opes_fes/RESULTS.md`）。
+- [x] 子采样 eABF + CZAR（§7.3 ②-a，2026-10-20，一维，用户决定 A1–A6）：估计量与独立 numpy 参考一致，力与解析一致，strict 逐位一致、续跑逐位一致，ala2 GPU 冒烟（`experiments/2026-10-20_eabf/RESULTS.md`，contract §5.2）。FES 检查（A-V4，183，32 × 48 ns）：CZAR 的 FES 在统计误差内等于精确解（RMSE 0.020 kJ/mol，分辨率 0.11 kJ/mol，`experiments/2026-10-20_eabf_fes/RESULTS.md`）；二维要 Poisson 积分，下一步。
+- [ ] 新 pair CV 的 CUDA Graphs 实测；RMSD 的性能实测（Jacobi 的 kernel 数）。
   **设计约束（2026-10-16，参考 PLUMED 团队的性能教程 [10]）：**
   - **cutoff 与邻居表。** coordination / contact 这类成对 CV 不加 cutoff 是 O(N²)；PLUMED 用开关函数的 `D_MAX` 让函数在 cutoff 外严格为 0，再配 linked-cell 和稀疏存储，降到 O(N)。我们的难点是 **CUDA Graphs 要求形状固定，而邻居表的长度是动态的**。候选做法：固定容量的邻居表加 mask（溢出时显式报错或重建 Context，不能悄悄截断），或者只在段边界重建邻居表。动手前先在设计稿里定方案，并测 graphs 开 / 关的代价。
   - **cutoff 改变了 CV 的定义。** `D_MAX` 截断后的 CV 与不截断的不同；与 `plumed driver` 对照时两边必须用同样的 `D_MAX`，误差要量化，不能当成数值噪声。
@@ -729,7 +754,7 @@ openmm-ES/
 - 第 0 步：数值部分和 G0 已完成，性能没测。
 - 第 1、2 步：已完成，在 ala2 上做过冒烟，并有正确性和系综测试。
 - 第 3 步（Sidecar）：已完成（2026-10-16），见 `experiments/2026-10-16_phase2/RESULTS.md`。
-- 第 4 步（strict WT-MetaD）：单 walker 和多 walker 已完成（2026-10-16，正确性），见 `experiments/2026-10-16_phase3/RESULTS.md`；背压未做。第 5 步里的多 walker 因此已经提前完成。
+- 第 4 步（strict WT-MetaD）：单 walker 和多 walker 已完成（2026-10-16，正确性），见 `experiments/2026-10-16_phase3/RESULTS.md`；背压 2026-10-18 完成（D4）。第 5 步里的多 walker 因此已经提前完成。
 - 当前状态以 `docs/STATUS.md` 为准。
 
 **V1 发布门槛**：`Torch CV/Bias`、`TorchForce`（路径 A + 路径 B）、`basic Sidecar`、`strict umbrella`、`strict single-walker WT-MetaD`、`checkpoint/restart`、`plumed driver 数值对照`、`在高端卡上的性能基准`，全部完成。**现状（2026-10-16）**：除"在高端卡上的性能基准"外，其余各项的功能和正确性都已完成（ala2 上验证；umbrella 只做了 2 个窗口的冒烟，没有生产规模的运行）。

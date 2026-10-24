@@ -98,6 +98,9 @@ Error codes:
 - `OUT_OF_ORDER`: a seq gap.
 - `BAD_MESSAGE`, `CONFIG_MISMATCH`, `STATE_CONFLICT`.
 - `INTERNAL`: a lane raised an exception; the worker exits right after sending it.
+- `CV_OUTSIDE_GRID` (2026-10-19): the MetaD method met a CV value outside its grid (PLUMED stops there too; physics
+  contract §5). The worker exits as for `INTERNAL`, but the MD raises `SidecarError` at once instead of relaunching:
+  a replay would fail the same way. The MD normally stops earlier, at its own readout check.
 
 Duplicates (seq < expected) are re-ACKed and not processed again.
 
@@ -184,16 +187,44 @@ otherwise `SidecarStateConflict` is raised; in async mode a different replay is 
 | start | wait `READY`, then wait for the initial `RESULT` (version 0) | same |
 | update boundary b | send sample, **wait** `RESULT(b)`, commit if the target differs | send sample, drain inbox, commit the newest `RESULT` received; record `produced_at_step` ≤ b (normally < b) |
 | other boundaries | send sample, do not wait | send sample, drain inbox, commit the newest `RESULT` |
-| checkpoint | send `CHECKPOINT`, **wait** `CHECKPOINT_DONE`, then write the MD checkpoint (pending buffer empty) | send `CHECKPOINT`, do not wait (several walkers: wait, §7). The MD checkpoint records the newest Sidecar checkpoint known and persists the pending buffer |
-| end of run | final checkpoint as above, then `BYE` | wait for the final `CHECKPOINT_DONE`. If the owned Sidecar goes away for good, warn and still write the MD checkpoint |
-| Sidecar slow / paused | MD waits (logged in `sidecar_sync.jsonl`) | MD keeps integrating with the last committed version |
+| checkpoint | send `CHECKPOINT`, **wait** `CHECKPOINT_DONE`, then write the MD checkpoint (pending buffer empty) | send `CHECKPOINT`; wait only if the Sidecar is more than K checkpoints behind (backpressure, below; several walkers: always wait, §7). The MD checkpoint records the newest Sidecar checkpoint known and persists the pending buffer |
+| end of run | final checkpoint as above, then `BYE` | wait for the final `CHECKPOINT_DONE`. If the owned Sidecar is gone for good: write the MD checkpoint, then `SidecarError` (below) |
+| Sidecar slow / paused | MD waits (logged in `sidecar_sync.jsonl`) | MD keeps integrating with the last committed version, until it is K + 1 checkpoints ahead; then it waits at the checkpoint (backpressure) |
 | Sidecar crashed, owned | relaunch, resync, continue; results identical | relaunch, resync, continue |
-| Sidecar restarted elsewhere (not owned) | MD waits until the new incarnation answers, then resyncs | MD continues and resyncs when the Sidecar is back |
-| relaunches exhausted | `SidecarError` | warn once, continue without the Sidecar; pending buffer kept and persisted |
+| Sidecar restarted elsewhere (not owned) | MD waits until the new incarnation answers, then resyncs | MD continues and resyncs when the Sidecar is back (waits at a checkpoint once K + 1 ahead) |
+| relaunches exhausted | `SidecarError` | warn, continue with the last committed version up to the next checkpoint, write it with the pending buffer, then `SidecarError`. The same command resumes and replays the pending buffer to a new Sidecar |
+
+**Backpressure (design §5.4; user decision D4, 2026-10-17).** Nothing is dropped: every sequenced message stays in
+the pending buffer until a Sidecar checkpoint covers it, and the Sidecar processes every message (no sample, hill,
+statistic or control message is skipped). The bound comes from blocking the MD at its own checkpoints.
+- **One bound covers every queue.** A message in a Sidecar lane queue, in a socket buffer or not yet sent has a seq
+  above the newest `ckpt_seq` the MD knows, so it is still in the MD's pending buffer. Sidecar → MD messages (RESULT,
+  DONE) are at most one per sample / CHECKPOINT. Bounding the pending buffer therefore bounds the lane queues and the
+  socket buffers too.
+- **strict, and several walkers:** the MD waits for `CHECKPOINT_DONE(c)` at every checkpoint c (as before), i.e. K = 0.
+- **async, one walker:** at its checkpoint c_j the MD waits until it holds the Sidecar checkpoint of c_{j−K}
+  (`sidecar: {max_lag_checkpoints: K}`, default **K = 1**; `null` = no bound, for negative controls). The wait is
+  logged as `BACKPRESSURE` in `sidecar_sync.jsonl`, only when the MD actually had to wait. Checkpoints still pending
+  from before a resume count (their CHECKPOINT messages are in the pending buffer).
+- **Bound.** Per checkpoint interval of `checkpoint_every` = c segments the MD sends at most c `CV_SAMPLE`, c
+  `COMMITTED` (at most one commit per segment) and one `CHECKPOINT`; the fresh start adds one sample and one commit.
+  The MD is at most K + 1 intervals ahead of the newest Sidecar checkpoint it knows, so the pending buffer never holds
+  more than (K + 1)·(2c + 1) + 2 messages (about 377 B each as JSON, measured in `tests/_out/sidecar/A_dead`).
+- **What K is.** A memory and `state.json` budget (how many restart points the Sidecar may lag behind), not a noise
+  threshold. A false block costs one wait at a checkpoint. It happens only when the Sidecar is slower than the MD over
+  K intervals, and without the bound the backlog would then grow for the rest of the run.
+- **A paused Sidecar** therefore stops an async MD after K + 1 checkpoint intervals (no liveness timeout, as in strict).
+- **A Sidecar gone for good** (owned, relaunches used up): the MD finishes the current checkpoint interval with the
+  last committed version (§5.4 of the design allows a fixed version with a warning), writes its checkpoint with the
+  pending buffer and raises `SidecarError`. A resume of a run that had already reached its last step replays the
+  pending buffer and writes a final joint checkpoint. Before 2026-10-17 the MD ran on to the end and the pending
+  buffer grew without bound and was rewritten into every `state.json`.
+- **Not done** (allowed by §5.4, not needed for a bound): skipping old analysis samples when the analysis lane is
+  behind (option for Phase 4's heavy analysis); coalescing intermediate async RESULTs (contract §5 already allows
+  skipping tables; an optimisation for 3D grids).
 
 **Not implemented:**
 - local fallback, i.e. the MD computing the update itself when the Sidecar is late (§5.3 option 2);
-- backpressure (§5.4): queues and the pending buffer are unbounded in memory (Phase 3: buffer overflow);
 - queue length and lag are logged only while the MD waits;
 - `tcp://` across nodes: deferred (§1).
 
@@ -202,7 +233,7 @@ otherwise `SidecarStateConflict` is raised; in async mode a different replay is 
 | Where | File | Content |
 |---|---|---|
 | MD outdir | `colvar.dat`, `bias_versions.jsonl`, `state.json`, `checkpoint_<step>.chk` | As in Phase 1. Version records add `update_id` and `produced_at_step` (MetaD: `tables` = the Sidecar summary instead of the table). `state.json` adds a `sidecar` block: Sidecar checkpoint and state, seq, `segment_index`, pending buffer; MetaD: active table, `lag_pending` |
-| MD outdir | `sidecar_sync.jsonl` | One line per wait: `step`, `what`, `wait_s`, `incarnation` (wall clock, not reproducible) |
+| MD outdir | `sidecar_sync.jsonl` | One line per wait: `step`, `what` (`READY`, `RESULT`, `CHECKPOINT_DONE`, `BACKPRESSURE`), `wait_s`, `incarnation` (wall clock, not reproducible); `BACKPRESSURE` lines add `behind` (the Sidecar checkpoint step waited for) and `pending` (buffer length before the wait) |
 | Sidecar durable dir (default `<MD outdir>/sidecar`) | `config.yaml`, `incarnation`, `sidecar.log`, `worker.out`, `pids.txt` | Config copy, start counter, log, stdout/stderr, PIDs launched by the MD |
 | Sidecar work dir (mirrored to the durable dir) | `stats.json`, `samples.jsonl`, `results.jsonl`, `commits.jsonl`, `hills.jsonl` (MetaD) | Statistics at the last checkpoint or rollback; processed samples; results sent (MetaD: summary instead of the table); commits reported; hills deposited (step, time, centre, height as deposited, walker) |
 | several walkers: `<outdir>/` | `pids.txt`, `sidecar/`, `w<k>/` | PIDs started by the launcher; the shared Sidecar's durable dir; walker k's MD outdir (as above, plus `walker.log` and its last two checkpoints `checkpoint_<step>.chk` + `state_<step>.json`) |
@@ -211,6 +242,16 @@ otherwise `SidecarStateConflict` is raised; in async mode a different replay is 
 - `schedule`: the biases' `update_schedule`.
 - `probe`: diagnostics for protocol tests. Its target depends on every sample and on its state.
 - `metad`: (WT-)MetaD hills and grid, PLUMED semantics (`docs/physics_contract.md` §5).
+- `string` (2026-10-21): restrained string, several walkers only (one image per walker), strict only; the MD adds
+  `metric` (the d × d CV metric tensor at the readout) to every CV_SAMPLE; RESULT / READY carry the walker's own
+  centres (method attribute `per_walker_targets`); one record per iteration in `string.jsonl`. Option
+  `sidecar.string.fixed_metric` (2026-10-22, negative controls): a d × d matrix used instead of the readout metric; the
+  readout average is then logged as `metric_readout`.
+- `eabf` (2026-10-20): subsampled eABF + CZAR, one walker; the MD adds `aux: {"lambda": [...]}` to every CV_SAMPLE
+  (the extended variable read at the boundary; optional field, other methods ignore it); colvar.dat gets a
+  `<cv>_lambda` column (`docs/physics_contract.md` §5.2).
+- `opes` (2026-10-20): OPES_METAD kernels, one walker; the target is V on the table grid; `hills.jsonl` holds one
+  record per deposited kernel (step, time, centre, sigma, height, logweight, nker, zed) (`docs/physics_contract.md` §5.1).
 
 ## 7. Multiple walkers: one shared Sidecar (decision D2, Phase 3; `sidecar/multi.py`, `runtime/multiwalker.py`)
 
