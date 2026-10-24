@@ -1,0 +1,36 @@
+sidecar:
+  method: string
+  walkers: 4
+  update_stride: 80
+  string:
+    bias: st
+    points:
+    - - -1.45
+      - 1.29
+    - - 1.22
+      - -1.22
+    h: 3.15924952163674e-05
+    discard_steps: 500
+cvs:
+- name: phi
+  kind: torsion
+  atoms: phi:1
+  pbc: true
+  units: rad
+- name: psi
+  kind: torsion
+  atoms: psi:1
+  pbc: true
+  units: rad
+biases:
+- name: st
+  kind: harmonic
+  cvs:
+  - phi
+  - psi
+  kappa:
+  - 200.0
+  - 200.0
+  at:
+  - -1.45
+  - 1.29
