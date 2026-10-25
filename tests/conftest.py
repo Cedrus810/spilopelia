@@ -11,7 +11,9 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-ALA2_DATA = "/home/ruigengji/miniforge3/envs/openmm_dev/lib/python3.12/site-packages/openmmtools/data/alanine-dipeptide-explicit"
+ALA2_DATA = os.environ.get("OM_ES_ALA2_DIR",
+                           "/home/ruigengji/miniforge3/envs/openmm_dev/lib/python3.12/site-packages/openmmtools/"
+                           "data/alanine-dipeptide-explicit")
 EPS64 = float(np.finfo(np.float64).eps)
 OUT = os.path.join(ROOT, "tests", "_out")  # scratch outputs of test runs (plumed driver files, restart dirs)
 
@@ -20,3 +22,9 @@ OUT = os.path.join(ROOT, "tests", "_out")  # scratch outputs of test runs (plume
 def ala2():
     import ala2_case
     return ala2_case.load()
+
+
+@pytest.fixture(scope="session")
+def protein():
+    import protein_case
+    return protein_case.load()

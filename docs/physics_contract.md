@@ -10,6 +10,7 @@ This file fixes the semantics that every runtime and backend must reproduce. Eac
 | 4 | Sidecar timing: update boundaries, strict / async, failures | 2 |
 | 5 | MetaD on path B: PLUMED semantics, hill timing (decision D1), table interpolation, non-periodic CVs; §5.1 OPES_METAD; §5.2 eABF | 3, 4 |
 | 6 | Multiple walkers (decision D2) | 3 |
+| 7 | Force backends: TorchForce (default) and the MOLINK leg (`run.force_backend`) | MOLINK M1 |
 
 The message-level rules are in `docs/protocol.md`; the decisions D1–D3 are in design doc §0.1.1.
 
@@ -60,6 +61,70 @@ PBC: atoms made whole by chaining in the given order (PLUMED makeWhole). Non-per
 `.detach()`; stop gradients with `torch.no_grad()` only (`experiments/2026-10-19_rmsd_path/s1.log`). Do not use
 `torch.linalg.eigh` (or other host-syncing linear algebra) in a TorchForce module: it breaks CUDA-graph capture (`s0.log`).
 
+**Known limitation, not fixed (2026-11-01; user decision 2026-11-01).** Trigger: a TorchScript-scripted CVSet (or frozen
+module) containing an OPTIMAL RMSD / PATHMSD with align = displace weights (the repeated-squaring branch,
+`lowest_eigvec4` inlined in `MSDBlock`), first called with grad-requiring positions, then called with plain positions
+**outside** `torch.no_grad()`: the output comes back with `requires_grad=True` (`.numpy()` raises). Not seen with
+unequal weights (Jacobi branch), for plain calls under `torch.no_grad()`, for a standalone call of the scripted
+`lowest_eigvec4`, or when the graph executor's optimization is off from process start (profiling executor off, or
+`_set_graph_executor_optimize(False)`; one process per setting). The mechanism inside TorchScript was not traced.
+Supported call modes: (a) grad-requiring positions (TorchForce, metric readout `metric_from_state`); (b) value-only
+evaluation under `torch.no_grad()` (`evaluate_cvs`). Plain calls outside `no_grad` are unsupported; the resulting error is
+left visible (no `.detach()` workaround, profiling executor not switched off globally). Evidence and scope: in the
+tested inputs and runtime paths no force error was found — gradients after grad → no_grad → grad equal the eager ones
+(`tests/torch_backend/test_rmsd.py::test_alternating_grad_modes` within the 1e4 eps64 floors; measured 2026-11-01: values
+identical, gradients ≤ 1.1e-16 from eager — recorded as evidence, not as an interface requirement), and the DHFR TorchForce probe (graphs on/off, replay on new positions, mixed vs double) agrees
+(`experiments/2026-11-01_perf_S0/RESULTS.md`). Reproduction: `experiments/2026-11-01_perf_S0/repro_requires_grad_leak.py`
+(call modes), `repro_executor_modes.py` (executor dependence); environment openmm_dev: Python 3.12.13, torch 2.12.0,
+OpenMM 8.5.2, CPU float64.
+
+### 1.3 gyrate, position and secondary-structure CVs (Phase 4, 2026-10-25; `docs/cv_gyrate_position_secondary.md`)
+
+`gyrate` = PLUMED GYRATION TYPE=RADIUS: Rg = sqrt(sum_i w_i |x_i - c|^2 / sum_i w_i) over a flat atom list, unit
+weights and the geometric centre by default (`center: geometric`; `center: mass` = MASS_WEIGHTED for both the centre
+and the sum); group PBC rule as everywhere (unwrapped relative to the first atom). `position` = PLUMED POSITION, one
+scalar CV per component x/y/z (`cv.position_cv`; single atom, or a group = CENTER/COM + POSITION): with `pbc: true`
+the point's coordinate is minimum-imaged against the origin (PLUMED's `pbcDistance(0, x)`); components are
+non-periodic and jump at cell boundaries, as in PLUMED; the box (virial) derivatives PLUMED sets for x/y/z are not
+propagated (as for every CV here). `alpharmsd` / `antibetarmsd` = PLUMED ALPHARMSD / ANTIBETARMSD: backbone N CA CB
+C O per residue (GLY uses HA2 in the CB slot; ACE/NME/NH2 are terminal groups, trimmed at chain ends by
+`residues: "all"`, an error if listed); 6-residue windows (alpha) / two 3-residue strands (antibeta: intra with
+j >= i+7, inter = window pairs of two chains, `style`); `type` required (drmsd | optimal | simple; PLUMED's default
+is drmsd); RATIONAL switch with r_0 = 0.08 nm, d_0 = 0, nn = 8, mm = 12 by default (PLUMED's compulsory keyword
+defaults), q = 1 handled by PLUMED's second-order series; `bondlength` = 0.17 nm (drmsd pair selection);
+`strands_cutoff` = 0 (off). The segment set is fixed at resolution. ANTIBETARMSD's strand translation
+(x_6 + mic(x_21 - x_6) - x_21 on atoms 15-29; segment-local 0-based 6 / 21 = the two strands' central CAs, PLUMED
+`CUTOFF_ATOMS=6,21`, which PLUMED uses as 0-based indices) and the STRANDS_CUTOFF distance (same CA pair) apply the
+minimum image only with `pbc: true` - a deliberate deviation: PLUMED minimum-images even under NOPBC (it always has
+a box), and a non-periodic System has none (zero box -> NaN). **Second deviation (user decision 2026-10-28:
+"还是改回去是对的 但是要写明白原因啊"): the translation is always applied.** PLUMED applies it only when
+`STRANDS_CUTOFF` > 0 (otherwise its alignment atoms default to 0, 0 and the shift is zero,
+`SecondaryStructureRMSD.cpp:150-151, 306-314`). Why we deviate: (a) without a cutoff PLUMED's value depends on the
+periodic image of the second strand - the same configuration with chain B shifted by one box vector gives ab = 0.183
+(compact) vs 0.056 (shifted) in `plumed driver`, the inter-chain pairs simply drop out; (b) OpenMM hands TorchForce
+positions wrapped per molecule, i.e. each chain separately, so inter-chain strand pairs are split in practice and
+PLUMED's rule would make energy / forces depend on OpenMM's wrapping and jump when a chain is rewrapped during MD.
+Measured on a trial of the PLUMED rule (2026-10-28): bonded two-chain protein on CUDA rel dF 3.4e-3 vs 7.8e-12 with
+the always-translate rule. The two rules give identical values whenever no strand pair is split, and always with
+`strands_cutoff` > 0 (A1: ≤ 8.3e-17 vs `plumed driver`); `plumed driver` comparisons of split frames without a
+cutoff differ by design. **Input positions on CUDA are wrapped per OpenMM molecule** (2026-10-28, A2): ANTIBETARMSD measures raw deltas inside
+a strand (no chaining, as PLUMED), so each strand must lie in one molecule (bonded chain) - true for real proteins; a
+bond-less test system gives image-dependent values. Evidence: `experiments/2026-10-25_cv_gyrate_position_secondary/
+RESULTS.md` (numpy reference, TorchScript, frozen TorchForce, finite differences) and
+`experiments/2026-10-28_v1_validation/RESULTS.md` (`plumed driver` values / bias energy / forces, CUDA A2).
+
+### 1.4 hydration (2026-11-01; `docs/cv_hydration.md`)
+
+`hydration`: atoms = (solvent atoms, solute atoms), two disjoint groups of single atoms; N = Σ_i [1 − Π_j (1 − S(r_ij))]
+with r_ij the pair distance (minimum image with `pbc: true`), S = 1 for r ≤ r_on, 0 for r ≥ r_off, and between them the
+§1.1 quintic smoothstep in r² (1 − S = t³(10 − 15t + 6t²), t = (r² − r_on²)/(r_off² − r_on²)). Each solvent atom counts
+at most once; as r_off − r_on → 0, N → the hard count of solvent atoms within the threshold of any solute atom. Exactly
+zero beyond r_off. Dimensionless, non-periodic. Complete fixed W × L pair set, no neighbour list (as §1.1). No PLUMED
+equivalent. Backend: the product is exp(Σ log max(q, 1e-30)) (`torch.prod`'s backward syncs with the host). Evidence:
+`tests/torch_backend/test_hydration.py` (numpy reference, finite differences, lattice-image invariance, once-per-solvent
+count, hard limit, CUDA Graph replay) and `experiments/2026-11-01_hydration_cv/RESULTS.md` (stored HSP90 frames vs the
+hard count; production System on CUDA).
+
 ## 2. Bias conventions (`src/om_sampling/spec/bias.py`)
 
 With d = diff(s, at):
@@ -101,8 +166,21 @@ at the end of a `run()`.
 
 **Restart.**
 - Uses `Context.createCheckpoint` / `loadCheckpoint` plus `state.json` (step, version, parameters, checkpoint file name). Rows and versions written after the checkpoint are truncated on resume.
+- Writing (2026-11-06, `docs/design_async_checkpoint.md`): the checkpoint bytes and `state.json` (compact JSON) are taken at
+  the checkpoint boundary; by default (`async_checkpoint`, run key `run.async_checkpoint`) a background thread writes them
+  (same files and order: `.chk` tmp + rename, then `state.json` tmp + rename, pruning last) while the MD continues. At most
+  one write is in flight; `run()` returns, and a Sidecar run sends BYE, only after the last write is on disk; a failed write
+  is raised at the next checkpoint / the end of `run()`. A crash during a write = a crash before that checkpoint: the
+  previous one is resumed (bitwise equal to the uninterrupted run, `tests/restart/test_async_checkpoint.py`).
 - Same platform, DeterministicForces: the resumed run is bitwise identical to the uninterrupted run, including colvar and versions (`tests/restart`).
 - `setPositions` / `setState` is not used. Repeating `setPositions` with identical coordinates changes a DeterministicForces trajectory (path A side finding).
+
+**Trajectory frames (`run.trajectory`, 2026-11-02).** `{every_steps, atoms, file}`: a DCD frame (`runtime/trajectory.py`, the `openmm.app.DCDFile` layout) of the boundary readout's State at the start step and at every boundary with (step − start_step) % every_steps = 0 (every_steps a multiple of n); positions as integrated (not re-wrapped). Not run identity. A resume cuts the file back to the checkpoint step like colvar.dat (the resumed file equals the uninterrupted one byte for byte except the creation-time title, Reference test); a file missing, of another layout or short of frames continues in `<stem>_from<step>.dcd`. Evidence `experiments/2026-11-02_trajectory/RESULTS.md`.
+
+**Run identity on resume (v1 tooling, 2026-10-27; decisions T7/T8/T10 of `docs/design_v1_tool.md`).**
+- A fresh start writes `identity.json` next to `state.json`: per CV `{kind, resolved atoms, pbc, parameters, units}` (secondary-structure CVs: the resolved `segments`; rmsd/path: the reference arrays as stored), per bias `{kind, cvs, parameters, update_schedule}`, plus `{segment_steps, update_stride, walkers, runner, mode}` and the platform name + precision. No hashes (§6.1 of the plan): the diff is by name.
+- Every resume compares it field by field. Any CV/bias identity field, the segment grid, `update_stride`, the mode or the walker count changed → the resume is refused with a named diff ("CV phi.atoms: [...] != [...]"). A platform/precision change refuses by default; `allow_platform_change=True` continues without the bitwise guarantees (logged). Library versions are not identity — they go to `run.json` (`api.Job`, T9).
+- An output without `identity.json` (predating this) resumes only with `allow_legacy_resume=True`, unchecked as before.
 
 **CV readout (§5.5).**
 - At each boundary: `getState(getPositions=True)`, then the same CVSet graph in float64 on `readout_device`.
@@ -288,12 +366,12 @@ well, 80 bins: table dV/dx − exact ≤ 6.8 kJ/mol/nm where q > 1e3 ε (max |dV
 force − exact ≤ 0.58 and ≤ 60 there. **FES effect (O-V4, 2026-10-20, `experiments/2026-10-20_opes_fes/RESULTS.md`):** on the double well (8 kT, 32 × 8 ns) the reweighted FES equals the exact F within statistical error (RMSE 0.028 kJ/mol, rms z 0.81), and reweighting with the table instead of the direct sum changes it by ≤ 0.016 kJ/mol (half its SE): not visible at FES level there.
 
 **Limits.** One walker (no `on_round`); no ADAPTIVE σ, NLIST, EXCLUDED_REGION, EXTRA_BIAS, CALC_WORK, EXPLORE (P1/P2).
-The Sidecar rebuilds the whole table at every deposition (Z and KDEnorm change V everywhere): O(nodes × kernels).
+The Sidecar rebuilds the whole table at every deposition (Z and KDEnorm change V everywhere). Since 2026-11-02 each kernel is evaluated only in its cutoff box (O(kernels × box) instead of O(nodes × kernels)), summed per node in kernel order, so the table is still a deterministic function of the kernel list; it differs from the previous full sum by ≤ 3.6e-15 kJ/mol (`experiments/2026-11-02_perf_sidecar/RESULTS.md`).
 
 ### 5.2 Subsampled eABF + CZAR on path B (Phase 4, 2026-10-20; `sidecar/methods/eabf.py`, `PathBEABF`, method `eabf`; design `docs/design_abf.md`, decisions A1–A6)
 
-`kind: eabf`, one CV (A3). PLUMED DRR semantics (2.10 `src/drr`) except where stated; no PLUMED oracle (the local build
-has no DRR action).
+`kind: eabf`, one CV (A3) or two CVs (2026-11-03, `docs/design_abf_2d.md`, decisions B1–B6; three are refused).
+PLUMED DRR semantics (2.10 `src/drr`) except where stated; no PLUMED oracle (the local build has no DRR action).
 
 | Item | Contract | Evidence |
 |---|---|---|
@@ -303,6 +381,25 @@ has no DRR action).
 | Bias table | U at the λ bin edges, U(e_{j+1}) = U(e_j) + factor_j ⟨κ(ξ−λ)⟩_j width, factor = clamp(2 count / FULLSAMPLES − 1, 0, MAXFACTOR); periodic: mean slope removed (closure) | A-V1 |
 | Timing | as MetaD D1 (A2): the table of boundary b is committed at b + 1 | A-V3: strict == local lag-1 reference bitwise; lag 0 diverges |
 | Restart | Sidecar state = both grids (counts, sums) + sample count; dummies in the OpenMM checkpoint | A-V3: crash + resume bitwise |
+
+**Two CVs (`EABF2DMethod`, B1–B6).**
+- Per CV: a dummy pair (λᵢ = x₂ᵢ − x₁ᵢ, its own k = 0 bond; without PBC its tether origin is offset in y, `PAIR_Y0`),
+  κᵢ = kT/wᵢ², mᵢ = κᵢτᵢ²/4π², optional per-CV kappa / tau / maxfactor / walls. Both CVs periodic (grid [−π, π]) or
+  both non-periodic; mixed is refused (one periodic flag per OpenMM table, B3).
+- Statistics: PLUMED's N-D grids (`DRRGridND`; address Σ shiftsᵢ·indexᵢ, first CV fastest); the CZAR gradient per axis
+  with DRR's 1D stencils along that axis; `store_getbias` clamps the factor by MAXFACTORS[i] component after component
+  (as PLUMED). Evidence B-V1: counts identical, sums / bias forces / CZAR ≤ 7.7e-12 vs an independent numpy reference.
+- Bias table: `Continuous2DFunction` on the bin-edge nodes ((n₁+1)×(n₂+1), first CV fastest), U = the least-squares
+  potential of the ABF bias field bᵢ = factorᵢ⟨fᵢ⟩ (`GradientIntegrator`: node Laplacian, Neumann / periodic, U(node 0)
+  = 0, factorised once, direct solve). **Only the conservative part of PLUMED's per-bin bias force acts on λ (B2).**
+  Evidence B-V2: second order (error ratio 3.7–4.0 per halving), pure curl → |U| ≤ 1.7e-3 of a same-size gradient
+  field's 0.99, 1D = cumulative sum, deterministic; 3–5 ms per solve at 36×36–64×64.
+- Output: the CZAR gradient is not integrated during a run (B5); `czar_fes_2d` integrates it offline on the sampled
+  bins (largest connected set).
+- Evidence B-V3 / B-V4: forces vs analytic with a bilinear table E ≤ 4.5e-13, F ≤ 1.2e-12 (with walls and clamp);
+  periodic nodes 5.7e-14, FD 2.5e-6 of |F| 527; strict == local lag-1 reference bitwise, lag 0 diverges; MD crash +
+  resume bitwise; the 1D run is bitwise unchanged by the 2D code. `tests/eabf/test_eabf_2d.py`,
+  `experiments/2026-11-03_eabf_2d/RESULTS.md`. FES-level check (B-V6, 2026-11-04, MullerBrown2D, 0.05 nm bins): **not matched** (CZAR gradient RMSE 37.9 kJ/mol/nm, rms z 30); most of it is the CZAR stencil's discretisation error on a grid twice as coarse as the narrowest well, the rest (rms z ≈ 10) is not attributed: the two-CV CZAR is not validated at the FES level (`experiments/2026-11-04_eabf_2d_fes/RESULTS.md`). Repeated on a smooth curved double well (wells 1.8–3 bins wide; `experiments/2026-11-04_eabf_2d_fes_v2/RESULTS.md`): CZAR gradient consistent with ∇U near the SE level (rms z 1.29; 1.13 vs the stencil's unbiased limit); the offline FES is within 0.065 kJ/mol on the low-energy core and 0.29 kJ/mol (max 1.1) over U ≤ 12 kJ/mol with each replica's own mask (rms z 2.6); integrated over one mask common to all replicas (bins with >= 5 samples in each; N picked after trying 1 and 5) the FES agrees within statistical error (RMSE 0.089 kJ/mol, rms z 1.13). Offline FES of several replicas should therefore use a common mask that leaves out bins with very few samples. `czar_fes_2d(methods, min_count)` does this since 2026-11-04 (a list of replicas → one common mask; min_count has no default); with it the barrier +1 kJ/mol control gives rms z 5.2 vs 1.13 for the exact FES.
 
 **Stated differences from PLUMED DRR:** statistics only at segment boundaries (FULLSAMPLES counts boundary samples);
 λ integrated by the system's integrator (its temperature and friction, not DRR's FRICTION / EXTTEMP); the bias acts
@@ -369,3 +466,20 @@ bias: the Sidecar's hills.
   there is no machine for those experiments yet (user 2026-10-16; 181/183 later).
 - Several walker processes sharing one GPU (e.g. NVIDIA MPS) is a deployment choice, not part of these semantics; its
   performance is to be measured on a 4090/5090.
+
+## 7. Force backends (MOLINK leg, 2026-11-05; `docs/design_molink_leg.md`)
+
+- `run.force_backend: torch` (default) puts path A on a TorchForce; `molink` puts the static biases on a MOLINKForce
+  running the C ABI module `ost_geom_bias` (`runtime/molink_force.py` `PathAMolink`). Same CV / bias semantics as §1–§2
+  (distance / angle / torsion / position with single-atom points; harmonic / upper_wall / lower_wall), same global
+  parameter names and order, same float64 §5.5 readout. Coordinates reach the module as float32 (MOLINK ABI), also on a
+  double Context. Unsupported kinds are refused, never silently computed by TorchForce. Path B (2026-11-05, M2): metad / opes_metad tables
+  (`PathBMolink`) and eabf (`PathBEABFMolink`) run on the same module; the table's spline coefficients are OpenMM's own
+  SplineFitter coefficients computed on the host (decision K2 (a)), so the bias equals PathBMetaD / PathBEABF to rounding
+  (`experiments/2026-11-05_molink_m2/RESULTS.md`).
+- Identity: with molink the identity's platform section records `force_backend: molink`; TorchForce runs' identity is
+  unchanged. Changing the backend on a resume refuses like a platform change (allow_platform_change=True overrides).
+- Evidence (`experiments/2026-11-05_molink_m1/RESULTS.md`): energy / forces vs TorchForce double within 3x TorchForce's
+  own mixed-vs-double difference (periodic triclinic and non-periodic), setParameter on the next evaluation, SegmentRunner
+  resume bitwise, api round trip.
+

@@ -20,10 +20,15 @@ from dataclasses import dataclass, field
 GEOMETRIC_KINDS = {"distance": 2, "angle": 3, "torsion": 4}
 PAIR_KINDS = ("coordination", "contacts")
 RMSD_KINDS = ("rmsd", "pathmsd")
-KINDS = tuple(GEOMETRIC_KINDS) + PAIR_KINDS + RMSD_KINDS + ("combine",)
+SS_KINDS = ("alpharmsd", "antibetarmsd")
+KINDS = tuple(GEOMETRIC_KINDS) + PAIR_KINDS + RMSD_KINDS + SS_KINDS + ("gyrate", "position", "hydration", "combine")
 DEFAULT_UNITS = {"distance": "nm", "angle": "rad", "torsion": "rad", "combine": "",
-                 "coordination": "", "contacts": "", "rmsd": "nm", "pathmsd": ""}
+                 "coordination": "", "contacts": "", "rmsd": "nm", "pathmsd": "",
+                 "gyrate": "nm", "position": "nm", "alpharmsd": "", "antibetarmsd": "", "hydration": ""}
 RMSD_TYPES = ("optimal", "simple")
+SS_TYPES = ("drmsd", "optimal", "simple")
+POSITION_COMPONENTS = ("x", "y", "z")
+ANTIBETA_STYLES = ("all", "intra", "inter")
 CENTERS = ("mass", "geometric")
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")  # used inside OpenMM global-parameter names "<bias>_<p>_<cv>"
 
@@ -53,6 +58,24 @@ class CVSpec:
         pathmsd -> PLUMED PATHMSD component "s" or "z" (use cv.path_cv for both): "lambda" (1/nm^2), and either
             "frames" (list of n x 3, nm) with optional per-frame "align" / "displace", or "reference_pdb" (frames
             separated by END). s dimensionless (1..N), z nm^2.
+        gyrate -> PLUMED GYRATION TYPE=RADIUS (docs/cv_gyrate_position_secondary.md): atoms = a flat list of single
+            atoms (no groups); Rg = sqrt(sum_i w_i |x_i - c|^2 / sum_i w_i) with w = 1 and c the geometric centre by
+            default ("center": "geometric"; PLUMED's default is unit weights), or w = masses ("center": "mass" =
+            PLUMED MASS_WEIGHTED). nm.
+        position -> PLUMED POSITION component x/y/z of one point ("component" required; cv.position_cv makes all
+            three): a single atom or a group (= CENTER/COM + POSITION). pbc=True (default) minimum-images the
+            point against the origin (PLUMED's pbcDistance(0, x)); pbc=False is NOPBC. nm.
+        alpharmsd / antibetarmsd -> PLUMED ALPHARMSD / ANTIBETARMSD (docs/cv_gyrate_position_secondary.md): no atoms;
+            "residues" = "all" or a list of 0-based residue indices (resolved against the Topology into
+            parameters["segments"], one 30-atom tuple each); "type" required (drmsd | optimal | simple; PLUMED's
+            default is drmsd); switch "r_0" (nm, default 0.08) / "d_0" / "nn" / "mm" (RATIONAL); "bondlength" (nm,
+            default 0.17, drmsd pair selection); antibetarmsd also "style" (all | intra | inter, default all) and
+            "strands_cutoff" (nm, 0 = off). Dimensionless (sum of switching functions).
+        hydration -> pocket hydration number (docs/cv_hydration.md): atoms = (solvent atoms, solute atoms), two
+            disjoint groups of single atoms (e.g. water oxygens, ligand heavy atoms); "r_on" < "r_off" (nm).
+            N = sum_i [1 - prod_j (1 - S(r_ij))], S = 1 for r <= r_on, 0 for r >= r_off, quintic smoothstep in r^2
+            between: each solvent atom counts at most once (-> the hard count of solvent atoms within (r_on+r_off)/2
+            of any solute atom as r_off - r_on -> 0). Dimensionless.
     """
     name: str
     kind: str
@@ -93,6 +116,29 @@ class CVSpec:
         elif self.kind in RMSD_KINDS:
             self._init_rmsd()
             return
+        elif self.kind in SS_KINDS:
+            self._init_secondary()
+            return
+        elif self.kind == "hydration":
+            self._init_hydration()
+            return
+        elif self.kind in ("gyrate", "position"):
+            default_center = "geometric" if self.kind == "gyrate" else "mass"   # PLUMED GYRATION: unit weights
+            if p.get("center", default_center) not in CENTERS:
+                raise ValueError(f"CV {self.name}: center must be one of {CENTERS}")
+            unknown = set(p) - {"center"}
+            if self.kind == "gyrate":
+                if isinstance(self.atoms, str) or not self.atoms:
+                    raise ValueError(f"CV {self.name}: gyrate needs a list of single atoms")
+                if any(isinstance(e, (list, tuple)) for e in self.atoms):
+                    raise ValueError(f"CV {self.name}: gyrate takes single atoms (a flat list), not groups")
+            else:
+                if p.get("component") not in POSITION_COMPONENTS:
+                    raise ValueError(f"CV {self.name}: position component must be one of {POSITION_COMPONENTS} "
+                                     "(cv.position_cv makes all three)")
+                unknown -= {"component"}
+                if isinstance(self.atoms, str) or not isinstance(self.atoms, tuple) or len(self.atoms) != 1:
+                    raise ValueError(f"CV {self.name}: position needs exactly one atom or group")
         else:
             if p.get("center", "mass") not in CENTERS:
                 raise ValueError(f"CV {self.name}: center must be one of {CENTERS}")
@@ -102,6 +148,20 @@ class CVSpec:
             unknown = set(p) - {"center"}
         if unknown:
             raise ValueError(f"CV {self.name}: unknown parameters {sorted(unknown)}")
+
+    def _init_hydration(self):
+        """Two atom groups and the switching window; disjointness is checked after resolution (cv.selection)."""
+        p = self.parameters
+        if set(p) - {"r_on", "r_off"}:
+            raise ValueError(f"CV {self.name}: unknown parameters {sorted(set(p) - {'r_on', 'r_off'})}")
+        if isinstance(self.atoms, str) or len(self.atoms) != 2:
+            raise ValueError(f"CV {self.name}: hydration needs atoms = (solvent atoms, solute atoms)")
+        if "r_on" not in p or "r_off" not in p:
+            raise ValueError(f"CV {self.name}: hydration needs r_on and r_off (nm)")
+        on, off = float(p["r_on"]), float(p["r_off"])
+        if not (math.isfinite(on) and math.isfinite(off) and 0 <= on < off):
+            raise ValueError(f"CV {self.name}: need finite 0 <= r_on < r_off (nm)")
+        p.update(r_on=on, r_off=off)
 
     def _init_pairs(self):
         """Static complete pairs; see docs/physics_contract.md for the switch and cutoff semantics."""
@@ -205,6 +265,51 @@ class CVSpec:
             if sq and self.units == DEFAULT_UNITS["rmsd"]:
                 object.__setattr__(self, "units", "nm^2")
 
+    def _init_secondary(self):
+        """alpharmsd / antibetarmsd parameters (docs/cv_gyrate_position_secondary.md). The segments themselves are
+        filled in by om_sampling.cv.protein.resolve_ss against a Topology (parameters["segments"], one 30-atom
+        tuple each)."""
+        p = self.parameters
+        allowed = {"type", "r_0", "d_0", "nn", "mm", "bondlength", "residues", "segments"}
+        if self.kind == "antibetarmsd":
+            allowed |= {"style", "strands_cutoff"}
+        if set(p) - allowed:
+            raise ValueError(f"CV {self.name}: unknown parameters {sorted(set(p) - allowed)}")
+        if p.get("type") not in SS_TYPES:
+            raise ValueError(f"CV {self.name}: {self.kind} type must be given explicitly, one of {SS_TYPES} "
+                             "(PLUMED's silent default is drmsd)")
+        residues = p.get("residues")
+        if residues != "all":
+            if not isinstance(residues, (list, tuple)) or not residues:
+                raise ValueError(f"CV {self.name}: residues must be \"all\" or a non-empty list of 0-based indices")
+            residues = [int(r) for r in residues]
+            if any(r < 0 for r in residues) or len(set(residues)) != len(residues):
+                raise ValueError(f"CV {self.name}: residues must be unique non-negative indices")
+            p["residues"] = tuple(residues)
+        r0 = float(p.get("r_0", 0.08))
+        d0 = float(p.get("d_0", 0.0))
+        if not (math.isfinite(r0) and r0 > 0) or not math.isfinite(d0):
+            raise ValueError(f"CV {self.name}: r_0 must be finite > 0 (nm) and d_0 finite")
+        nn = p.get("nn", 8)
+        mm = p.get("mm", 12)
+        for name, v in (("nn", nn), ("mm", mm)):
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise ValueError(f"CV {self.name}: {name} must be an integer >= 1")
+        if not nn < mm:
+            raise ValueError(f"CV {self.name}: need nn < mm (PLUMED RATIONAL)")
+        bl = float(p.get("bondlength", 0.17))
+        if not (math.isfinite(bl) and bl > 0):
+            raise ValueError(f"CV {self.name}: bondlength must be finite > 0 (nm)")
+        p.update(r_0=r0, d_0=d0, nn=nn, mm=mm, bondlength=bl)
+        if self.kind == "antibetarmsd":
+            style = p.get("style", "all")
+            if style not in ANTIBETA_STYLES:
+                raise ValueError(f"CV {self.name}: style must be one of {ANTIBETA_STYLES}")
+            cut = float(p.get("strands_cutoff", 0.0))
+            if not (math.isfinite(cut) and cut >= 0):
+                raise ValueError(f"CV {self.name}: strands_cutoff must be finite >= 0 (nm; 0 = off)")
+            p.update(style=style, strands_cutoff=cut)
+
     @property
     def period(self) -> float:
         """Period of the CV, 0.0 if non-periodic."""
@@ -214,6 +319,8 @@ class CVSpec:
     def resolved(self) -> bool:
         if self.kind == "combine":
             return True
+        if self.kind in SS_KINDS:
+            return "segments" in self.parameters
         if isinstance(self.atoms, str):
             return False
         return all(isinstance(a, int) or (isinstance(a, tuple) and all(isinstance(b, int) for b in a)) for a in self.atoms)
