@@ -3,6 +3,10 @@
 forward(positions (N, 3), box (3, 3)) -> s (n_cv,) in declaration order.
 One index_select of the atoms the CVs use, one index_add for all point centers, batched distance/angle/torsion,
 then the linear combinations. No .item(), no host sync, shapes fixed at construction (CUDA-Graph friendly).
+Kernel count per step matters (each TorchForce call is a forward + autograd backward; RTX 5090 ledger,
+experiments/2026-10-28_perf_ledger): when every point is a single atom the points are one direct gather of positions,
+each distance / angle / torsion batch is one gather, and a configuration of one geometric kind in declaration order
+returns its values without assembling s. These shortcuts give the same values as the general path.
 """
 from typing import List
 
@@ -10,8 +14,11 @@ import numpy as np
 import torch
 
 from ...cv.pairs import pair_indices
+from ...spec.cv import POSITION_COMPONENTS, SS_KINDS
 from .geometry import angle, mic, norm, periodic_wrap, torsion
+from .hydration import HydrationBlock
 from .rmsd import MSDBlock
+from .secondary import SecondaryBlock
 
 
 def _long(x) -> torch.Tensor:
@@ -29,6 +36,10 @@ class CVSet(torch.nn.Module):
     path_out: List[int]
     path_lam: List[float]
     path_z: List[bool]
+    pos_comp: List[int]
+    pos_pbc: List[bool]
+    ss_out: List[int]
+    hyd_out: List[int]
 
     def __init__(self, cvs: list, masses, use_pbc: bool):
         """cvs: resolved CVSpecs (om_sampling.cv.resolve); masses: per-atom masses (dalton) of the System;
@@ -39,6 +50,7 @@ class CVSet(torch.nn.Module):
         slot = {c.name: i for i, c in enumerate(cvs)}
         # ---- points (deduplicated) and their atom entries
         points, entries = {}, []  # key -> point id; entries (point, atom, ref atom, weight, unwrap)
+        spans = {}                # point id -> (first entry index, number of entries)
 
         def point_id(entry, center, pbc):
             group = entry if isinstance(entry, tuple) else (entry,)
@@ -52,6 +64,7 @@ class CVSet(torch.nn.Module):
                     if w.sum() <= 0:
                         raise ValueError(f"group {group}: total mass is zero")
                 w = w / w.sum()
+                spans[p] = (len(entries), len(group))
                 for a, wa in zip(group, w):
                     entries.append((p, a, group[0], wa, key[2]))
             return points[key]
@@ -59,8 +72,13 @@ class CVSet(torch.nn.Module):
         kinds = {"distance": [], "angle": [], "torsion": []}
         pairs, terms = {}, []
         msd_defs, rmsd_rows, path_rows = {}, [], []  # rmsd / pathmsd (docs/rmsd_path.md)
+        gyr_rows, pos_rows, ss_rows = [], [], []     # gyrate / position / secondary structure
+        hyd_rows = []                                # hydration (docs/cv_hydration.md)
         for c in cvs:
             if c.kind == "combine":
+                continue
+            if c.kind == "hydration":
+                hyd_rows.append(c)
                 continue
             if c.kind in ("rmsd", "pathmsd"):
                 p = c.parameters
@@ -76,7 +94,19 @@ class CVSet(torch.nn.Module):
                 else:
                     path_rows.append((msd_defs[key], slot[c.name], p["lambda"], 0 if p["component"] == "s" else 1))
                 continue
+            if c.kind in SS_KINDS:
+                ss_rows.append(c)
+                continue
             pbc = use_pbc and c.pbc
+            if c.kind == "gyrate":
+                pid = point_id(tuple(c.atoms), c.parameters.get("center", "geometric"), pbc)
+                e0, en = spans[pid]
+                gyr_rows.append((pid, e0, en, slot[c.name]))
+                continue
+            if c.kind == "position":
+                pid = point_id(c.atoms[0], c.parameters.get("center", "mass"), pbc)
+                pos_rows.append((pid, POSITION_COMPONENTS.index(c.parameters["component"]), pbc, slot[c.name]))
+                continue
             if c.kind in ("coordination", "contacts"):
                 for j, (a, b) in enumerate(pair_indices(c)):
                     pts = tuple(sorted((point_id(a, "mass", False), point_id(b, "mass", False))))
@@ -90,7 +120,9 @@ class CVSet(torch.nn.Module):
                 continue
             pts = [point_id(e, c.parameters.get("center", "mass"), pbc) for e in c.atoms]
             kinds[c.kind].append((pts, pbc, slot[c.name]))
-        atoms = sorted({e[1] for e in entries} | {e[2] for e in entries} | {a for k in msd_defs for a in k[0]})
+        atoms = sorted({e[1] for e in entries} | {e[2] for e in entries} | {a for k in msd_defs for a in k[0]}
+                       | {a for c in ss_rows for seg in c.parameters["segments"] for a in seg}
+                       | {a for c in hyd_rows for group in c.atoms for a in group})
         local = {a: i for i, a in enumerate(atoms)}
         blocks, offsets, off = [], [], 0
         for key in msd_defs:  # insertion order = block id
@@ -119,12 +151,23 @@ class CVSet(torch.nn.Module):
         self.register_buffer("e_w", _f64([e[3] for e in entries]))
         self.register_buffer("e_unwrap", torch.tensor([e[4] for e in entries], dtype=torch.bool))
         self.unwrap = bool(use_pbc and any(e[4] for e in entries))
+        # atom-only fast path: every point is one atom (weight 1, no unwrap) -> P is one gather of positions, no
+        # x / xe / index_add chain (fewer kernels per step; values identical: x * 1.0 and 0 + x are exact).
+        # Entries are created one per point in point order, so then xe == P.
+        self.direct = all(spans[pt][1] == 1 for pt in spans) and not self.unwrap
+        self.register_buffer("p_atom", _long([entries[spans[pt][0]][1] for pt in range(len(points))]))
+        self.need_x = bool(blocks) or bool(ss_rows) or bool(hyd_rows) or not self.direct   # blocks index x (local)
         for k, rows in kinds.items():
             n = {"distance": 2, "angle": 3, "torsion": 4}[k]
             self.register_buffer(f"{k}_pts", _long([r[0] for r in rows]).reshape(-1, n))
             self.register_buffer(f"{k}_pbc", torch.tensor([r[1] for r in rows], dtype=torch.bool).reshape(-1, 1))
             self.register_buffer(f"{k}_out", _long([r[2] for r in rows]))
         self.n_distance, self.n_angle, self.n_torsion = (len(kinds[k]) for k in ("distance", "angle", "torsion"))
+        # one geometric kind only, outputs in declaration order: s is that kind's values (no zeros + index_copy)
+        geo = [k for k in ("distance", "angle", "torsion") if kinds[k]]
+        only_geo = (len(geo) == 1 and not pairs and not msd_defs and not gyr_rows and not pos_rows and not ss_rows
+                    and not hyd_rows and not any(c.kind == "combine" for c in cvs))
+        self.sole = geo[0] if only_geo and [r[2] for r in kinds[geo[0]]] == list(range(len(cvs))) else ""
         self.n_pairs = len(pairs)
         self.register_buffer("pair_pts", _long([k[:2] for k in pairs]).reshape(-1, 2))
         self.register_buffer("pair_pbc", torch.tensor([k[2] for k in pairs], dtype=torch.bool).reshape(-1, 1))
@@ -132,7 +175,39 @@ class CVSet(torch.nn.Module):
         self.register_buffer("t_out", _long([t[1] for t in terms]))
         for name, col in (("t_r02", 2), ("t_power", 3), ("t_start2", 4), ("t_end2", 5), ("t_weight", 7)):
             self.register_buffer(name, _f64([t[col] for t in terms]))
+            self.register_buffer(name + "_f32", _f64([t[col] for t in terms]).float())  # mixed precision: no cast per step
         self.register_buffer("t_cut", torch.tensor([t[6] for t in terms], dtype=torch.bool))
+        self.any_cutoff = any(t[6] for t in terms)
+        self.pair_identity = [t[0] for t in terms] == list(range(len(pairs)))
+        # ---- gyrate / position / secondary structure (docs/cv_gyrate_position_secondary.md)
+        self.n_gyrate = len(gyr_rows)
+        self.register_buffer("g_entry", _long([e for (_, e0, en, _) in gyr_rows for e in range(e0, e0 + en)]))
+        self.register_buffer("g_cv", _long([j for j, (_, e0, en, _) in enumerate(gyr_rows) for _ in range(e0, e0 + en)]))
+        self.register_buffer("g_pt", _long([r[0] for r in gyr_rows]))
+        self.register_buffer("g_out", _long([r[3] for r in gyr_rows]))
+        self.n_position = len(pos_rows)
+        self.register_buffer("pos_pt", _long([r[0] for r in pos_rows]))
+        self.pos_comp = [r[1] for r in pos_rows]       # python ints/bools: no host sync in forward
+        self.pos_pbc = [r[2] for r in pos_rows]
+        self.register_buffer("pos_comp_t", _long(self.pos_comp))
+        self.register_buffer("pos_pbc_t", torch.tensor(self.pos_pbc, dtype=torch.bool).reshape(-1, 1))
+        self.pos_any_pbc = any(self.pos_pbc)
+        self.pos_all_pbc = bool(pos_rows) and all(self.pos_pbc)
+        self.register_buffer("pos_out", _long([r[3] for r in pos_rows]))
+        self.ss_blocks = torch.nn.ModuleList([
+            SecondaryBlock([local[a] for seg in c.parameters["segments"] for a in seg],
+                           c.kind, bool(use_pbc and c.pbc), c.parameters["type"], c.parameters["r_0"],
+                           c.parameters["d_0"], c.parameters["nn"], c.parameters["mm"],
+                           c.parameters["bondlength"], c.parameters.get("strands_cutoff", 0.0))
+            for c in ss_rows])
+        self.ss_out = [slot[c.name] for c in ss_rows]
+        self.register_buffer("ss_out_t", _long(self.ss_out))            # device copy (no H2D in forward)
+        self.hyd_blocks = torch.nn.ModuleList([
+            HydrationBlock([local[a] for a in c.atoms[0]], [local[a] for a in c.atoms[1]], c.parameters["r_on"],
+                           c.parameters["r_off"], bool(use_pbc and c.pbc))
+            for c in hyd_rows])
+        self.hyd_out = [slot[c.name] for c in hyd_rows]
+        self.register_buffer("hyd_out_t", _long(self.hyd_out))
         # ---- combinations (args are geometric CVs)
         period = {c.name: c.period for c in cvs}
         comb = [c for c in cvs if c.kind == "combine"]
@@ -153,43 +228,82 @@ class CVSet(torch.nn.Module):
             v = torch.where(pbc, mic(v, box), v)
         return v
 
+    def _bonds(self, P: torch.Tensor, pts: torch.Tensor) -> torch.Tensor:
+        """All points of a batch of distance / angle / torsion in one gather -> (n, k, 3)."""
+        k = pts.shape[1]
+        return P.index_select(0, pts.reshape(-1)).reshape(-1, k, 3)
+
+    def _mic_rows(self, v: torch.Tensor, pbc: torch.Tensor, box: torch.Tensor) -> torch.Tensor:
+        """v (n, m, 3): minimum image of every vector where the CV's pbc flag (n, 1) is set."""
+        if not self.use_pbc:
+            return v
+        m = v.shape[1]
+        return torch.where(pbc.unsqueeze(2), mic(v.reshape(-1, 3), box).reshape(-1, m, 3), v)
+
     def forward(self, positions: torch.Tensor, box: torch.Tensor) -> torch.Tensor:
-        x = positions.index_select(0, self.atoms)
-        xe = x.index_select(0, self.e_atom)
-        if self.unwrap:
-            xr = x.index_select(0, self.e_ref)
-            xe = torch.where(self.e_unwrap.unsqueeze(1), xr + mic(xe - xr, box), xe)
-        w = self.e_w.to(x.dtype).unsqueeze(1)
-        P = torch.zeros((self.n_points, 3), dtype=x.dtype, device=x.device).index_add(0, self.e_point, xe * w)
-        s = torch.zeros((self.n_cv,), dtype=x.dtype, device=x.device)
+        if self.need_x:
+            x = positions.index_select(0, self.atoms)
+        else:
+            x = positions
+        if self.direct:
+            P = positions.index_select(0, self.p_atom)
+            xe = P
+        else:
+            xe = x.index_select(0, self.e_atom)
+            if self.unwrap:
+                xr = x.index_select(0, self.e_ref)
+                xe = torch.where(self.e_unwrap.unsqueeze(1), xr + mic(xe - xr, box), xe)
+            w = self.e_w.to(x.dtype).unsqueeze(1)
+            P = torch.zeros((self.n_points, 3), dtype=x.dtype, device=x.device).index_add(0, self.e_point, xe * w)
+        s = torch.zeros((0,), dtype=positions.dtype, device=positions.device)
+        if self.sole == "":
+            s = torch.zeros((self.n_cv,), dtype=positions.dtype, device=positions.device)
         if self.n_distance > 0:
-            p = self.distance_pts
-            s = s.index_copy(0, self.distance_out, norm(self._vec(P, p[:, 0], p[:, 1], self.distance_pbc, box)))
+            Q = self._bonds(P, self.distance_pts)
+            v = self._mic_rows(Q[:, 1:2] - Q[:, 0:1], self.distance_pbc, box)
+            val = norm(v.squeeze(1))
+            if self.sole == "distance":
+                return val
+            s = s.index_copy(0, self.distance_out, val)
         if self.n_angle > 0:
-            p = self.angle_pts
-            r1 = self._vec(P, p[:, 1], p[:, 0], self.angle_pbc, box)
-            r2 = self._vec(P, p[:, 1], p[:, 2], self.angle_pbc, box)
-            s = s.index_copy(0, self.angle_out, angle(r1, r2))
+            Q = self._bonds(P, self.angle_pts)
+            r = self._mic_rows(Q[:, 0::2] - Q[:, 1:2], self.angle_pbc, box)    # r1 = p0 - p1, r2 = p2 - p1
+            r12 = r.unbind(1)
+            val = angle(r12[0], r12[1])
+            if self.sole == "angle":
+                return val
+            s = s.index_copy(0, self.angle_out, val)
         if self.n_torsion > 0:
-            p = self.torsion_pts
-            b0 = self._vec(P, p[:, 0], p[:, 1], self.torsion_pbc, box)
-            b1 = self._vec(P, p[:, 1], p[:, 2], self.torsion_pbc, box)
-            b2 = self._vec(P, p[:, 2], p[:, 3], self.torsion_pbc, box)
-            s = s.index_copy(0, self.torsion_out, torsion(b0, b1, b2))
+            Q = self._bonds(P, self.torsion_pts)
+            b = self._mic_rows(Q[:, 1:] - Q[:, :-1], self.torsion_pbc, box).unbind(1)    # b0, b1, b2
+            val = torsion(b[0], b[1], b[2])
+            if self.sole == "torsion":
+                return val
+            s = s.index_copy(0, self.torsion_out, val)
         if self.n_pairs > 0:
             p = self.pair_pts
             v = self._vec(P, p[:, 0], p[:, 1], self.pair_pbc, box)
-            r2 = (v * v).sum(-1).index_select(0, self.t_pair)
-            start2, end2 = self.t_start2.to(x.dtype), self.t_end2.to(x.dtype)
+            r2 = (v * v).sum(-1)
+            if not self.pair_identity:
+                r2 = r2.index_select(0, self.t_pair)
+            f32 = P.dtype == torch.float32
+            r02 = self.t_r02_f32 if f32 else self.t_r02.to(P.dtype)
+            power = self.t_power_f32 if f32 else self.t_power.to(P.dtype)
+            weight = self.t_weight_f32 if f32 else self.t_weight.to(P.dtype)
             # Clip before powers: pairs beyond the cutoff cannot create inf * 0 in the backward pass.
-            r2 = torch.where(self.t_cut, torch.minimum(r2, end2), r2)
-            switch = 1.0 / (1.0 + torch.pow(r2 / self.t_r02.to(x.dtype), self.t_power.to(x.dtype)))
-            width = torch.where(self.t_cut, end2 - start2, torch.ones_like(end2))
-            t = torch.clamp((r2 - start2) / width, 0.0, 1.0)
-            # Factored quintic is exactly zero at t=1, with zero first/second derivatives.
-            taper = (1.0 - t).pow(3) * (1.0 + 3.0 * t + 6.0 * t * t)
-            switch = switch * torch.where(self.t_cut, taper, torch.ones_like(taper))
-            s = s.index_add(0, self.t_out, switch * self.t_weight.to(x.dtype))
+            if self.any_cutoff:
+                start2 = self.t_start2_f32 if f32 else self.t_start2.to(P.dtype)
+                end2 = self.t_end2_f32 if f32 else self.t_end2.to(P.dtype)
+                r2 = torch.where(self.t_cut, torch.minimum(r2, end2), r2)
+                switch = 1.0 / (1.0 + torch.pow(r2 / r02, power))
+                width = torch.where(self.t_cut, end2 - start2, torch.ones_like(end2))
+                t = torch.clamp((r2 - start2) / width, 0.0, 1.0)
+                # Factored quintic is exactly zero at t=1, with zero first/second derivatives.
+                taper = (1.0 - t).pow(3) * (1.0 + 3.0 * t + 6.0 * t * t)
+                switch = switch * torch.where(self.t_cut, taper, torch.ones_like(taper))
+            else:
+                switch = 1.0 / (1.0 + torch.pow(r2 / r02, power))
+            s = s.index_add(0, self.t_out, switch * weight)
         if self.n_msd > 0:
             parts: List[torch.Tensor] = []
             for blk in self.msd_blocks:
@@ -208,6 +322,33 @@ class CVSet(torch.nn.Module):
                     k = torch.arange(1, self.path_n[i] + 1, dtype=d.dtype, device=d.device)
                     val = (torch.softmax(-lam * d, 0) * k).sum()
                 s = s.index_copy(0, self.path_out_t[i:i + 1], val.to(s.dtype).reshape(1))
+        if self.n_gyrate > 0:
+            # Rg^2 = sum_i w_i |x_i - c|^2 with the point's normalised weights (docs/cv_gyrate_position_secondary.md)
+            d = xe.index_select(0, self.g_entry) - P.index_select(0, self.g_pt).index_select(0, self.g_cv)
+            w = self.e_w.index_select(0, self.g_entry).to(x.dtype).unsqueeze(1)
+            r2 = (w * d * d).sum(-1)
+            val = torch.zeros((self.n_gyrate,), dtype=x.dtype, device=x.device).index_add(0, self.g_cv, r2).sqrt()
+            s = s.index_copy(0, self.g_out, val)
+        if self.n_position > 0:
+            # Keep indices as device tensors: P[pos_pt[j]] converts a CUDA scalar index to a host integer,
+            # synchronizing every component and invalidating CUDA Graph capture. One batched gather also avoids
+            # rebuilding s (and its backward buffers) for each component.
+            p = P.index_select(0, self.pos_pt)
+            if self.pos_any_pbc:                         # PLUMED POSITION: minimum image against the origin
+                imaged = mic(p, box)
+                p = imaged if self.pos_all_pbc else torch.where(self.pos_pbc_t, imaged, p)
+            val = p.gather(1, self.pos_comp_t.unsqueeze(1)).squeeze(1)
+            s = s.index_copy(0, self.pos_out, val)
+        if len(self.ss_blocks) > 0:
+            vals: List[torch.Tensor] = []
+            for blk in self.ss_blocks:
+                vals.append(blk(x, box).reshape(1))
+            s = s.index_copy(0, self.ss_out_t, torch.cat(vals).to(s.dtype))
+        if len(self.hyd_blocks) > 0:
+            hyd: List[torch.Tensor] = []
+            for blk in self.hyd_blocks:
+                hyd.append(blk(x, box).reshape(1))
+            s = s.index_copy(0, self.hyd_out_t, torch.cat(hyd).to(s.dtype))
         if self.n_combine > 0:
             d = periodic_wrap(s.index_select(0, self.c_arg) - self.c_off.to(s.dtype), self.c_period.to(s.dtype))
             term = self.c_coef.to(s.dtype) * torch.pow(d, self.c_pow.to(s.dtype))

@@ -49,6 +49,16 @@ def resolve_entry(entry, topology):
 def resolve_cv(cv: CVSpec, topology=None, n_atoms: int | None = None) -> CVSpec:
     if cv.kind == "combine":
         return cv
+    if cv.kind in ("alpharmsd", "antibetarmsd"):
+        if topology is None:
+            raise ValueError(f"CV {cv.name}: {cv.kind} needs a topology")
+        from .protein import resolve_ss
+        out = resolve_ss(cv, topology)
+        if n_atoms is not None:
+            bad = sorted({a for seg in out.parameters["segments"] for a in seg if not 0 <= a < n_atoms})
+            if bad:
+                raise ValueError(f"CV {cv.name}: atom indices {bad} out of range (System has {n_atoms})")
+        return out
     atoms = cv.atoms
     if isinstance(atoms, str):
         kind, _, res = atoms.partition(":")
@@ -64,6 +74,11 @@ def resolve_cv(cv: CVSpec, topology=None, n_atoms: int | None = None) -> CVSpec:
         bad = [a for a in flat if not 0 <= a < n_atoms]
         if bad:
             raise ValueError(f"CV {cv.name}: atom indices {bad} out of range (System has {n_atoms})")
+    if cv.kind == "hydration":
+        atoms = tuple(a if isinstance(a, tuple) else (a,) for a in atoms)
+        common = sorted(set(atoms[0]) & set(atoms[1]))
+        if common:
+            raise ValueError(f"CV {cv.name}: atoms {common[:10]} are both solvent and solute")
     out = dataclasses.replace(cv, atoms=atoms)
     if cv.kind in ("coordination", "contacts"):
         from .pairs import pair_indices

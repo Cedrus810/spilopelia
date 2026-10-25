@@ -2,8 +2,12 @@
 
 Translation: groups -> COM (mass) / CENTER (geometric) virtual atoms; distance/angle/torsion -> DISTANCE/ANGLE/TORSION;
 combine -> COMBINE ... PERIODIC=NO; rmsd -> RMSD REFERENCE=<pdb> TYPE=...; pathmsd -> PATHMSD (components via an
-identity COMBINE); reference PDBs are written by run_driver (Angstrom %8.3f, weights %6.2f: give pre-rounded
-references to compare like with like); harmonic -> RESTRAINT; walls -> UPPER_WALLS / LOWER_WALLS; pbc=False -> NOPBC.
+identity COMBINE); gyrate -> GYRATION_FAST (MASS_WEIGHTED for center=mass); position -> POSITION ATOM=... and the
+component label.<x|y|z>; alpharmsd / antibetarmsd -> MOLINFO STRUCTURE=struct.pdb + ALPHARMSD / ANTIBETARMSD (the
+pdb is generated from the OpenMM Topology with sequential residue numbers = index + 1, so RESIDUES map directly;
+run_driver needs topology= for these CVs); reference PDBs are written by run_driver (Angstrom %8.3f, weights
+%6.2f: give pre-rounded references to compare like with like); harmonic -> RESTRAINT; walls -> UPPER_WALLS /
+LOWER_WALLS; pbc=False -> NOPBC.
 metad -> METAD with GRID_*, replayed on a CV time series with READ (`metad_replay`, v0.3 §8 hill-history replay).
 opes_metad -> OPES_METAD (fixed SIGMA, no grid), replayed the same way (`opes_replay`, docs/design_opes.md O-V1).
 Atom indices are 0-based in specs and 1-based in PLUMED. Units: nm, kJ/mol (PLUMED defaults).
@@ -22,7 +26,28 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")
 PLUMED_ROOT = os.path.join(ROOT, "plumed4dev")
 
 
-def plumed_input(cvs, biases, params: dict | None = None, use_pbc: bool = True, files: dict | None = None) -> str:
+def _topology_pdb(topology) -> str:
+    """A MOLINFO structure file: atom serial = atom index + 1, residue number = residue index + 1 (sequential across
+    chains), chains A, B, ..., TER after each chain (coordinates are not used by MOLINFO's residue/atom-name lookup).
+    Written by hand: OpenMM's PDBFile restarts residue numbers per chain (PLUMED's lookup by number then finds the
+    first chain) and gives TER records a serial, which shifts every later atom serial (= PLUMED atom number)."""
+    lines = []
+    for ci, chain in enumerate(topology.chains()):
+        cid = chr(ord("A") + ci % 26)
+        res = None
+        for res in chain.residues():
+            for a in res.atoms():
+                name = a.name if len(a.name) >= 4 else f" {a.name}"
+                el = a.element.symbol if a.element is not None else ""
+                lines.append(f"ATOM  {a.index + 1:5d} {name:<4s} {res.name:>3s} {cid}{res.index + 1:4d}    "
+                             f"{0.0:8.3f}{0.0:8.3f}{0.0:8.3f}{1.0:6.2f}{0.0:6.2f}          {el:>2s}")
+        if res is not None:
+            lines.append(f"TER         {res.name:>3s} {cid}{res.index + 1:4d}")
+    return "\n".join(lines + ["END"]) + "\n"
+
+
+def plumed_input(cvs, biases, params: dict | None = None, use_pbc: bool = True, files: dict | None = None,
+                 topology=None) -> str:
     """files: filled with {file name: text} of the reference PDBs that rmsd / pathmsd need (run_driver writes them)."""
     from ..spec.pdb import frames_text
     params = params or {}
@@ -38,9 +63,42 @@ def plumed_input(cvs, biases, params: dict | None = None, use_pbc: bool = True, 
             lines.append(f"{labels[key]}: {act} ATOMS={','.join(str(a + 1) for a in entry)}{'' if pbc else ' NOPBC'}")
         return labels[key]
 
+    # PLUMED argument name per CV: POSITION is one action with components <label>.x/.y/.z
+    arg = {c.name: f"{c.name}.{c.parameters['component']}" if c.kind == "position" else c.name for c in cvs}
     for cv in cvs:
         if cv.kind in ("coordination", "contacts"):
             raise NotImplementedError("pair CVs use a squared-distance quintic taper; PLUMED D_MAX is a different CV")
+        if cv.kind == "gyrate":
+            line = f"{cv.name}: GYRATION_FAST ATOMS={','.join(str(a + 1) for a in cv.atoms)}"
+            if cv.parameters.get("center", "geometric") == "mass":
+                line += " MASS_WEIGHTED"
+            lines.append(line + ("" if use_pbc and cv.pbc else " NOPBC"))
+            continue
+        if cv.kind == "position":
+            pbc = use_pbc and cv.pbc
+            atom = ref(cv.atoms[0], cv.parameters.get("center", "mass"), pbc)
+            lines.append(f"{cv.name}: POSITION ATOM={atom}{'' if pbc else ' NOPBC'}")
+            continue
+        if cv.kind in ("alpharmsd", "antibetarmsd"):
+            if topology is None:
+                raise ValueError(f"CV {cv.name}: {cv.kind} needs a topology (run_driver(..., topology=...))")
+            if files is None:
+                raise ValueError("secondary-structure CVs need files={} (run_driver does)")
+            if "struct.pdb" not in files:
+                files["struct.pdb"] = _topology_pdb(topology)
+                lines.insert(0, "MOLINFO STRUCTURE=struct.pdb")
+            p = cv.parameters
+            residues = cv.parameters["residues"]
+            residues = "all" if residues == "all" else ",".join(str(r + 1) for r in residues)
+            act = "ALPHARMSD" if cv.kind == "alpharmsd" else "ANTIBETARMSD"
+            line = (f"{cv.name}: {act} RESIDUES={residues} TYPE={p['type'].upper()} R_0={p['r_0']!r} "
+                    f"D_0={p['d_0']!r} NN={p['nn']!r} MM={p['mm']!r}")
+            if cv.kind == "antibetarmsd":
+                line += f" STYLE={p['style'].upper()}"
+                if p.get("strands_cutoff", 0.0) > 0:
+                    line += f" STRANDS_CUTOFF={p['strands_cutoff']!r}"
+            lines.append(line + ("" if use_pbc and cv.pbc else " NOPBC"))
+            continue
         if cv.kind in ("rmsd", "pathmsd"):
             if files is None:
                 raise ValueError("rmsd / pathmsd need reference files: pass files={} (run_driver does)")
@@ -62,7 +120,7 @@ def plumed_input(cvs, biases, params: dict | None = None, use_pbc: bool = True, 
         if cv.kind == "combine":
             p = cv.parameters
             fmt = lambda xs: ",".join(repr(float(x)) for x in xs)
-            lines.append(f"{cv.name}: COMBINE ARG={','.join(p['args'])} COEFFICIENTS={fmt(p['coefficients'])} "
+            lines.append(f"{cv.name}: COMBINE ARG={','.join(arg.get(a, a) for a in p['args'])} COEFFICIENTS={fmt(p['coefficients'])} "
                          f"PARAMETERS={fmt(p['offsets'])} POWERS={fmt(p['powers'])} PERIODIC=NO")
             continue
         pbc = use_pbc and cv.pbc
@@ -76,11 +134,11 @@ def plumed_input(cvs, biases, params: dict | None = None, use_pbc: bool = True, 
         at = [params.get(b.global_name("at", cv), p["at"][i]) for i, cv in enumerate(b.cvs)]
         fmt = lambda xs: ",".join(repr(float(x)) for x in xs)
         line = {"harmonic": "RESTRAINT", "upper_wall": "UPPER_WALLS", "lower_wall": "LOWER_WALLS"}[b.kind]
-        line = f"{b.name}: {line} ARG={','.join(b.cvs)} AT={fmt(at)} KAPPA={fmt(k)}"
+        line = f"{b.name}: {line} ARG={','.join(arg[c] for c in b.cvs)} AT={fmt(at)} KAPPA={fmt(k)}"
         if b.kind != "harmonic":
             line += f" EXP={fmt(p['exp'])} EPS={fmt(p['eps'])} OFFSET={fmt(p['offset'])}"
         lines.append(line)
-    args = [c.name for c in cvs] + [f"{b.name}.bias" for b in biases]
+    args = [arg[c.name] for c in cvs] + [f"{b.name}.bias" for b in biases]
     lines.append(f"PRINT ARG={','.join(args)} FILE=COLVAR FMT=%.15e")
     return "\n".join(lines) + "\n"
 
@@ -112,8 +170,10 @@ def read_xyz(path: str) -> np.ndarray:
 
 
 def run_driver(workdir: str, frames: np.ndarray, box: np.ndarray | None, masses, cvs, biases,
-               params: dict | None = None, use_pbc: bool = True, plumed_root: str = PLUMED_ROOT) -> dict:
-    """Returns {"frames": re-read frames, "cv": (nf, n_cv), "bias": (nf,) total bias, "forces": (nf, N, 3)}."""
+               params: dict | None = None, use_pbc: bool = True, plumed_root: str = PLUMED_ROOT,
+               topology=None) -> dict:
+    """Returns {"frames": re-read frames, "cv": (nf, n_cv), "bias": (nf,) total bias, "forces": (nf, N, 3)}.
+    topology: the OpenMM Topology (needed by alpharmsd / antibetarmsd, for the MOLINFO structure file)."""
     os.makedirs(workdir, exist_ok=True)
     frames = write_xyz(os.path.join(workdir, "frames.xyz"), frames, box if use_pbc else None)
     with open(os.path.join(workdir, "masses.mc"), "w") as fh:
@@ -121,7 +181,7 @@ def run_driver(workdir: str, frames: np.ndarray, box: np.ndarray | None, masses,
         for i, m in enumerate(masses):
             fh.write(f"{i} {float(m):.10f} 0.0\n")
     files = {}
-    text = plumed_input(cvs, biases, params, use_pbc, files)
+    text = plumed_input(cvs, biases, params, use_pbc, files, topology)
     for name, content in files.items():
         with open(os.path.join(workdir, name), "w") as fh:
             fh.write(content)
@@ -130,7 +190,8 @@ def run_driver(workdir: str, frames: np.ndarray, box: np.ndarray | None, masses,
     for f in ("COLVAR", "forces.dat"):
         if os.path.exists(os.path.join(workdir, f)):
             os.remove(os.path.join(workdir, f))
-    env = dict(os.environ, LD_LIBRARY_PATH=os.path.join(plumed_root, "lib"))
+    env = dict(os.environ, LD_LIBRARY_PATH=os.path.join(plumed_root, "lib")
+        + (os.pathsep + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else ""))
     cmd = [os.path.join(plumed_root, "bin", "plumed"), "driver", "--ixyz", "frames.xyz", "--plumed", "plumed.dat",
            "--mc", "masses.mc", "--dump-forces", "forces.dat", "--dump-forces-fmt", "%.15e"]
     r = subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, text=True)
@@ -196,7 +257,8 @@ def metad_replay(workdir: str, steps, times, cv, cv_names, periods, bias, stride
     for f in ("COLVAR", "HILLS", "DERIV"):
         if os.path.exists(os.path.join(workdir, f)):
             os.remove(os.path.join(workdir, f))
-    env = dict(os.environ, LD_LIBRARY_PATH=os.path.join(plumed_root, "lib"))
+    env = dict(os.environ, LD_LIBRARY_PATH=os.path.join(plumed_root, "lib")
+        + (os.pathsep + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else ""))
     cmd = [os.path.join(plumed_root, "bin", "plumed"), "driver", "--noatoms", "--plumed", "plumed.dat",
            "--trajectory-stride", str(stride), "--timestep", repr(float(timestep_ps))]
     r = subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, text=True)
@@ -250,7 +312,8 @@ def metad_replay_multi(workdir: str, steps, times, cvs_per_walker, cv_names, per
     for f in ["HILLS"] + [f"COLVAR.{r}" for r in range(nw)]:
         if os.path.exists(os.path.join(workdir, f)):
             os.remove(os.path.join(workdir, f))
-    env = dict(os.environ, LD_LIBRARY_PATH=os.path.join(plumed_root, "lib"))
+    env = dict(os.environ, LD_LIBRARY_PATH=os.path.join(plumed_root, "lib")
+        + (os.pathsep + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else ""))
     cmd = [_sh.which("mpirun") or "mpirun", "--oversubscribe", "-np", str(nw),
            os.path.join(plumed_root, "bin", "plumed"), "driver", "--multi", str(nw), "--noatoms", "--plumed", "plumed.dat",
            "--trajectory-stride", str(stride), "--timestep", repr(float(timestep_ps))]
@@ -321,7 +384,9 @@ def opes_replay(workdir: str, steps, times, cv, cv_names, periods, bias, stride:
     for f in ("COLVAR", "KERNELS", "DERIV", "STATE"):
         if os.path.exists(os.path.join(workdir, f)):
             os.remove(os.path.join(workdir, f))
-    env = dict(os.environ, LD_LIBRARY_PATH=os.path.join(plumed_root, "lib"), PLUMED_NUM_THREADS="1")
+    env = dict(os.environ, LD_LIBRARY_PATH=os.path.join(plumed_root, "lib")
+        + (os.pathsep + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else ""),
+             PLUMED_NUM_THREADS="1")
     cmd = [os.path.join(plumed_root, "bin", "plumed"), "driver", "--noatoms", "--plumed", "plumed.dat",
            "--trajectory-stride", str(stride), "--timestep", repr(float(timestep_ps))]
     r = subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, text=True)

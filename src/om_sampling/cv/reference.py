@@ -70,6 +70,51 @@ def path_sz(x, frames, align, displace, lam: float) -> tuple:
     return float((np.arange(1, len(d) + 1) * e).sum() / e.sum()), float(-np.log(e.sum()) / lam + d.min())
 
 
+def rational_switch(r, r0: float, d0: float, nn: int, mm: int):
+    """PLUMED RATIONAL s(q) = (1 - q^nn)/(1 - q^mm), q = (r - d0)/r0, with the removable singularity at q = 1
+    replaced by PLUMED's second-order series (tools/SwitchingFunction.cpp doRational)."""
+    q = (np.asarray(r, dtype=np.float64) - d0) / r0
+    x1 = q - 1.0
+    pre_d = 0.5 * nn * (nn - mm) / mm
+    pre_dd = (nn * (mm * mm - 3.0 * mm * (nn - 1.0) + nn * (-3.0 + 2.0 * nn))) / (6.0 * mm)
+    series = nn / mm + x1 * (pre_d + 0.5 * x1 * pre_dd)
+    closed = (1.0 - q ** nn) / (1.0 - q ** mm)
+    return float(np.where(np.abs(x1) < 1e-6, series, closed))
+
+
+def secondary_value(cv, positions, box, pbc: bool) -> float:
+    """One alpharmsd / antibetarmsd CV (docs/cv_gyrate_position_secondary.md), written independently of
+    backends/torch/secondary.py: the optimal rotation goes through msd()'s SVD route."""
+    from .protein import ALPHA_REFERENCE_NM, ANTIBETA_REFERENCE_NM
+
+    p = cv.parameters
+    alpha = cv.kind == "alpharmsd"
+    ref = ALPHA_REFERENCE_NM if alpha else ANTIBETA_REFERENCE_NM
+    dref = np.linalg.norm(ref[:, None] - ref[None, :], axis=-1)
+    pairs = [(i, j) for i in range(30) for j in range(i + 1, 30) if dref[i, j] > p["bondlength"]]
+    ones = np.ones(30)
+    value, cut2 = 0.0, p.get("strands_cutoff", 0.0) ** 2
+    for seg in p["segments"]:
+        x = positions[list(seg)].astype(np.float64)
+        dca = x[21] - x[6]          # PLUMED CUTOFF_ATOMS=6,21, 0-based: the strands' central CAs
+        if alpha:
+            if pbc:
+                x = make_whole(x, box)
+        else:                       # always, unlike PLUMED (only with STRANDS_CUTOFF): backends/torch/secondary.py
+            if pbc:                 # see backends/torch/secondary.py: the image needs pbc on (PLUMED always has a box)
+                dca = mic(dca, box)
+            x[15:] += x[6] + dca - x[21]
+        if p["type"] == "drmsd":
+            r = np.array([np.linalg.norm(x[j] - x[i]) for i, j in pairs])
+            val = float(np.sqrt(((r - np.array([dref[i, j] for i, j in pairs])) ** 2).mean()))
+        else:
+            val = float(np.sqrt(msd(x, ref, ones, ones, p["type"])))
+        if not alpha and cut2 > 0.0 and (dca * dca).sum() >= cut2:
+            continue
+        value += rational_switch(val, p["r_0"], p["d_0"], p["nn"], p["mm"])
+    return value
+
+
 def evaluate(cvs, positions, box, masses, use_pbc: bool = True) -> dict:
     """{name: value} for resolved CVSpecs. use_pbc=False: System not periodic, pbc flags ignored."""
     positions = np.asarray(positions, dtype=np.float64)
@@ -110,6 +155,38 @@ def evaluate(cvs, positions, box, masses, use_pbc: bool = True) -> dict:
             else:
                 sv, zv = path_sz(x, p["frames"], p["align"], p["displace"], p["lambda"])
                 out[cv.name] = sv if p["component"] == "s" else zv
+            continue
+        if cv.kind in ("alpharmsd", "antibetarmsd"):
+            out[cv.name] = secondary_value(cv, positions, box, pbc)
+            continue
+        if cv.kind == "hydration":
+            solvent, solute = cv.atoms
+            on2, off2 = cv.parameters["r_on"] ** 2, cv.parameters["r_off"] ** 2
+            value = 0.0
+            for i in solvent:
+                d = positions[list(solute)] - positions[i]
+                if pbc:
+                    d = mic(d, box)
+                t = np.clip(((d * d).sum(1) - on2) / (off2 - on2), 0.0, 1.0)
+                switch = 1.0 - (10 * t**3 - 15 * t**4 + 6 * t**5)
+                value += 1.0 - np.prod(1.0 - switch)
+            out[cv.name] = float(value)
+            continue
+        if cv.kind == "gyrate":
+            x = positions[list(cv.atoms)].astype(np.float64)
+            if pbc:
+                x = x[0] + mic(x - x[0], box)
+            w = np.ones(len(x)) if cv.parameters.get("center", "geometric") == "geometric" \
+                else np.array([masses[i] for i in cv.atoms], dtype=np.float64)
+            d = x - (w[:, None] * x).sum(0) / w.sum()
+            out[cv.name] = float(np.sqrt((w * (d * d).sum(1)).sum() / w.sum()))
+            continue
+        if cv.kind == "position":
+            p3 = point(cv.atoms[0], positions, box, masses,
+                       cv.parameters.get("center", "mass"), pbc)
+            if pbc:                       # PLUMED POSITION: minimum image against the origin
+                p3 = mic(p3, box)
+            out[cv.name] = float(p3["xyz".index(cv.parameters["component"])])
             continue
         P = [point(e, positions, box, masses, cv.parameters.get("center", "mass"), pbc) for e in cv.atoms]
         v = (lambda a, b: mic(b - a, box)) if pbc else (lambda a, b: b - a)
