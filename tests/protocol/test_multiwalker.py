@@ -11,6 +11,8 @@ float64 state):
      re-sent, and the hills are identical to 1;
   4. a walker whose MD restarted behind the shared state is refused (STATE_CONFLICT) instead of corrupting it.
 """
+
+
 import json
 import os
 import shutil
@@ -20,6 +22,7 @@ import pytest
 
 from conftest import OUT
 
+pytestmark = [pytest.mark.cpu, pytest.mark.crash]
 NW, N, STRIDE, TOTAL, CK = 3, 10, 2, 200, 40
 BASE = os.path.join(OUT, "protocol_mw")
 

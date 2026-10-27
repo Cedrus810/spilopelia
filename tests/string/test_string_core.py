@@ -17,6 +17,8 @@
     * the barrier from profile() (trapezoidal integral of the gradient along the string) approaches U(saddle) - U(A)
       as N grows.
 """
+
+
 import math
 
 import numpy as np
@@ -27,6 +29,7 @@ from conftest import EPS64
 from om_sampling.models import MullerBrown2D
 from om_sampling.sidecar.methods import string_method as S
 
+pytestmark = [pytest.mark.cpu]
 
 # ---------------------------------------------------------------- (a)
 def _ref_reparam(z, scales):

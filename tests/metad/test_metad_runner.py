@@ -21,6 +21,8 @@ Contract: docs/physics_contract.md §5 (decision D1: hill b acts from the force 
      (P1-1);
   9. negative control: a pending commit whose update_id was tampered with in state.json raises SidecarStateConflict.
 """
+
+
 import json
 import math
 import os
@@ -34,6 +36,7 @@ import pytest
 from ala2_case import context
 from conftest import EPS64, OUT
 
+pytestmark = [pytest.mark.gpu, pytest.mark.crash]
 N, STRIDE, TOTAL, CK = 25, 2, 1000, 3       # PACE = N * STRIDE = 50; checkpoints every 75 steps
 PACE = N * STRIDE
 BASE = os.path.join(OUT, "metad_runner")
@@ -182,6 +185,7 @@ def test_strict_equals_local_lag1(ala2, ref):
     assert dp0 > 0 and first == PACE + N  # the first boundary after the first hill
 
 
+@pytest.mark.plumed  # plumed4dev + mpirun (181 only)
 def test_hills_vs_plumed(ref):
     from om_sampling.diagnostics.plumed_driver import metad_replay
     from test_metad_grid import TOL_CENTRE, rounding_bound

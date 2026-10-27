@@ -4,6 +4,9 @@ bias energy, per-atom forces. Also the numpy reference semantics vs PLUMED.
 Tolerance: double floor 1e4 * eps64 * max|Q| (G0 / path A rule). PLUMED and we both work in float64 on the same
 coordinates (re-read from the xyz file), so the only differences are operation order and the %.15e output format.
 """
+
+import pytest
+
 import os
 
 import numpy as np
@@ -11,6 +14,7 @@ import numpy as np
 from ala2_case import context, energy_forces
 from conftest import EPS64, OUT
 
+pytestmark = [pytest.mark.plumed]
 
 def test_vs_plumed(ala2):
     from om_sampling.cv.reference import evaluate

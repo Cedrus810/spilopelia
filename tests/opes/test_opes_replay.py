@@ -24,6 +24,8 @@ Merge decisions: besides nker at every step, each run reports the smallest decis
 norm2 from threshold^2, or between the two nearest candidates, relative to threshold^2); a decision could flip by
 rounding only if that margin were near the noise.
 """
+
+
 import math
 import os
 
@@ -35,6 +37,7 @@ from om_sampling.diagnostics.plumed_driver import opes_replay
 from om_sampling.sidecar.methods.opes import OPESMethod
 from om_sampling.spec import config_from_dict
 
+pytestmark = [pytest.mark.plumed]
 PACE, DT = 500, 0.002
 
 CASES = {

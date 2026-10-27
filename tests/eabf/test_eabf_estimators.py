@@ -11,6 +11,8 @@ Tools::pbc: |d spring| <= 2 pi ulp(100) = 8.9e-14) and of the sums (N additions 
 |d sum| <= N (kappa 8.9e-14 + eps kappa |d|max); counts identical. A wrong sign, bin, factor or stencil is O(1)
 (negative controls below).
 """
+
+
 import math
 
 import numpy as np
@@ -20,6 +22,7 @@ from conftest import EPS64
 from om_sampling.sidecar.methods.eabf import EABFMethod
 from om_sampling.spec import config_from_dict
 
+pytestmark = [pytest.mark.cpu]
 KB = 0.0083144621
 T = 300.0
 
@@ -204,11 +207,14 @@ def test_state_round_trip():
 
 
 def test_spec_validation():
-    with pytest.raises(ValueError, match="one CV"):
+    # two CVs are allowed since 2026-11-03 (docs/design_abf_2d.md, B1; tests/eabf/test_eabf_2d.py); three are refused
+    with pytest.raises(ValueError, match="one or two CVs"):
         config_from_dict({"cvs": [{"name": "a", "kind": "distance", "atoms": [0, 1]},
-                                  {"name": "b", "kind": "distance", "atoms": [0, 2]}],
-                          "biases": [{"name": "e", "kind": "eabf", "cvs": ["a", "b"], "grid_min": [0, 0],
-                                      "grid_max": [1, 1], "grid_bin": [10, 10], "temperature": 300, "pace": 10}]})
+                                  {"name": "b", "kind": "distance", "atoms": [0, 2]},
+                                  {"name": "c", "kind": "distance", "atoms": [0, 3]}],
+                          "biases": [{"name": "e", "kind": "eabf", "cvs": ["a", "b", "c"], "grid_min": [0, 0, 0],
+                                      "grid_max": [1, 1, 1], "grid_bin": [10, 10, 10], "temperature": 300,
+                                      "pace": 10}]})
     with pytest.raises(ValueError, match="unknown eabf"):
         config_from_dict({"cvs": [{"name": "a", "kind": "distance", "atoms": [0, 1]}],
                           "biases": [{"name": "e", "kind": "eabf", "cvs": ["a"], "grid_min": [0], "grid_max": [1],

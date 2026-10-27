@@ -15,6 +15,8 @@ kinds: x = (d_A^2 - d_B^2) / (4 L), d_A = |r - (-L,0,0)|, d_B = |r - (L,0,0)| (C
      Sidecar relaunch; the last checkpoint is a clean resume point.
   6. N3: a MetaD bias mixing a periodic and a non-periodic CV is refused at construction.
 """
+
+
 import json
 import math
 import os
@@ -28,6 +30,7 @@ from scipy.interpolate import CubicSpline
 
 from conftest import EPS64, OUT
 
+pytestmark = [pytest.mark.plumed]
 L = 2.0                                       # anchors at (+-L, 0, 0), nm
 N, STRIDE, TOTAL, CK = 25, 2, 1000, 3         # PACE 50, checkpoints every 75 steps (as test_metad_runner)
 PACE = N * STRIDE

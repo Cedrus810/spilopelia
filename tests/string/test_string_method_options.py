@@ -2,6 +2,8 @@
 Synthetic samples with a non-trivial readout metric: the default evolves with the readout average <M> (decision S3);
 with fixed_metric every image evolves with the given matrix and the readout average is logged as metric_readout; both
 equal string_method.iterate called directly (bitwise: same arithmetic). Invalid matrices are refused."""
+
+
 import numpy as np
 import pytest
 
@@ -9,6 +11,7 @@ import string_case as C
 from om_sampling.sidecar.methods import string_method as S
 from om_sampling.spec import config_from_dict
 
+pytestmark = [pytest.mark.cpu]
 N_IMG, DISCARD, STEP = 4, 50, 200
 
 

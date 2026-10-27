@@ -9,6 +9,8 @@ Checks (exact, no tolerance: same platform, same API call sequence, deterministi
     (v - 1) * n and the colvar row at step b reports version b/n - 1 (the version that governed (b - n, b]); every
     committed parameter set equals the linear interpolation of the schedule at its step.
 """
+
+
 import json
 import os
 import shutil
@@ -21,6 +23,7 @@ import pytest
 from ala2_case import context
 from conftest import OUT
 
+pytestmark = [pytest.mark.gpu, pytest.mark.crash]
 N, TOTAL, CRASH = 50, 400, 250
 
 

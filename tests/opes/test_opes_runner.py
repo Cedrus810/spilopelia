@@ -13,6 +13,8 @@ DoubleWell2D, CV = its exact x through a COMBINE of two anchor distances), Refer
         kernels vs `plumed driver` OPES_METAD replay of its samples; MD crash with a pending commit + resume == the
         uninterrupted run bitwise; a CV read outside the grid stops the run cleanly (contract §5, N1).
 """
+
+
 import json
 import math
 import os
@@ -29,6 +31,7 @@ from conftest import EPS64, OUT
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "metad"))
 from test_metad_nonperiodic import Crash, L, _cmp, _final, _jsonl, _read, _system  # noqa: E402
 
+pytestmark = [pytest.mark.plumed]
 N, STRIDE, TOTAL, CK = 25, 2, 1000, 3         # PACE 50, checkpoints every 75 steps (as tests/metad)
 PACE = N * STRIDE
 GRID = (-1.0, 1.0, 80)                        # dx 0.025 nm
