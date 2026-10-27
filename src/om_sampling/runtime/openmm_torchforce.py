@@ -28,6 +28,7 @@ import json
 import linecache
 import math
 import os
+import threading
 import time
 
 import numpy as np
@@ -46,6 +47,11 @@ from ..transport import protocol as P
 from ..transport.zmq import default_endpoint
 from .sidecar_client import SidecarClient, SidecarError, SidecarStateConflict
 from .sidecar_client import _alive as _pid_alive
+from .trajectory import DCDTrajectory
+
+# diagnostics (S1 cost ledger, 2026-11-02): with OM_ES_TIMING set, SidecarRunner writes one line per waited RESULT to
+# <outdir>/md_timing.jsonl (time.monotonic(), comparable with the Sidecar's timing.jsonl on the same host); off by default
+TIMING = bool(os.environ.get("OM_ES_TIMING"))
 
 _WRAPPERS: dict = {}
 
@@ -350,6 +356,10 @@ class PathBEABF:
             raise ValueError(f"{spec.name}: not an eabf bias")
         byname = {c.name: c for c in pa.cvs}
         self.spec, self.name, self.method = spec, spec.name, "eabf"
+        self.nd = len(spec.cvs)
+        if self.nd == 2:
+            self._init_2d(pa, spec, system, cuda_graphs, force_group)
+            return
         self.cv_name = spec.cvs[0]
         self.cv_names = [self.cv_name]
         p = spec.parameters
@@ -410,21 +420,129 @@ class PathBEABF:
             self.cvforce.setForceGroup(force_group)
         self.force_index = system.addForce(self.cvforce)
 
-    def dummy_positions(self, xi0: float, box=None) -> list:
-        """Positions (nm) of the two dummies with lambda = xi0: centred in the box (PBC) or at the tether's origin."""
+    # two CVs (docs/design_abf_2d.md, user decisions B1-B6, 2026-11-03)
+    PAIR_Y0 = (0.0, 0.5)     # 2D: y of each dummy pair (tether origin without PBC; offset so the pairs never coincide)
+
+    def _init_2d(self, pa: PathABias, spec, system: mm.System, cuda_graphs: bool, force_group) -> None:
+        """Two CVs: a dummy pair per CV (lambda_i = x2_i - x1_i, k = 0 bond each, masses 2 m_i), CustomCVForce
+        "sum_i 0.5 kappa_i d_i^2 + eabf_<bias>(lambda_1', lambda_2') [+ walls]" with a Continuous2DFunction on the
+        bin-edge nodes (first CV fastest). Both CVs periodic (grid [-pi, pi]) or both non-periodic (B3); lambda'
+        wrapped / clamped per axis as for one CV."""
+        from ..sidecar.methods.eabf import eabf_constants_nd
+        byname = {c.name: c for c in pa.cvs}
+        self.cv_names = list(spec.cvs)
+        self.cv_name = None
+        p = spec.parameters
+        per = [byname[cv].period > 0 for cv in self.cv_names]
+        if any(per) and not all(per):
+            raise ValueError(f"eabf {spec.name}: CVs {self.cv_names} mix periodic and non-periodic; an OpenMM table has "
+                             "one periodic flag (user decision B3, 2026-11-03: refused)")
+        self.periodic = per[0]
+        lims, nbs = [], []
+        for i, cv in enumerate(self.cv_names):
+            lo, hi, nb = float(p["grid_min"][i]), float(p["grid_max"][i]), int(p["grid_bin"][i])
+            if self.periodic and (abs(lo + np.pi) > 1e-12 or abs(hi - np.pi) > 1e-12):
+                raise ValueError(f"eabf {spec.name}: periodic CV {cv} needs grid [-pi, pi]")
+            lims.append((lo, hi))
+            nbs.append(nb)
+        walls = {k: p[k] for k in ("lambda_lower_wall", "lambda_upper_wall") if p.get(k) is not None}
+        if self.periodic and walls:
+            raise ValueError(f"eabf {spec.name}: walls on lambda need non-periodic CVs")
+        c = eabf_constants_nd(p, 2)
+        self.kappa, self.mass = c["kappa"], c["mass"]
+        self.limits = (lims[0][0], lims[0][1], lims[1][0], lims[1][1])
+        self.table_shape = (nbs[0] + 1, nbs[1] + 1)
+        self.values = [0.0] * (self.table_shape[0] * self.table_shape[1])
+        self.aux_names = [f"{cv}_lambda" for cv in self.cv_names]
+        n0 = system.getNumParticles()
+        for f in system.getForces():
+            if isinstance(f, _ALL_PARTICLE_FORCES_REFUSED):
+                raise ValueError(f"eabf: the System has a {type(f).__name__}, which needs parameters for the dummy "
+                                 "particles; not supported in this version")
+        self.pairs = [[system.addParticle(2.0 * m), system.addParticle(2.0 * m)] for m in self.mass]
+        self.dummies = [i for pr in self.pairs for i in pr]
+        for f in system.getForces():
+            if isinstance(f, _ALL_PARTICLE_FORCES_OK):
+                for _ in self.dummies:
+                    f.addParticle(0.0, 0.1, 0.0)
+        self.n_real = n0
+        bond = mm.HarmonicBondForce()
+        for pr in self.pairs:
+            bond.addBond(pr[0], pr[1], 0.0, 0.0)          # k = 0: each pair one molecule (wrapping, barostat)
+        system.addForce(bond)
+        self.uses_pbc = system.usesPeriodicBoundaryConditions()
+        if not self.uses_pbc:
+            tether = mm.CustomCompoundBondForce(
+                2, f"0.5*{self.TETHER_K!r}*(((x1+x2)/2)^2+(y1-y0)^2+z1^2+(y2-y0)^2+z2^2)")
+            tether.addPerBondParameter("y0")
+            for pr, y0 in zip(self.pairs, self.PAIR_Y0):
+                tether.addBond(pr, [y0])
+            system.addForce(tether)
+        self.table_name = f"eabf_{self.name}"
+        two_pi = 2 * math.pi
+        springs, wall_terms, defs, args = [], [], [], []
+        for i, cv in enumerate(self.cv_names):
+            k, x, lam = self.kappa[i], "cv_" + cv, f"lam{i + 1}"
+            if self.periodic:
+                springs.append(f"0.5*{k!r}*d{i + 1}^2")
+                defs += [f"d{i + 1} = ds{i + 1} - {two_pi!r}*floor((ds{i + 1}+{math.pi!r})/{two_pi!r})",
+                         f"ds{i + 1} = {x} - {lam}",
+                         f"lw{i + 1} = {lam} - {two_pi!r}*floor(({lam}+{math.pi!r})/{two_pi!r})"]
+                args.append(f"lw{i + 1}")
+            else:
+                lo, hi = lims[i]
+                m = 8 * math.ulp(max(abs(lo), abs(hi)))
+                springs.append(f"0.5*{k!r}*({x} - {lam})^2")
+                args.append(f"min(max({lam}, {lo + m!r}), {hi - m!r})")
+                for wk, wl in walls.items():
+                    w = wl[i]
+                    if w is None:
+                        continue
+                    arg = f"({lam} - {w['at']!r})" if wk == "lambda_upper_wall" else f"({w['at']!r} - {lam})"
+                    wall_terms.append(f"{w['kappa']!r}*step({arg})*{arg}^2")
+        expr = " + ".join(springs + [f"{self.table_name}({', '.join(args)})"] + wall_terms)
+        if defs:
+            expr += "; " + "; ".join(defs)
+        self.cvforce = mm.CustomCVForce(expr)
+        for i, cv in enumerate(self.cv_names):
+            self.cvforce.addCollectiveVariable("cv_" + cv, _cv_torchforce(pa, byname, cv, cuda_graphs))
+        for i, pr in enumerate(self.pairs):
+            lam = mm.CustomCompoundBondForce(2, "x2-x1")
+            lam.addBond(pr, [])
+            self.cvforce.addCollectiveVariable(f"lam{i + 1}", lam)
+        self.table = mm.Continuous2DFunction(self.table_shape[0], self.table_shape[1], list(self.values),
+                                             *self.limits, self.periodic)
+        self.cvforce.addTabulatedFunction(self.table_name, self.table)
+        if force_group is not None:
+            self.cvforce.setForceGroup(force_group)
+        self.force_index = system.addForce(self.cvforce)
+
+    def dummy_positions(self, xi0, box=None) -> list:
+        """Positions (nm) of the dummies with lambda = xi0 (one value per CV): each pair centred in the box (PBC) or
+        at its tether's origin; with two CVs the second pair sits PAIR_Y0[1] higher in y."""
         c = [0.0, 0.0, 0.0] if box is None else [0.5 * float(box[i][i]) for i in range(3)]
-        return [mm.Vec3(c[0] - 0.5 * xi0, c[1], c[2]), mm.Vec3(c[0] + 0.5 * xi0, c[1], c[2])]
+        if self.nd == 1:
+            return [mm.Vec3(c[0] - 0.5 * xi0, c[1], c[2]), mm.Vec3(c[0] + 0.5 * xi0, c[1], c[2])]
+        out = []
+        for x0, y0 in zip(xi0, self.PAIR_Y0):
+            out += [mm.Vec3(c[0] - 0.5 * x0, c[1] + y0, c[2]), mm.Vec3(c[0] + 0.5 * x0, c[1] + y0, c[2])]
+        return out
 
     def aux_from_state(self, st: mm.State) -> list:
-        """lambda = x2 - x1 from the State's positions (float64), for the Sidecar sample and colvar.dat."""
+        """lambda = x2 - x1 of each pair from the State's positions (float64), for the Sidecar sample and colvar.dat."""
         x = st.getPositions(asNumpy=True).value_in_unit(u.nanometer)
-        return [float(x[self.dummies[1], 0] - x[self.dummies[0], 0])]
+        if self.nd == 1:
+            return [float(x[self.dummies[1], 0] - x[self.dummies[0], 0])]
+        return [float(x[pr[1], 0] - x[pr[0], 0]) for pr in self.pairs]
 
     def set_values(self, context: mm.Context, values) -> None:
         if len(values) != len(self.values):
             raise ValueError(f"eabf {self.name}: table has {len(values)} values, expected {len(self.values)}")
         vals = [float(v) for v in values]
-        self.table.setFunctionParameters(vals, *self.limits)
+        if self.nd == 1:
+            self.table.setFunctionParameters(vals, *self.limits)
+        else:
+            self.table.setFunctionParameters(self.table_shape[0], self.table_shape[1], vals, *self.limits)
         self.cvforce.updateParametersInContext(context)
         self.values = vals
 
@@ -432,8 +550,74 @@ class PathBEABF:
         """Decision A5: lambda or xi outside the grid does not stop the run (PLUMED: no samples, no bias there)."""
 
 
+def _trajectory_spec(spec, segment_steps: int, n_particles: int) -> dict | None:
+    """Validate run.trajectory: {every_steps, atoms, file}; None = no trajectory."""
+    if spec is None:
+        return None
+    spec = dict(spec)
+    unknown = sorted(set(spec) - {"every_steps", "atoms", "file"})
+    if unknown:
+        raise ValueError(f"trajectory: unknown keys {unknown}; allowed every_steps, atoms, file")
+    every = spec.get("every_steps")
+    if not isinstance(every, int) or isinstance(every, bool) or every < 1 or every % segment_steps:
+        raise ValueError(f"trajectory.every_steps {every!r}: a positive multiple of segment_steps ({segment_steps}); "
+                         "frames are written at segment boundaries")
+    atoms = spec.get("atoms")
+    if atoms is not None and atoms != "all":
+        atoms = [int(i) for i in atoms]
+        if not atoms or len(set(atoms)) != len(atoms) or min(atoms) < 0 or max(atoms) >= n_particles:
+            raise ValueError(f"trajectory.atoms: distinct particle indices in [0, {n_particles})")
+    else:
+        atoms = None
+    name = spec.get("file", "trajectory.dcd")
+    if os.path.basename(name) != name or not name.endswith(".dcd"):
+        raise ValueError(f"trajectory.file {name!r}: a file name ending in .dcd (written in the output directory)")
+    return {"every_steps": every, "atoms": atoms, "file": name}
+
+
 def _now():
     return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _cv_identity(cv) -> dict:
+    """{kind, resolved atoms, pbc, parameters (nested, canonical), units} of one CV (T7); the stored form of
+    identity.json, so tuples are thawed to lists and floats round-trip exactly. combine CVs have no atoms/pbc."""
+    d = cv.to_dict()
+    params = {k: v for k, v in d.items() if k not in ("name", "kind", "atoms", "pbc", "units")}
+    out = {"kind": d["kind"]}
+    for k in ("atoms", "pbc"):
+        if k in d:
+            out[k] = d[k]
+    out["parameters"] = params
+    out["units"] = d.get("units", "")
+    return out
+
+
+def _bias_identity(bias) -> dict:
+    """{kind, cvs, parameters (nested), update_schedule} of one bias (T7)."""
+    d = bias.to_dict()
+    params = {k: v for k, v in d.items() if k not in ("name", "kind", "cvs", "update_schedule")}
+    return {"kind": d["kind"], "cvs": d["cvs"], "parameters": params,
+            "update_schedule": d.get("update_schedule", [])}
+
+
+def _named_diffs(path: str, old, new, out: list) -> None:
+    """Field-by-field diff with named messages (identity.json has no hashes, project rule v0.3 §6.1):
+    'CV phi.atoms: [8, 10, 14, 16] != [8, 10, 14, 17]'. Dicts recurse with dotted paths."""
+    if isinstance(old, dict) and isinstance(new, dict):
+        for k in sorted(set(old) | set(new), key=str):
+            if k not in old:
+                out.append(f"{path}.{k}: new in this run ({new[k]!r})")
+            elif k not in new:
+                out.append(f"{path}.{k}: removed in this run (was {old[k]!r})")
+            else:
+                _named_diffs(f"{path}.{k}", old[k], new[k], out)
+        return
+    if isinstance(old, list) and isinstance(new, list) and len(old) != len(new):
+        out.append(f"{path}: {old!r} != {new!r}")
+        return
+    if old != new:
+        out.append(f"{path}: {old!r} != {new!r}")
 
 
 class SegmentRunner:
@@ -445,21 +629,38 @@ class SegmentRunner:
          bias_versions.jsonl with its step and full parameter set;
       3. every `checkpoint_every` segments and at the end: Context checkpoint + state.json (atomic).
     run(total_steps) is resumable: if outdir/state.json exists, the Context is restored from its checkpoint, colvar.dat
-    and bias_versions.jsonl are truncated to the checkpoint, and the run continues to total_steps.
+    and bias_versions.jsonl are truncated to the checkpoint, and the run continues to total_steps. A fresh start also
+    writes identity.json (CV/bias/run/platform identity, decisions T7/T8, docs/design_v1_tool.md §3); every resume
+    verifies it field by field and refuses on any semantic change (_check_identity).
     """
 
     def __init__(self, context: mm.Context, bias: PathABias, segment_steps: int, outdir: str, *, run_id: str = "run",
                  checkpoint_every: int = 10, config: Config | None = None, log=None, keep_checkpoints: int = 1,
-                 resume_from: int | None = None):
+                 resume_from: int | None = None, allow_platform_change: bool = False,
+                 allow_legacy_resume: bool = False, trajectory: dict | None = None,
+                 async_checkpoint: bool | None = None):
         """keep_checkpoints > 1: also keep state_<step>.json + checkpoint_<step>.chk of the last k checkpoints, and
         resume_from=<step> resumes from one of them instead of the newest (several walkers: the launcher resumes every
-        walker from the newest checkpoint they all have)."""
+        walker from the newest checkpoint they all have).
+        allow_platform_change / allow_legacy_resume: resume policy of the run-identity check (_check_identity,
+        docs/design_v1_tool.md §3, decisions T8/T10).
+        trajectory: {every_steps, atoms (optional index list; default every particle), file (default
+        trajectory.dcd)}: a DCD frame of the positions read at every boundary whose offset from the start step is a
+        multiple of every_steps (a multiple of segment_steps), plus the start (contract §3, runtime/trajectory.py).
+        async_checkpoint (default True; user 2026-11-06 C1, docs/design_async_checkpoint.md): the Context checkpoint
+        and state.json are taken at the checkpoint boundary as now, but written to disk by a background thread while
+        the MD goes on; at most one write in flight, write errors raised at the next checkpoint / the end of run().
+        None = the default = True (user 2026-11-06: "后台写就行", also for several walkers)."""
         if segment_steps < 1:
             raise ValueError("segment_steps must be >= 1")
         self.context, self.bias, self.n = context, bias, int(segment_steps)
         self.integrator = context.getIntegrator()
         self.outdir, self.run_id, self.checkpoint_every = outdir, run_id, int(checkpoint_every)
         self.keep_checkpoints, self.resume_from = int(keep_checkpoints), resume_from
+        self.async_checkpoint = True if async_checkpoint is None else bool(async_checkpoint)
+        self._writer = None        # the background checkpoint writer (threading.Thread) in flight, if any
+        self._writer_error = None
+        self.allow_platform_change, self.allow_legacy_resume = bool(allow_platform_change), bool(allow_legacy_resume)
         self.config = config
         self.log = log or (lambda m: print(f"[{_now()}] {m}", flush=True))
         os.makedirs(outdir, exist_ok=True)
@@ -473,11 +674,14 @@ class SegmentRunner:
         self.last_aux = []
         self.metric_source = None  # PathABias whose metric_from_state(State) is read with the CVs (string)
         self.last_metric = None
+        self.last_state = None     # the State of the last readout (trajectory frames reuse its positions)
+        self.traj_spec, self.traj = _trajectory_spec(trajectory, self.n, context.getSystem().getNumParticles()), None
 
     # ---- files (kept open during run(): re-opening per row costs ~20 ms on NFS)
     def _readout(self) -> tuple:
         """CV values (float64) and time (ps) at the current boundary (v0.3 §5.5)."""
         st = self.context.getState(getPositions=True)
+        self.last_state = st
         self.last_aux = self.aux.aux_from_state(st) if self.aux is not None else []
         self.last_metric = self.metric_source.metric_from_state(st) if self.metric_source is not None else None
         return self.bias.cv_values_from_state(st), st.getTime().value_in_unit(u.picosecond)
@@ -498,9 +702,61 @@ class SegmentRunner:
         fh.flush()
 
     def close(self) -> None:
+        try:  # an exception path: the write in flight still finishes (its files are tmp + rename); report, do not raise
+            self._join_writer()
+        except RuntimeError as e:
+            self.log(f"WARNING {e}")
         for fh in self._files.values():
             fh.close()
         self._files = {}
+        if self.traj is not None:
+            self.traj.close()
+            self.traj = None
+
+    # ---- trajectory (run.trajectory)
+    def _traj_new(self, path: str) -> DCDTrajectory:
+        sp = self.traj_spec
+        periodic = self.context.getSystem().usesPeriodicBoundaryConditions()
+        return DCDTrajectory(path, len(sp["atoms"]) if sp["atoms"] is not None else
+                             self.context.getSystem().getNumParticles(), periodic, sp["every_steps"],
+                             self.integrator.getStepSize().value_in_unit(u.picosecond))
+
+    def _traj_start(self, step: int) -> None:
+        if self.traj_spec is None:
+            return
+        self.traj = self._traj_new(os.path.join(self.outdir, self.traj_spec["file"]))
+        self.traj.start(step)
+        self._traj_frame(step)
+
+    def _traj_resume(self, step: int) -> None:
+        """Cut the file back to the frames at steps <= the checkpoint step, as colvar.dat. A file that is missing,
+        written with another layout (atoms, every_steps) or short of frames before the checkpoint: continue in a new
+        file <stem>_from<step>.dcd (no refusal)."""
+        if self.traj_spec is None:
+            return
+        path = os.path.join(self.outdir, self.traj_spec["file"])
+        every = self.traj_spec["every_steps"]
+        first = self.start_step + ((step - self.start_step) // every + 1) * every  # first frame after the checkpoint
+        self.traj = self._traj_new(path)
+        if self.traj.resume(step) and self.traj.next_step() == first:
+            return
+        stem, ext = os.path.splitext(path)
+        self.traj = self._traj_new(f"{stem}_from{step}{ext}")
+        self.traj.start(first)
+        self.log(f"trajectory: {path} missing or written with another layout; frames from step {first} go to "
+                 f"{self.traj.path}")
+
+    def _traj_frame(self, step: int) -> None:
+        """Frame of the last readout if step is on the trajectory grid (call right after _readout at a boundary)."""
+        if self.traj is None or (step - self.start_step) % self.traj_spec["every_steps"] != 0 \
+                or step < self.traj.next_step():
+            return
+        st = self.last_state
+        x = st.getPositions(asNumpy=True).value_in_unit(u.nanometer)
+        if self.traj_spec["atoms"] is not None:
+            x = x[self.traj_spec["atoms"]]
+        box = st.getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer) if self.traj.periodic else None
+        self.traj.write(step, x, box)
 
     def _truncate(self, step: int, version: int) -> None:
         if os.path.exists(self.p_colvar):
@@ -511,32 +767,141 @@ class SegmentRunner:
             open(self.p_versions, "w").writelines(keep)
 
     def _checkpoint(self, step: int) -> None:
+        """Take the checkpoint at this boundary: the Context checkpoint bytes and state.json (serialised now, so later
+        changes of the pending buffer, table, ... cannot reach it); write them to disk in the background (async, the
+        default) or here. docs/design_async_checkpoint.md: one write in flight at most, same files and order as before
+        (tmp + rename, .chk before state.json, pruning last), a failed write is raised at the next join."""
+        self._join_writer()   # invariant 1, and a failure of the previous write stops the run here
         name = f"checkpoint_{step}.chk"
-        with open(os.path.join(self.outdir, name + ".tmp"), "wb") as fh:
-            fh.write(self.context.createCheckpoint())
-        os.replace(os.path.join(self.outdir, name + ".tmp"), os.path.join(self.outdir, name))
+        data = self.context.createCheckpoint()
         state = {"run_id": self.run_id, "step": step, "version": self.version, "segment_steps": self.n,
                  "start_step": self.start_step,
                  "parameters": self.bias.parameters(self.context), "cv_names": self.bias.cv_names, "checkpoint": name,
                  "written": _now(), **self._extra_state()}
+        text = json.dumps(state)   # compact (user 2026-11-06 C2); readers use json.load
+        if not self.async_checkpoint:
+            self._write_checkpoint(step, name, data, text)
+            return
+
+        def job():
+            try:
+                self._write_checkpoint(step, name, data, text)
+            except BaseException as e:  # noqa: BLE001 - kept and raised in the main thread (_join_writer)
+                self._writer_error = (step, e)
+
+        self._writer = threading.Thread(target=job, name=f"checkpoint-{step}", daemon=False)
+        self._writer.start()
+
+    def _join_writer(self) -> None:
+        """Wait for the checkpoint write in flight; raise if it failed (the previous checkpoint on disk is intact)."""
+        th, self._writer = self._writer, None
+        if th is not None:
+            th.join()
+        err, self._writer_error = self._writer_error, None
+        if err is not None:
+            raise RuntimeError(f"writing checkpoint {err[0]} in the background failed: {err[1]!r}; the previous "
+                               f"checkpoint in {self.outdir} is intact (resume from it)") from err[1]
+
+    def _write_checkpoint(self, step: int, name: str, data: bytes, text: str) -> None:
+        """The disk half of _checkpoint (any thread): the order of the files is what resume relies on."""
+        with open(os.path.join(self.outdir, name + ".tmp"), "wb") as fh:
+            fh.write(data)
+        os.replace(os.path.join(self.outdir, name + ".tmp"), os.path.join(self.outdir, name))
         with open(self.p_state + ".tmp", "w") as fh:
-            json.dump(state, fh, indent=1)
+            fh.write(text)
         os.replace(self.p_state + ".tmp", self.p_state)
         if self.keep_checkpoints > 1:
             with open(os.path.join(self.outdir, f"state_{step}.json.tmp"), "w") as fh:
-                json.dump(state, fh, indent=1)
+                fh.write(text)
             os.replace(os.path.join(self.outdir, f"state_{step}.json.tmp"), os.path.join(self.outdir, f"state_{step}.json"))
-        kept = sorted((int(f[11:-4]) for f in os.listdir(self.outdir) if f.startswith("checkpoint_") and f.endswith(".chk")
+        listing = set(os.listdir(self.outdir))
+        kept = sorted((int(f[11:-4]) for f in listing if f.startswith("checkpoint_") and f.endswith(".chk")
                        and f[11:-4].isdigit()), reverse=True)
         valid = [k for k in kept if k <= step]  # newer ones belong to a timeline abandoned by resume_from
         for old in kept:  # checkpoints written by this runner, beyond the newest keep_checkpoints (always keep `step`)
             if old != step and (old > step or valid.index(old) >= self.keep_checkpoints):
                 for f in (f"checkpoint_{old}.chk", f"state_{old}.json"):
-                    if os.path.exists(os.path.join(self.outdir, f)):
+                    # membership in the listing instead of os.path.exists: a stat right after the removal cost
+                    # ~0.65 s on the project NFS (2026-11-05, experiments/2026-11-05_metad_profile/RESULTS.md)
+                    if f in listing:
                         os.remove(os.path.join(self.outdir, f))
 
     def _extra_state(self) -> dict:
         return {}
+
+    # ---- run identity (v1 tooling, docs/design_v1_tool.md §3, decisions T7/T8/T10)
+    def _identity_biases(self) -> list:
+        """The BiasSpecs the identity covers: the static biases here; SidecarRunner adds the table/extended one."""
+        return list(self.bias.biases)
+
+    def _platform_identity(self) -> dict:
+        plat = self.context.getPlatform()
+        try:
+            precision = plat.getPropertyValue(self.context, "Precision")
+        except Exception:  # Reference / CPU have no precision property
+            precision = None
+        out = {"name": plat.getName(), "precision": precision}
+        backend = getattr(self.bias, "backend", "torch")
+        if backend != "torch":   # MOLINK leg (docs/design_molink_leg.md): recorded only when not the default, so the
+            out["force_backend"] = backend   # identity.json of TorchForce runs is unchanged; a switch refuses like a platform change
+        return out
+
+    def _identity(self) -> dict:
+        return {"cvs": {c.name: _cv_identity(c) for c in self.bias.cvs},
+                "biases": {b.name: _bias_identity(b) for b in self._identity_biases()},
+                "run": {"segment_steps": self.n, "update_stride": getattr(self, "update_stride", 1),
+                        "walkers": getattr(self, "n_walkers", 1),
+                        "runner": "sidecar" if isinstance(self, SidecarRunner) else "segment",
+                        "mode": getattr(self, "mode", None)},
+                "platform": self._platform_identity()}
+
+    def _write_identity(self) -> None:
+        p = os.path.join(self.outdir, "identity.json")
+        with open(p + ".tmp", "w") as fh:
+            json.dump(self._identity(), fh, indent=1, sort_keys=True)
+        os.replace(p + ".tmp", p)
+
+    def _check_identity(self) -> None:
+        """Resume policy (T7/T8/T10). A fresh run wrote identity.json next to state.json; a resume compares it field
+        by field against this run: any CV/bias identity field, the segment grid, mode or walker count changed ->
+        refuse with a named diff. A platform/precision change refuses by default; allow_platform_change=True lets it
+        through with a warning (the bitwise guarantees are gone then). An output without identity.json (written by
+        an older version) resumes only with allow_legacy_resume=True, unchecked, as before."""
+        p = os.path.join(self.outdir, "identity.json")
+        if not os.path.exists(p):
+            if not self.allow_legacy_resume:
+                raise ValueError(f"{p} does not exist: this output predates the run-identity check, so its CV/bias "
+                                 "semantics cannot be verified; to resume anyway (unchecked, as before) pass "
+                                 "allow_legacy_resume=True")
+            self.log("WARNING: resuming without an identity check (allow_legacy_resume=True): the output predates "
+                     "identity.json")
+            return
+        old = json.load(open(p))
+        new = self._identity()
+        diffs, platform_diffs = [], []
+        for section, label in (("cvs", "CV"), ("biases", "bias")):
+            o_sec = old.get(section, {})
+            for name in sorted(set(o_sec) | set(new[section])):
+                if name not in o_sec:
+                    diffs.append(f"{label} {name}: not in the recorded identity (new in this run)")
+                elif name not in new[section]:
+                    diffs.append(f"{label} {name}: no longer in this run")
+                else:
+                    _named_diffs(f"{label} {name}", o_sec[name], new[section][name], diffs)
+        _named_diffs("run", old.get("run", {}), new["run"], diffs)
+        if old.get("platform") is not None:
+            _named_diffs("platform", old["platform"], new["platform"], platform_diffs)
+        if platform_diffs:
+            if self.allow_platform_change:
+                self.log("WARNING: " + "; ".join(platform_diffs) + ": bitwise resume guarantees are gone for this "
+                         "continuation (allow_platform_change=True)")
+            else:
+                raise ValueError(f"{self.p_state}: refusing to resume, the platform/precision changed "
+                                 f"({'; '.join(platform_diffs)}); pass allow_platform_change=True to continue "
+                                 "without the bitwise guarantees")
+        if diffs:
+            raise ValueError(f"{self.p_state}: refusing to resume, the run identity changed:\n  "
+                             + "\n  ".join(diffs))
 
     # ---- commits
     def _commit_schedule(self, step: int) -> None:
@@ -579,12 +944,15 @@ class SegmentRunner:
                                 and int(f[len(pre):-len(suf)]) > self.resume_from:
                             os.remove(os.path.join(self.outdir, f))
                 with open(self.p_state + ".tmp", "w") as fh:
-                    json.dump(st, fh, indent=1)
+                    json.dump(st, fh)
                 os.replace(self.p_state + ".tmp", self.p_state)
             return self._resume(st)
-        return self._fresh(self.context.getStepCount())
+        step = self._fresh(self.context.getStepCount())
+        self._write_identity()
+        return step
 
     def _resume(self, st: dict) -> int:
+        self._check_identity()
         if st["cv_names"] != self.bias.cv_names:
             raise ValueError(f"{self.p_state}: CV columns {st['cv_names']} differ from this run's {self.bias.cv_names}")
         with open(os.path.join(self.outdir, st["checkpoint"]), "rb") as fh:
@@ -598,6 +966,7 @@ class SegmentRunner:
         self.version, self.run_id = st["version"], st["run_id"]
         self.start_step = st.get("start_step", 0)
         self._truncate(st["step"], st["version"])
+        self._traj_resume(st["step"])
         self.log(f"resumed run {self.run_id} at step {st['step']} (bias version {self.version}) from {st['checkpoint']}")
         return st["step"]
 
@@ -614,16 +983,19 @@ class SegmentRunner:
         with open(self.p_versions, "w") as fh:
             fh.write(json.dumps({"version": 0, "step": step, "parameters": self.bias.parameters(self.context)}) + "\n")
         self._append(self.p_colvar, self._row(step, self.version))
+        self._traj_start(step)
         self.log(f"start run {self.run_id} at step {step}, segment {self.n} steps, params {self.bias.parameters(self.context)}")
         return step
 
     def _boundary(self, step: int) -> None:
         self._append(self.p_colvar, self._row(step, self.version))  # version that governed (step - n, step]
+        self._traj_frame(step)
         self._commit_schedule(step)
 
     def run(self, total_steps: int) -> None:
         try:
             self._run(total_steps)
+            self._join_writer()   # run() returns = the final checkpoint is on disk (as before)
         finally:
             self.close()
 
@@ -691,6 +1063,9 @@ class SidecarRunner(SegmentRunner):
         n_walkers = int(opts0.get("walkers", 1))
         if n_walkers > 1:
             kw.setdefault("keep_checkpoints", 2)  # the launcher may resume every walker from the previous checkpoint
+            # background checkpoint writing stays on (user 2026-11-06 "后台写就行"): when one walker fails the launcher
+            # kills the others, whose newest background write may or may not have reached the disk; _checkpoint joins
+            # the previous write before CHECKPOINT(c), so a common resume point always exists (it may be one earlier)
         super().__init__(context, bias, segment_steps, outdir, run_id=run_id, config=config, **kw)
         self.n_walkers = n_walkers
         lp = os.environ.get("OM_ES_LAUNCHER_PID")  # set by runtime.multiwalker: walkers stop if the launcher dies
@@ -750,6 +1125,12 @@ class SidecarRunner(SegmentRunner):
         self.wait_total = 0.0
         self._total = None
 
+    def _identity_biases(self) -> list:
+        out = list(self.bias.biases)
+        if self.metad is not None:  # the table/extended bias (PathBMetaD or PathBEABF) is part of the identity
+            out.append(self.metad.spec)
+        return out
+
     def _connect(self) -> None:
         ep = self.endpoint or default_endpoint(self.run_id, self.walker_id)
         if self.launch:
@@ -775,11 +1156,25 @@ class SidecarRunner(SegmentRunner):
             extra["metric"] = [[float(v) for v in row] for row in self.last_metric]
         self.client.send(P.CV_SAMPLE, step, sim_time_ps=float(t), bias_version_used=self.version,
                          cv=[float(x) for x in s], cv_units=self.cv_units, initial=initial, update=update, **extra)
+        if TIMING and update:
+            self._tm = {"step": step, "sample_sent": time.monotonic()}
 
     def _wait_result(self, step: int, sync_step: int | None = None) -> dict:
+        tm = getattr(self, "_tm", None) if TIMING else None
+        if tm is not None and tm["step"] == step:
+            tm["wait_start"] = time.monotonic()
         w = self.client.wait(lambda: step in self.client.results, f"RESULT step {step}", want=("result", step))
+        if tm is not None and tm["step"] == step:
+            tm["result_in"] = time.monotonic()
         self._sync(step if sync_step is None else sync_step, "RESULT", w)
         return self.client.results[step]
+
+    def _timing_commit(self, step: int) -> None:
+        tm = getattr(self, "_tm", None)
+        if tm is not None and tm["step"] == step and "result_in" in tm:
+            tm["committed"] = time.monotonic()
+            self._append(os.path.join(self.outdir, "md_timing.jsonl"), json.dumps(tm) + "\n")
+            self._tm = None
 
     def _record_version(self, step: int, r: dict) -> None:
         rec = {"version": self.version, "step": step, "parameters": self.bias.parameters(self.context),
@@ -838,6 +1233,7 @@ class SidecarRunner(SegmentRunner):
             pass
         self._record_version(step, r)  # version 0 = initial parameters incl. the Sidecar target at the start step
         self._append(self.p_colvar, self._format_row(step, t, self.version, list(s) + list(self.last_aux)))
+        self._traj_start(step)
         if self.n_walkers > 1:  # every walker has a checkpoint from the start on (common resume point; review P2-5)
             self._checkpoint(step)
         self.log(f"start run {self.run_id} at step {step} with sidecar ({self.mode}), segment {self.n} steps, "
@@ -884,6 +1280,7 @@ class SidecarRunner(SegmentRunner):
         if self.metad is not None:  # before anything is written or sent: the last checkpoint stays a clean resume point
             self.metad.check_inside(s, step)
         self._append(self.p_colvar, self._format_row(step, t, self.version, list(s) + list(self.last_aux)))  # version in force at R_step
+        self._traj_frame(step)
         if (step - self.start_step) % self.n == 0:  # a boundary on the segment grid
             self.segment_index += 1
             update = self.segment_index % self.update_stride == 0
@@ -899,6 +1296,8 @@ class SidecarRunner(SegmentRunner):
         if self.mode == "strict":
             if update:
                 self._apply(self._wait_result(step), step)
+                if TIMING:
+                    self._timing_commit(step)
             else:
                 self.client.poll()
         else:
@@ -920,9 +1319,13 @@ class SidecarRunner(SegmentRunner):
             return
         b = lp["step"]
         self.integrator.step(1)  # force at R_b with the table in force before hill b (PLUMED order)
+        if TIMING and getattr(self, "_tm", None) is not None and self._tm["step"] == b:
+            self._tm["step1_returned"] = time.monotonic()
         if self.mode == "strict":
             if lp["update"]:
                 self._apply(self._wait_result(b, sync_step=b + 1), b + 1)
+                if TIMING:
+                    self._timing_commit(b)
             else:
                 self.client.poll()
         else:
@@ -933,6 +1336,9 @@ class SidecarRunner(SegmentRunner):
 
     def _checkpoint(self, step: int) -> None:
         final = self._total is not None and step >= self._total
+        # the previous checkpoint is on disk before this one is announced: once the Sidecar's checkpoint `step` exists,
+        # every walker has the previous one, as with synchronous writes (protocol §7 common resume point)
+        self._join_writer()
         m = self.client.send(P.CHECKPOINT, step)
         self.ckpt_seqs.append((step, m["seq"]))
         # several walkers: async checkpoints are sync points too, so the walkers stay within one checkpoint interval
@@ -951,6 +1357,7 @@ class SidecarRunner(SegmentRunner):
         super()._checkpoint(step)
         self.ckpts_written += 1
         if self.client.gone:  # async only (strict raised when it happened); decision D4: stop with a bounded backlog
+            self._join_writer()   # the checkpoint with the pending buffer is on disk before the error
             raise SidecarError(f"the sidecar is gone (relaunches used up); MD checkpoint written at step {step} with "
                                f"{len(self.client.pending)} pending messages (last sidecar checkpoint: step "
                                f"{self.client.sc_ckpt[0]}). Run the same command again to resume: a new sidecar "
@@ -994,6 +1401,7 @@ class SidecarRunner(SegmentRunner):
         ok = False
         try:
             self._run(total_steps)
+            self._join_writer()   # the final checkpoint is on disk before the BYE (docs/design_async_checkpoint.md 4)
             ok = True
         finally:
             self.close()
