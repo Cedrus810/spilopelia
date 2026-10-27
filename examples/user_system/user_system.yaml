@@ -1,0 +1,18 @@
+# "Change the system without copying scripts" (v1 tooling T5): this config runs through the api CLI directly.
+#   PYTHONPATH=src:examples/user_system python -m om_sampling.runtime.api \
+#       examples/user_system/user_system.yaml --outdir runs/user_system --steps 100
+# system_loader is "module:function"; make_system.py lives next to this config (see its docstring for the rules).
+system_loader: "make_system:make_system"
+cvs:
+  - {name: d, kind: distance, atoms: [0, 1], pbc: false}
+biases:
+  - {name: us, kind: harmonic, cvs: [d], kappa: 100, at: 0.4}
+run:
+  steps: 100
+  segment_steps: 10
+  checkpoint_every: 2
+  platform: Reference
+  temperature_K: 300.0
+  friction_per_ps: 10.0
+  timestep_ps: 0.001
+  seed: 20261025

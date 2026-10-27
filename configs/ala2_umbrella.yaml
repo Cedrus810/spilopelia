@@ -20,3 +20,5 @@ run:
   temperature_K: 300.0
   timestep_ps: 0.002
   friction_per_ps: 1.0
+  seed: 20261025           # window i derives its seeds from seed + i (T4)
+  minimize: {tolerance: 10.0, max_steps: 200}   # fresh start only (a resume never minimizes)

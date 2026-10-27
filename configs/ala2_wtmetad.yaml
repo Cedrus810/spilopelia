@@ -2,6 +2,9 @@
 # PLUMED equivalent:  METAD ARG=phi,psi SIGMA=0.35,0.35 HEIGHT=1.2 PACE=500 BIASFACTOR=6 TEMP=300
 #                           GRID_MIN=-pi,-pi GRID_MAX=pi,pi GRID_BIN=100,100
 # pace must equal run.segment_steps * sidecar.update_stride (hills are deposited at update boundaries).
+# Run through the unified entry (v1 tooling, docs/design_v1_tool.md): examples/wtmetad_single_walker/wtmetad.py
+# or `python -m om_sampling.runtime.api`. system: the ala2 files come from openmmtools data (T5), no absolute paths.
+system: {loader: ala2}
 cvs:
   - {name: phi, kind: torsion, atoms: "phi:1"}
   - {name: psi, kind: torsion, atoms: "psi:1"}
@@ -21,3 +24,5 @@ run:
   temperature_K: 300.0
   timestep_ps: 0.002
   friction_per_ps: 1.0
+  seed: 20261025           # walker k: integrator seed + k, velocity seed + 1000000 + k (T4)
+  minimize: {tolerance: 10.0, max_steps: 200}   # fresh start only (a resume never minimizes)
