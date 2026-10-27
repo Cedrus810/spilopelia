@@ -10,6 +10,8 @@
           * every image receives its own centre: the `at` committed by walker k equals image k of the string;
           * a walker crash + rerun of the same command == the uninterrupted run bitwise.
 """
+
+
 import json
 import os
 import shutil
@@ -25,6 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import string_case as C  # noqa: E402
 
+pytestmark = [pytest.mark.cpu, pytest.mark.crash]
 NW, TOTAL = 4, 1600
 PY = sys.executable
 BASE = os.path.join(OUT, "string_md")

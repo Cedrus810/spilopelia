@@ -26,6 +26,8 @@ JSON). Checks:
      bound, Sidecar resumed only at the last boundary): the buffer exceeds the bound, so the check has power.
      The bound is exact arithmetic on message counts (protocol §5), not a tolerance.
 """
+
+
 import json
 import os
 import shutil
@@ -40,6 +42,7 @@ import pytest
 from ala2_case import context
 from conftest import OUT
 
+pytestmark = [pytest.mark.gpu, pytest.mark.crash]
 N, TOTAL, CRASH, D = 50, 400, 250, 1.5
 BASE = os.path.join(OUT, "sidecar")
 

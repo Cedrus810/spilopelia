@@ -2,6 +2,8 @@
 
 Roundoff floor is 1e4 eps64 * max(1, |quantity|), the existing double backend rule.
 """
+
+
 import numpy as np
 import openmm as mm
 import openmm.unit as u
@@ -10,6 +12,7 @@ import pytest
 from conftest import EPS64
 from om_sampling.models import DoubleWell2D, Harmonic2D
 
+pytestmark = [pytest.mark.cpu]
 
 @pytest.mark.parametrize("model", [Harmonic2D(), DoubleWell2D()])
 def test_native_oracle(model):

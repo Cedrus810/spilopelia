@@ -14,6 +14,9 @@ test_plumed.py); PLUMED diagonalises with LAPACK and we with Jacobi, both in flo
     experiments/2026-10-19_rmsd_path/s2.log shows a rebuild of PLUMED's formula scattering by the same 1e-7 at frame 0
     and agreeing to 1e-12 elsewhere.
 """
+
+import pytest
+
 import os
 
 import numpy as np
@@ -21,6 +24,7 @@ import numpy as np
 from ala2_case import context, energy_forces
 from conftest import EPS64, OUT
 
+pytestmark = [pytest.mark.plumed, pytest.mark.gpu]
 SOLUTE = list(range(22))
 
 

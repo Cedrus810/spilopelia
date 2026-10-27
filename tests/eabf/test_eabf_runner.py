@@ -11,6 +11,8 @@ exact x via a COMBINE of two anchor distances, so dxi/dx = 1), plus the eABF dum
         boundary after the first non-zero table; MD crash with a pending commit + resume == uninterrupted bitwise;
         lambda / xi outside the grid do not stop the run (decision A5).
 """
+
+
 import json
 import math
 import os
@@ -27,6 +29,7 @@ from conftest import EPS64, OUT
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "metad"))
 from test_metad_nonperiodic import Crash, L, _final, _jsonl, _read, _system  # noqa: E402
 
+pytestmark = [pytest.mark.cpu]
 N, STRIDE, TOTAL, CK = 25, 2, 1000, 3         # PACE 50, checkpoints every 75 steps (as tests/metad, tests/opes)
 PACE = N * STRIDE
 GRID = (-1.0, 1.0, 20)                        # width 0.1 nm: default kappa = kT / 0.01 = 249 kJ/mol/nm^2

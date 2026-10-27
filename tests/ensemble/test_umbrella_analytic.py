@@ -13,6 +13,9 @@ Integrator: LangevinMiddle, dt = 1 fs, omega dt <= 0.05 (omega^2 = (kappa + U'')
 Negative controls (printed, must fail by > 4 sigma somewhere): the same data against (a) a reference without the r^2
 Jacobian, (b) a reference with 2 kappa (the "lost 1/2" bug). They show the test can see errors of these kinds.
 """
+
+import pytest
+
 import os
 import shutil
 
@@ -22,6 +25,7 @@ import openmm.unit as u
 
 from conftest import OUT
 
+pytestmark = [pytest.mark.cpu]
 KT = 8.314462618e-3 * 300.0
 H, R0, W, KAPPA, MASS = 10.0, 1.0, 0.3, 300.0, 1.0
 CENTERS = [0.7, 0.85, 1.0, 1.15, 1.3]

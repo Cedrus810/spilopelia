@@ -23,6 +23,8 @@ hills, h0 the largest height and Vmax the largest bias:
 This is a rounding bound, not a fitted number; a real defect (wrong cutoff, stretch, sigma convention, wrap, spline,
 kB, a hill one sample late) is >= 1e-6 relative.
 """
+
+
 import math
 import os
 
@@ -34,6 +36,7 @@ from om_sampling.diagnostics.plumed_driver import metad_replay
 from om_sampling.sidecar.methods.metad import KB_PLUMED, MetaDMethod
 from om_sampling.spec import config_from_dict
 
+pytestmark = [pytest.mark.plumed]
 PACE, DT = 500, 0.002
 TOL_CENTRE = 0.0  # identical operations on identical doubles (module docstring)
 

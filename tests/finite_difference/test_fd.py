@@ -4,6 +4,9 @@ Criterion (G0 RESULTS.md): |F - FD(h/2)| <= 10*|FD(h) - FD(h/2)| + 1e3*eps64*max
 The first term is the Richardson estimate of the truncation error, the second the rounding floor. For an exact force
 the ratio |F - FD(h/2)| / (10*|FD(h) - FD(h/2)|) is 1/30 (truncation O(h^2)), which G0 observed (0.034).
 """
+
+import pytest
+
 import numpy as np
 import openmm as mm
 import openmm.unit as u
@@ -11,6 +14,7 @@ import openmm.unit as u
 from ala2_case import context, energy_forces
 from conftest import EPS64
 
+pytestmark = [pytest.mark.gpu]
 H = 1e-4
 
 

@@ -16,6 +16,8 @@ Contract: docs/physics_contract.md §6.
      rerun resumes both from 150 (walker 0 via resume_from, its abandoned 225 files removed at once): bitwise == 1;
   7. async, walker 1 crashes and the job is rerun: no conflict at resume (P1-1), every (step, walker) hill once.
 """
+
+
 import json
 import math
 import os
@@ -27,6 +29,7 @@ import pytest
 
 from conftest import OUT
 
+pytestmark = [pytest.mark.gpu, pytest.mark.crash]
 HERE = os.path.dirname(os.path.abspath(__file__))
 NW, N, STRIDE, TOTAL, CK = 2, 25, 2, 600, 3
 PACE = N * STRIDE
@@ -154,6 +157,7 @@ def test_strict_equals_local(ala2, ref):
     assert np.abs(ref["final"][0][0] - ref["final"][1][0]).max() > 0.1  # the walkers really are different
 
 
+@pytest.mark.plumed  # plumed4dev + mpirun (181 only)
 def test_hills_vs_plumed_walkers_mpi(ref):
     from om_sampling.diagnostics.plumed_driver import metad_replay_multi
     from om_sampling.spec import load_config
@@ -219,11 +223,15 @@ def test_walkers_at_different_checkpoints(ala2, ref):
     out, rc = _launch(ala2, "S_mixed", crash_ckpt=(1, 225))
     states = [json.load(open(os.path.join(out, f"w{k}", "state.json")))["step"] for k in range(NW)]
     print(f"\n  walker 1 died between the joint checkpoint 225 and its own: rc {rc}, walkers' newest checkpoints {states}")
-    assert rc == 3 and states == [225, 150]
+    # background checkpoint writing (2026-11-06, docs/design_async_checkpoint.md): walker 1 joined its write of 150
+    # before announcing 225, so 150 is on disk; walker 0's write of 225 may or may not have landed before the launcher
+    # killed it. Either way 150 is the common resume point.
+    assert rc == 3 and states[1] == 150 and states[0] in (225, 150)
     out, rc = _launch(ala2, "S_mixed", fresh=False)
     assert rc == 0
     log0 = open(os.path.join(out, "w0", "walker.log")).read()
-    assert "resuming from the older checkpoint 150 (newest 225)" in log0 and "abandoned timeline" in log0
+    if states[0] == 225:
+        assert "resuming from the older checkpoint 150 (newest 225)" in log0 and "abandoned timeline" in log0
     _same(ref, out, "walkers at different checkpoints, resumed from the common one")
 
 
