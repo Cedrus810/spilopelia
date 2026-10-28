@@ -44,12 +44,28 @@ class BiasSet(torch.nn.Module):
         self.register_buffer("w_eps", _f64([r[5] for r in walls]))
         self.register_buffer("w_off", _f64([r[6] for r in walls]))
         self.register_buffer("w_upper", torch.tensor(np.array([r[7] for r in walls], dtype=bool)))
+        # harmonic fast path (fewer kernels per step, identical values): the periodic wrap with its period resolved at
+        # construction (periodic_wrap's `safe` / mask precomputed, float32 copy for mixed precision), no wrap at all
+        # when no harmonic CV is periodic, and no gather when the harmonic terms are the CVs in declaration order.
+        hp = np.array([r[3] for r in harm], dtype=np.float64)
+        self.h_any_periodic = bool((hp > 0).any())
+        self.h_all_periodic = bool(len(hp) > 0 and (hp > 0).all())
+        self.h_identity = [r[0] for r in harm] == list(range(len(cvs)))
+        self.register_buffer("h_safe", _f64(np.where(hp > 0, hp, 1.0)))
+        self.register_buffer("h_safe_f32", _f64(np.where(hp > 0, hp, 1.0)).float())
+        self.register_buffer("h_isper", torch.tensor(hp > 0, dtype=torch.bool))
 
     def forward(self, s: torch.Tensor, params: torch.Tensor) -> torch.Tensor:
-        e = torch.zeros((), dtype=s.dtype, device=s.device)
         if self.n_harm > 0:
-            d = periodic_wrap(s.index_select(0, self.h_slot) - params.index_select(0, self.h_at), self.h_period.to(s.dtype))
-            e = e + 0.5 * (params.index_select(0, self.h_k) * d * d).sum()
+            sh = s if self.h_identity else s.index_select(0, self.h_slot)
+            d = sh - params.index_select(0, self.h_at)
+            if self.h_any_periodic:
+                safe = self.h_safe_f32 if s.dtype == torch.float32 else self.h_safe.to(s.dtype)
+                wrapped = torch.remainder(d + 0.5 * safe, safe) - 0.5 * safe
+                d = wrapped if self.h_all_periodic else torch.where(self.h_isper, wrapped, d)
+            e = 0.5 * (params.index_select(0, self.h_k) * d * d).sum()
+        else:
+            e = torch.zeros((), dtype=s.dtype, device=s.device)
         if self.n_wall > 0:
             d = periodic_wrap(s.index_select(0, self.w_slot) - params.index_select(0, self.w_at), self.w_period.to(s.dtype))
             off, eps = self.w_off.to(s.dtype), self.w_eps.to(s.dtype)

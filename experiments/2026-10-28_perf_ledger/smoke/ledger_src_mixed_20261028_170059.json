@@ -1,0 +1,148 @@
+{
+ "meta": {
+  "system": "src",
+  "atoms": 56627,
+  "protein_residues": 276,
+  "host": "fulda",
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "openmm": "8.5.2",
+  "torch": "2.12.0",
+  "precision": "mixed",
+  "rounds": 1,
+  "steps": 300,
+  "warmup": 100,
+  "date": "2026-10-28 17:00:59"
+ },
+ "summary": {
+  "base": {
+   "median_ms_per_step": 0.2185039835361143,
+   "ns_per_day": 790.832264032567,
+   "overhead_ms_mean": 0.0,
+   "overhead_ci95": [
+    0.0,
+    0.0
+   ],
+   "overhead_pct_of_base": 0.0,
+   "ms_per_step": [
+    0.2185039835361143
+   ]
+  },
+  "nativeA_pp": {
+   "median_ms_per_step": 0.23361695309480032,
+   "ns_per_day": 739.6723470230297,
+   "overhead_ms_mean": 0.015112969558686018,
+   "overhead_ci95": [
+    0.015112969558686018,
+    0.015112969558686018
+   ],
+   "overhead_pct_of_base": 6.916564775666046,
+   "ms_per_step": [
+    0.23361695309480032
+   ]
+  },
+  "torchA_pp_g1": {
+   "median_ms_per_step": 0.5369454630029699,
+   "ns_per_day": 321.8203931430635,
+   "overhead_ms_mean": 0.3184414794668555,
+   "overhead_ci95": [
+    0.3184414794668555,
+    0.3184414794668555
+   ],
+   "overhead_pct_of_base": 145.73715056056338,
+   "ms_per_step": [
+    0.5369454630029699
+   ]
+  },
+  "torchA_pp_g0": {
+   "median_ms_per_step": 1.4009487768635154,
+   "ns_per_day": 123.34498081141099,
+   "overhead_ms_mean": 1.1824447933274012,
+   "overhead_ci95": [
+    1.1824447933274012,
+    1.1824447933274012
+   ],
+   "overhead_pct_of_base": 541.154799190179,
+   "ms_per_step": [
+    1.4009487768635154
+   ]
+  },
+  "nativeB_pp": {
+   "median_ms_per_step": 0.2351896969291071,
+   "ns_per_day": 734.7260626475779,
+   "overhead_ms_mean": 0.016685713392992796,
+   "overhead_ci95": [
+    0.016685713392992796,
+    0.016685713392992796
+   ],
+   "overhead_pct_of_base": 7.63634288170082,
+   "ms_per_step": [
+    0.2351896969291071
+   ]
+  },
+  "torchB_pp_g1": {
+   "median_ms_per_step": 0.8487626165151596,
+   "ns_per_day": 203.590493546335,
+   "overhead_ms_mean": 0.6302586329790453,
+   "overhead_ci95": [
+    0.6302586329790453,
+    0.6302586329790453
+   ],
+   "overhead_pct_of_base": 288.4426282667182,
+   "ms_per_step": [
+    0.8487626165151596
+   ]
+  },
+  "torchA_rmsd_g1": {
+   "median_ms_per_step": 1.6544164794807632,
+   "ns_per_day": 104.44770234290286,
+   "overhead_ms_mean": 1.435912495944649,
+   "overhead_ci95": [
+    1.435912495944649,
+    1.435912495944649
+   ],
+   "overhead_pct_of_base": 657.1562095605098,
+   "ms_per_step": [
+    1.6544164794807632
+   ]
+  },
+  "torchA_alpha_g1": {
+   "median_ms_per_step": 0.5617046100087464,
+   "ns_per_day": 307.6350040946065,
+   "overhead_ms_mean": 0.34320062647263205,
+   "overhead_ci95": [
+    0.34320062647263205,
+    0.34320062647263205
+   ],
+   "overhead_pct_of_base": 157.06836137196004,
+   "ms_per_step": [
+    0.5617046100087464
+   ]
+  },
+  "nativeA_coord": {
+   "median_ms_per_step": 0.22584084731837115,
+   "ns_per_day": 765.140593704917,
+   "overhead_ms_mean": 0.007336863782256842,
+   "overhead_ci95": [
+    0.007336863782256842,
+    0.007336863782256842
+   ],
+   "overhead_pct_of_base": 3.357771178136991,
+   "ms_per_step": [
+    0.22584084731837115
+   ]
+  },
+  "torchA_coord_g1": {
+   "median_ms_per_step": 0.5022906232625246,
+   "ns_per_day": 344.023941513408,
+   "overhead_ms_mean": 0.2837866397264103,
+   "overhead_ci95": [
+    0.2837866397264103,
+    0.2837866397264103
+   ],
+   "overhead_pct_of_base": 129.8771011556895,
+   "ms_per_step": [
+    0.5022906232625246
+   ]
+  }
+ }
+}
