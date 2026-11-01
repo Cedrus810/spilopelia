@@ -9,10 +9,14 @@ tests/plumed_driver/test_plumed.py; here the double numbers are only printed.
 The cross-molecule group CV (cenm) is left out here: native centroid forces cannot unwrap across molecules; it is
 covered in double by test_cvset (numpy) and test_plumed.
 """
+
+import pytest
+
 import numpy as np
 
 from ala2_case import context, energy_forces
 
+pytestmark = [pytest.mark.gpu]
 
 def test_mixed_and_native(ala2):
     from om_sampling.diagnostics.native_mirror import native_force
