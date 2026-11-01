@@ -4,6 +4,8 @@ Value floor: 1e4 eps64 * max(1, |s|), as in existing backend tests.
 Gradient criterion: 10 * Richardson difference + 1e3 eps64 * max(1, |s|)/(h/2), h=1e-4 nm.
 Native Reference forces use a 1e4 eps64 scaled floor (no CUDA fixed-point force quantization here).
 """
+
+
 import numpy as np
 import openmm as mm
 import openmm.unit as u
@@ -16,6 +18,7 @@ from om_sampling.cv import contact_map, resolve
 from om_sampling.cv.reference import evaluate
 from om_sampling.spec import CVSpec, config_from_dict
 
+pytestmark = [pytest.mark.cpu]
 BOX = np.array([[2., 0., 0.], [.2, 2.2, 0.], [-.1, .3, 2.4]])
 # Finite differences stay away from minimum-image branch surfaces (the CV is not differentiable there).
 X = np.array([[.1, .2, .3], [.5, .3, .25], [.7, .6, .3], [1.06, .4, .6]])

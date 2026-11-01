@@ -1,0 +1,465 @@
+"""Unified entry `api.Job` — one way to run static / MetaD / OPES / eABF sampling on a user System
+(docs/design_v1_tool.md §2, decisions T1–T6; run provenance T9; nothing here was in any earlier release).
+
+    from om_sampling.runtime import api
+    job = api.Job.from_config("config.yaml", system=system, topology=topology,    # or a registered loader (T3)
+                              positions=positions, box=box, outdir="runs/x",
+                              platform="CUDA", precision="mixed", cuda_graphs=True,
+                              seed=20261025)                                      # derived per walker (T4)
+    job.run(steps)                # rerunning the same command resumes / extends (the runners' semantics)
+
+Config keys (T6): the `run:` block accepts exactly platform, precision, cuda_graphs, mode (strict | async),
+segment_steps, checkpoint_every, steps, temperature_K, friction_per_ps, timestep_ps, seed, minimize; unknown keys
+fail closed. Explicit from_config arguments override the run: block. `system:` (a registered loader, T3) and
+`sidecar:` (method / update_stride / walkers / max_lag_checkpoints, exactly as validated; walkers also via the
+walkers= argument) are read too; every other top-level block stays in Config.extra for the caller.
+
+Wiring by bias kind (T1): metad / opes_metad -> PathBMetaD + SidecarRunner (sidecar methods metad / opes), eabf ->
+PathBEABF + SidecarRunner (method eabf); static biases -> the path A TorchForce (plus the Sidecar's schedule method
+if a `sidecar:` block is present, as in the sidecar_restart example); no biases -> CV-readout-only SegmentRunner.
+At most one table/extended bias per run, and combinations that were never validated together (e.g. metad + eabf),
+are refused.
+
+Integrator (T2): LangevinMiddle only — the only integrator any validated experiment here uses; temperature,
+friction and timestep come from run:. Other integrators are refused in v1.
+
+Seeds (T4): one run.seed; walker k derives integrator seed seed + k and velocity seed seed + 1000000 + k (this is
+the recorded formula; it replaces the hardcoded 7919 + k / 104729 + k of the pre-api examples). run.minimize
+{tolerance, max_steps} (or true) minimizes a fresh start only; a resume never minimizes (unchanged).
+
+System loading (T3): system=/topology=/positions=/box= objects for any code that builds a System, or the config
+`system: {loader: <name>, ...}` over the registry below (amber, ala2, analytic — register more with
+register_loader), or `system_loader: "module:function"` for user code (called as fn(config) -> {system, topology,
+positions, box}). No force-field building in this package.
+
+Provenance (T9): <outdir>/run.json records at a fresh start, and appends on every resume, the python / openmm /
+openmm-torch / torch / numpy versions, the platform name and the properties actually passed, the derived seeds, and
+the code version (om_sampling.__version__ plus the optional OM_ES_CODE_VERSION env var; PBS scripts can set it —
+nothing here runs git). The runner itself writes and checks identity.json (T7/T8/T10).
+
+Multi-walker: `sidecar: {walkers: K}` with K > 1 makes job.run(steps) the launcher (runtime.multiwalker); the
+walker processes re-invoke `python -m om_sampling.runtime.api` with the config file, so a multi-walker Job needs
+the System from the config (a loader), not from python objects.
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import importlib
+import json
+import os
+import sys
+import time
+
+import numpy as np
+
+from .. import __version__
+from ..spec.bias import EABF_KINDS, TABLE_KINDS
+from ..spec.config import Config, config_from_dict, dump_config, load_config
+
+RUN_KEYS = ("platform", "precision", "cuda_graphs", "mode", "segment_steps", "checkpoint_every", "steps",
+            "temperature_K", "friction_per_ps", "timestep_ps", "seed", "minimize")
+MINIMIZE_DEFAULTS = {"tolerance": 10.0, "max_steps": 200}   # the values the ala2 examples always used
+SEED_VELOCITY_OFFSET = 1_000_000                            # T4: velocity seed = seed + offset + walker id
+
+LOADERS: dict = {}   # name -> fn(params: dict, config: Config) -> {system, topology, positions, box}
+
+
+def register_loader(name: str):
+    """Decorator adding a System loader to the registry (T3): fn(params, config) -> {system, topology?, positions?,
+    box?}. The config's `system: {loader: name, ...}` passes the remaining keys as params."""
+    def deco(fn):
+        LOADERS[name] = fn
+        return fn
+    return deco
+
+
+def ala2_data_dir(override=None) -> str:
+    """The alanine-dipeptide-explicit data directory (T5): the argument, else $OM_ES_ALA2_DIR, else the openmmtools
+    package data. No absolute machine paths are written anywhere."""
+    d = override or os.environ.get("OM_ES_ALA2_DIR")
+    if d is None:
+        import openmmtools
+        d = os.path.join(os.path.dirname(openmmtools.__file__), "data", "alanine-dipeptide-explicit")
+    if not os.path.isdir(d):
+        raise FileNotFoundError(f"ala2 data directory {d!r} not found (pass ala2_dir= / --ala2-dir, or set "
+                                "OM_ES_ALA2_DIR)")
+    return d
+
+
+@register_loader("amber")
+def _load_amber(params: dict, config: Config) -> dict:
+    """{loader: amber, prmtop: PATH, crd: PATH} (+ optional nonbonded_method / nonbonded_cutoff_nm / constraints;
+    defaults = what every ala2 experiment here used: PME, 0.9 nm, HBonds)."""
+    import openmm.app as app
+    import openmm.unit as u
+    prmtop = app.AmberPrmtopFile(params["prmtop"])
+    crd = app.AmberInpcrdFile(params["crd"])
+    methods = {"PME": app.PME, "NoCutoff": app.NoCutoff, "CutoffNonPeriodic": app.CutoffNonPeriodic,
+               "CutoffPeriodic": app.CutoffPeriodic}
+    constraints = {"HBonds": app.HBonds, "HAngles": app.HAngles, "none": None}
+    method = params.get("nonbonded_method", "PME")
+    cons = params.get("constraints", "HBonds")
+    if method not in methods or cons not in constraints:
+        raise ValueError(f"amber loader: nonbonded_method {method!r} not in {sorted(methods)} or constraints "
+                         f"{cons!r} not in {sorted(constraints)}")
+    system = prmtop.createSystem(nonbondedMethod=methods[method],
+                                 nonbondedCutoff=float(params.get("nonbonded_cutoff_nm", 0.9)) * u.nanometer,
+                                 constraints=constraints[cons])
+    return {"system": system, "topology": prmtop.topology, "positions": crd.positions, "box": crd.boxVectors}
+
+
+@register_loader("ala2")
+def _load_ala2(params: dict, config: Config) -> dict:
+    """{loader: ala2, data_dir?: PATH}: the project's standard smoke system (openmmtools data, T5)."""
+    d = ala2_data_dir(params.get("data_dir"))
+    return _load_amber({"prmtop": os.path.join(d, "alanine-dipeptide.prmtop"),
+                        "crd": os.path.join(d, "alanine-dipeptide.crd")}, config)
+
+
+@register_loader("analytic")
+def _load_analytic(params: dict, config: Config) -> dict:
+    """{loader: analytic, model: harmonic|doublewell|muller_brown, mass?: 1.0, positions?: [[nm], ...], <model
+    fields>}: om_sampling.models (topology None, non-periodic)."""
+    from ..models import DoubleWell2D, Harmonic2D, MullerBrown2D
+    models = {"harmonic": Harmonic2D, "doublewell": DoubleWell2D, "muller_brown": MullerBrown2D}
+    name = params.get("model", "doublewell")
+    if name not in models:
+        raise ValueError(f"analytic loader: model {name!r} not in {sorted(models)}")
+    fields = {f.name for f in dataclasses.fields(models[name])}
+    model = models[name](**{k: v for k, v in params.items() if k in fields})
+    return {"system": model.create_system(mass=float(params.get("mass", 1.0))), "topology": None,
+            "positions": params.get("positions", [[-0.5, 0, 0]] if name == "doublewell" else [[0.0, 0, 0]]),
+            "box": None}
+
+
+def _call_system_loader(spec: str, config: Config) -> dict:
+    module, _, name = spec.partition(":")
+    if not module or not name:
+        raise ValueError(f"system_loader {spec!r}: expected 'module:function'")
+    fn = getattr(importlib.import_module(module), name)
+    bundle = fn(config)
+    if not isinstance(bundle, dict) or "system" not in bundle:
+        raise ValueError(f"system_loader {spec!r} must return a dict with at least 'system'")
+    return bundle
+
+
+def _load_system(cfg: Config, ala2_dir) -> dict:
+    """The config's system: {loader: ...} block over the registry, or system_loader: "module:function" (T3)."""
+    block, fn_spec = cfg.extra.get("system"), cfg.extra.get("system_loader")
+    if block is not None and fn_spec:
+        raise ValueError("give either system: {loader: ...} or system_loader:, not both")
+    if fn_spec:
+        return _call_system_loader(fn_spec, cfg)
+    if block is None:
+        return {}
+    params = dict(block)
+    name = params.pop("loader", None)
+    if name is None:
+        raise ValueError(f"system: {block} needs a 'loader' key (registered: {sorted(LOADERS)})")
+    if name == "ala2" and params.get("data_dir") is None and ala2_dir:
+        params["data_dir"] = ala2_dir
+    if name not in LOADERS:
+        raise ValueError(f"unknown system loader {name!r}; registered: {sorted(LOADERS)} (register more with "
+                         "api.register_loader)")
+    return LOADERS[name](params, cfg)
+
+
+def _library_versions() -> dict:
+    import openmm as mm
+    import torch
+    from importlib.metadata import version as pkg_version
+    out = {"python": sys.version.split()[0], "openmm": mm.__version__, "torch": torch.__version__,
+           "numpy": np.__version__}
+    try:
+        out["openmm_torch"] = pkg_version("openmm-torch")
+    except Exception:
+        out["openmm_torch"] = "unknown"
+    return out
+
+
+def _minimize_opts(value) -> dict | None:
+    if value is None or value is False:
+        return None
+    opts = dict(MINIMIZE_DEFAULTS) if value is True else dict(value)
+    bad = set(opts) - set(MINIMIZE_DEFAULTS)
+    if bad:
+        raise ValueError(f"run.minimize: unknown keys {sorted(bad)}; allowed: {sorted(MINIMIZE_DEFAULTS)}")
+    return opts
+
+
+class Job:
+    """One sampling run on a user System (T1). Build with from_config; run(steps) runs / resumes / extends."""
+
+    @classmethod
+    def from_config(cls, config, *, system=None, topology=None, positions=None, box=None, outdir="runs/job",
+                    platform=None, precision=None, cuda_graphs=None, seed=None, mode=None, segment_steps=None,
+                    checkpoint_every=None, walkers=None, ala2_dir=None, sidecar_work_base=None, run_id=None,
+                    walker_id=None, endpoint=None, resume_from=None, log=None, allow_platform_change=False,
+                    allow_legacy_resume=False) -> "Job":
+        """config: a YAML path, a Config, or a dict. Explicit arguments override the run: block; anything left None
+        falls back to the block, then to the defaults documented in the module docstring. walkers= writes into the
+        config's sidecar: block (it is a sidecar option, T6). walker_id / endpoint / resume_from are walker-process
+        plumbing (set by the launcher or the CLI), not user options."""
+        if isinstance(config, Config):
+            cfg, config_path = config, None
+        elif isinstance(config, (str, os.PathLike)):
+            cfg, config_path = load_config(config), os.fspath(config)
+        else:
+            cfg, config_path = config_from_dict(dict(config)), None
+        run = dict(cfg.extra.get("run", {}) or {})
+        unknown = sorted(set(run) - set(RUN_KEYS))
+        if unknown:
+            raise ValueError(f"unknown run: keys {unknown}; allowed exactly {sorted(RUN_KEYS)} (T6, fail closed)")
+        sidecar = dict(cfg.extra.get("sidecar", {}) or {})
+        if walkers is not None:
+            sidecar["walkers"] = int(walkers)
+        cfg.extra["sidecar"] = sidecar
+        walkers = int(sidecar.get("walkers", 1))
+        if walkers > 1 and walker_id is None and system is not None:
+            raise ValueError(f"{walkers} walkers: the System must come from the config (system:/system_loader:), "
+                             "not from python objects: the walker processes rebuild it in their own interpreter (T1)")
+        if walkers > 1 and walker_id is None and not sidecar_setup(cfg):
+            raise ValueError(f"{walkers} walkers: the config has no system:/system_loader:, so the walker processes "
+                             "could not build a System (T1/T3)")
+        if walkers > 1 and sidecar.get("method", "schedule") != "metad":
+            raise ValueError(f"sidecar.walkers {walkers}: in this package only sidecar method 'metad' runs several "
+                             f"walkers together (multiple-walker MetaD, D2); got {sidecar.get('method', 'schedule')!r}")
+        if walker_id is not None and walkers > 1:   # walker process: its outdir is <outdir>/w<k> (as the launcher's)
+            outdir = os.path.join(os.fspath(outdir), f"w{walker_id}")
+        run_id_default = os.path.basename(os.path.normpath(outdir)) or "job"  # the launcher's top outdir, pre-redirect
+
+        def opt(key, arg, default=None):
+            return run.get(key, default) if arg is None else arg
+
+        run_opts = {"platform": opt("platform", platform), "precision": opt("precision", precision, "mixed"),
+                    "cuda_graphs": bool(opt("cuda_graphs", cuda_graphs, True)), "mode": opt("mode", mode, "strict"),
+                    "segment_steps": opt("segment_steps", segment_steps),
+                    "checkpoint_every": int(opt("checkpoint_every", checkpoint_every, 10)),
+                    "steps": run.get("steps"), "temperature_K": run.get("temperature_K"),
+                    "friction_per_ps": run.get("friction_per_ps"), "timestep_ps": run.get("timestep_ps"),
+                    "seed": int(opt("seed", seed, 20261025)), "minimize": _minimize_opts(run.get("minimize"))}
+        missing = [k for k in ("segment_steps", "temperature_K", "friction_per_ps", "timestep_ps")
+                   if run_opts[k] is None]
+        if missing:
+            raise ValueError(f"run: is missing {missing} (required by the api; T6)")
+        if run_opts["mode"] not in ("strict", "async"):
+            raise ValueError(f"run.mode {run_opts['mode']!r}: 'strict' or 'async'")
+        if int(run_opts["segment_steps"]) < 1:
+            raise ValueError("run.segment_steps must be >= 1")
+        run_opts["segment_steps"] = int(run_opts["segment_steps"])
+        if run_opts["platform"] is None:
+            import torch
+            run_opts["platform"] = "CUDA" if torch.cuda.is_available() else "Reference"
+        cls._check_bias_kinds(cfg)
+
+        bundle = {}
+        if system is None:
+            bundle = _load_system(cfg, ala2_dir)
+            system = bundle.get("system")
+        if system is None:
+            raise ValueError("no System: pass system= to from_config, or declare system: {loader: ...} / "
+                             "system_loader: \"module:function\" in the config (T3)")
+        return cls(cfg, config_path, system, topology if topology is not None else bundle.get("topology"),
+                   positions if positions is not None else bundle.get("positions"),
+                   box if box is not None else bundle.get("box"), outdir, run_opts, walkers,
+                   int(walker_id or 0), ala2_dir, sidecar_work_base,
+                   run_id or run_id_default,
+                   endpoint, resume_from, log or (lambda m: print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {m}",
+                                                                  flush=True)),
+                   bool(allow_platform_change), bool(allow_legacy_resume))
+
+    def __init__(self, config: Config, config_path, system, topology, positions, box, outdir, run_opts: dict,
+                 walkers: int, walker_id: int, ala2_dir, sidecar_work_base, run_id: str, endpoint, resume_from,
+                 log, allow_platform_change: bool, allow_legacy_resume: bool):
+        self.config, self.config_path = config, config_path
+        self.system, self.topology = system, topology
+        self.positions, self.box = positions, box
+        self.outdir, self.run_opts, self.walkers, self.walker_id = outdir, run_opts, walkers, walker_id
+        self.ala2_dir, self.sidecar_work_base, self.run_id = ala2_dir, sidecar_work_base, run_id
+        self.endpoint, self.resume_from, self.log = endpoint, resume_from, log
+        self.allow_platform_change, self.allow_legacy_resume = allow_platform_change, allow_legacy_resume
+        self.props_used: dict = {}
+
+    # ---- wiring (T1)
+    @staticmethod
+    def _check_bias_kinds(cfg: Config) -> None:
+        table = [b for b in cfg.biases if b.kind in TABLE_KINDS]
+        ext = [b for b in cfg.biases if b.kind in EABF_KINDS]
+        if len(table) + len(ext) > 1:
+            names = [b.name for b in table + ext]
+            raise ValueError(f"at most one table/extended bias per run, and only alone: got {names} — e.g. metad + "
+                             "eabf was never validated together, so this is refused (T1, fail closed)")
+        sidecar = dict(cfg.extra.get("sidecar", {}) or {})
+        if (table or ext) and not sidecar:
+            kind = (table or ext)[0].kind
+            method = {"metad": "metad", "opes_metad": "opes", "eabf": "eabf"}[kind]
+            raise ValueError(f"bias {(table or ext)[0].name} ({kind}) needs a sidecar: block with method: {method} "
+                             "(the table/extended state lives in the Sidecar process)")
+        if not cfg.biases and sidecar:
+            raise ValueError("no biases: a readout-only run has no Sidecar method to run; drop the sidecar: block")
+
+    def _wired(self):
+        """(context, PathABias, PathBMetaD|PathBEABF|None, runner) with a fresh Context (T1/T2)."""
+        import openmm as mm
+        import openmm.unit as u
+        from .openmm_torchforce import PathABias, PathBEABF, PathBMetaD, SegmentRunner, SidecarRunner
+        self._check_bias_kinds(self.config)
+        ro = self.run_opts
+        graphs = bool(ro["cuda_graphs"])
+        pa = PathABias.from_config(self.config, self.system, self.topology, cuda_graphs=graphs)
+        table = [b for b in self.config.biases if b.kind in TABLE_KINDS]
+        ext = [b for b in self.config.biases if b.kind in EABF_KINDS]
+        metad = None
+        if table or ext:
+            spec = (table or ext)[0]
+            metad = (PathBMetaD if table else PathBEABF)(pa, spec, self.system, cuda_graphs=graphs)
+        integ = mm.LangevinMiddleIntegrator(ro["temperature_K"] * u.kelvin,
+                                            ro["friction_per_ps"] / u.picosecond,
+                                            ro["timestep_ps"] * u.picoseconds)
+        integ.setRandomNumberSeed(ro["seed"] + self.walker_id)  # T4: documented formula, see the module docstring
+        plat = mm.Platform.getPlatformByName(ro["platform"])
+        props = {"Precision": ro["precision"]} if plat.getName() in ("CUDA", "OpenCL") else {}
+        self.props_used = dict(props)
+        ctx = mm.Context(self.system, integ, plat, props)
+        if self.box is not None:
+            if isinstance(self.box, u.Quantity):
+                ctx.setPeriodicBoxVectors(*self.box)
+            else:
+                ctx.setPeriodicBoxVectors(*(np.asarray(self.box, dtype=np.float64) * u.nanometer))
+        fresh = not os.path.exists(os.path.join(self.outdir, "state.json"))
+        if fresh:  # a resume takes everything from the checkpoint: no positions, no minimization, no velocities
+            if self.positions is not None:
+                if isinstance(self.positions, u.Quantity):
+                    ctx.setPositions(self.positions)
+                else:
+                    ctx.setPositions(np.asarray(self.positions, dtype=np.float64) * u.nanometer)
+            if ro["minimize"] is not None:
+                mm.LocalEnergyMinimizer.minimize(ctx, ro["minimize"]["tolerance"], ro["minimize"]["max_steps"])
+            ctx.setVelocitiesToTemperature(ro["temperature_K"] * u.kelvin,
+                                           ro["seed"] + SEED_VELOCITY_OFFSET + self.walker_id)
+        common = dict(outdir=self.outdir, run_id=self.run_id, checkpoint_every=ro["checkpoint_every"],
+                      config=self.config, log=self.log, resume_from=self.resume_from,
+                      allow_platform_change=self.allow_platform_change,
+                      allow_legacy_resume=self.allow_legacy_resume)
+        if metad is not None or self.config.extra.get("sidecar"):
+            multi = dict(endpoint=self.endpoint, launch=False) if self.walkers > 1 else {}
+            runner = SidecarRunner(ctx, pa, ro["segment_steps"], mode=ro["mode"], walker_id=self.walker_id,
+                                   metad=metad, sidecar_work_base=self.sidecar_work_base, **multi, **common)
+        else:
+            runner = SegmentRunner(ctx, pa, ro["segment_steps"], **common)
+        return ctx, pa, metad, runner
+
+    # ---- provenance (T9)
+    def _seeds_record(self) -> dict:
+        s = self.run_opts["seed"]
+
+        def one(k):
+            return {"integrator": s + k, "velocity": s + SEED_VELOCITY_OFFSET + k}
+        return {"base": s, **(one(self.walker_id) if self.walkers <= 1 else
+                              {"walkers": {str(k): one(k) for k in range(self.walkers)}})}
+
+    def _record_run_json(self, event: str, steps: int) -> None:
+        rec = {"event": event, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "steps": steps,
+               "versions": _library_versions(),
+               "code": {"om_sampling": __version__, "OM_ES_CODE_VERSION": os.environ.get("OM_ES_CODE_VERSION")},
+               "platform": {"name": self.run_opts["platform"], "properties": self.props_used},
+               "seeds": self._seeds_record(),
+               "run": {"segment_steps": self.run_opts["segment_steps"], "mode": self.run_opts["mode"],
+                       "walkers": self.walkers, "precision": self.run_opts["precision"],
+                       "checkpoint_every": self.run_opts["checkpoint_every"],
+                       "minimize": self.run_opts["minimize"]}}
+        p = os.path.join(self.outdir, "run.json")
+        data = json.load(open(p)) if os.path.exists(p) else {"records": []}
+        data["records"].append(rec)
+        with open(p + ".tmp", "w") as fh:
+            json.dump(data, fh, indent=1)
+        os.replace(p + ".tmp", p)
+
+    # ---- running
+    def run(self, steps=None, *, resume_from=None) -> int:
+        """Run / resume / extend to `steps` (default run.steps). Returns 0, or the launcher's error code for a
+        multi-walker job. Rerunning the same command is the resume path (the runners' semantics, unchanged)."""
+        if resume_from is not None:
+            self.resume_from = resume_from
+        if steps is None:
+            steps = self.run_opts["steps"]
+        if steps is None:
+            raise ValueError("steps: give job.run(steps) or run: {steps: N} in the config")
+        steps = int(steps)
+        if self.walkers > 1 and self.walker_id == 0 and self.endpoint is None:
+            return self._launch(steps)
+        state = os.path.join(self.outdir, "state.json")
+        if os.path.exists(state) and json.load(open(state))["step"] >= steps and self.resume_from is None:
+            self.log(f"already done: {state} is at step {json.load(open(state))['step']} >= {steps}")
+            return 0
+        ctx, pa, metad, runner = self._wired()
+        self._record_run_json("resume" if os.path.exists(state) else "start", steps)
+        spec = metad.spec if metad is not None else None
+        if spec is not None:
+            self.log(f"{spec.kind} {spec.name} on {list(spec.cvs)}: pace {spec.parameters['pace']}, "
+                     f"mode {self.run_opts['mode']}, -> {self.outdir}"
+                     + (f" (walker {self.walker_id} of {self.walkers})" if self.walkers > 1 else ""))
+        runner.run(steps)
+        return 0
+
+    # ---- multi-walker launcher (T1: sidecar.walkers > 1 goes through runtime.multiwalker)
+    def _launch(self, steps: int) -> int:
+        from .multiwalker import common_resume_step, run_walkers
+        done = common_resume_step(self.outdir, self.walkers)
+        if done is not None and done >= steps:
+            self.log(f"already done: every walker has a checkpoint at step {done} >= {steps}")
+            return 0
+        if self.config_path is None:
+            self.config_path = os.path.join(self.outdir, "config.launch.yaml")
+            os.makedirs(self.outdir, exist_ok=True)
+            dump_config(self.config, self.config_path)  # walker processes rebuild the Job from this file
+        src = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        env = dict(os.environ, PYTHONPATH=src + os.pathsep + os.environ.get("PYTHONPATH", ""))
+
+        def argv(k, endpoint, resume):
+            cmd = [sys.executable, "-m", "om_sampling.runtime.api", self.config_path, "--outdir", self.outdir,
+                   "--steps", str(steps), "--platform", self.run_opts["platform"], "--run-id", self.run_id,
+                   "--walker-id", str(k), "--endpoint", endpoint]
+            if self.ala2_dir:
+                cmd += ["--ala2-dir", self.ala2_dir]
+            if self.sidecar_work_base:
+                cmd += ["--sidecar-work-base", self.sidecar_work_base]
+            return cmd + (["--resume-from", str(resume)] if resume is not None else [])
+
+        rc = run_walkers(self.config, self.walkers, self.outdir, argv, run_id=self.run_id, env=env, log=self.log,
+                         work_base=self.sidecar_work_base)
+        self.log(f"launcher rc {rc}; walker logs in {self.outdir}/w<k>/walker.log")
+        return rc
+
+
+def sidecar_setup(cfg: Config) -> bool:
+    """True when the config can build a System in a fresh interpreter (T1/T3): a system block or a system_loader."""
+    return cfg.extra.get("system") is not None or cfg.extra.get("system_loader") is not None
+
+
+def main(argv=None) -> int:
+    """CLI: the multi-walker walker process and loader-based configs.
+    PYTHONPATH=src python -m om_sampling.runtime.api CONFIG --outdir DIR [--steps N] [--platform NAME] ..."""
+    ap = argparse.ArgumentParser(prog="python -m om_sampling.runtime.api",
+                                 description="om_sampling unified entry (docs/design_v1_tool.md §2)")
+    ap.add_argument("config")
+    ap.add_argument("--outdir", required=True)
+    ap.add_argument("--steps", type=int)
+    ap.add_argument("--platform")
+    ap.add_argument("--seed", type=int)
+    ap.add_argument("--ala2-dir")
+    ap.add_argument("--sidecar-work-base")
+    ap.add_argument("--run-id")
+    ap.add_argument("--walker-id", type=int, help=argparse.SUPPRESS)
+    ap.add_argument("--endpoint", help=argparse.SUPPRESS)
+    ap.add_argument("--resume-from", type=int, help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    job = Job.from_config(a.config, outdir=a.outdir, platform=a.platform, seed=a.seed, ala2_dir=a.ala2_dir,
+                          sidecar_work_base=a.sidecar_work_base, run_id=a.run_id, walker_id=a.walker_id,
+                          endpoint=a.endpoint, resume_from=a.resume_from)
+    return job.run(a.steps)
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

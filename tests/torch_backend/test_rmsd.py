@@ -5,6 +5,8 @@ Gradient criterion: 10 * Richardson difference + 1e3 eps64 * max(1, |s|)/(h/2), 
 Jacobi: eigenvalues vs numpy within 1e3 eps64 * ||a||_F (a few hundred roundings of terms bounded by ||a||); residual
 ||a v - v w|| and ||v^T v - 1|| within the same scale.
 """
+
+
 import os
 
 import numpy as np
@@ -18,6 +20,7 @@ from om_sampling.cv import path_cv, resolve
 from om_sampling.cv.reference import evaluate
 from om_sampling.spec import CVSpec, config_from_dict
 
+pytestmark = [pytest.mark.cpu]
 BOX = np.array([[2.0, 0.0, 0.0], [0.2, 2.2, 0.0], [-0.1, 0.3, 2.4]])
 NAT, N = 10, 14
 ATOMS = list(range(2, 2 + NAT))
@@ -111,11 +114,57 @@ def test_rigid_motion():
     q *= np.sign(np.linalg.det(q))                          # a proper rotation
     y = x @ q.T + np.array([0.3, -1.2, 0.7])
     zero = torch.zeros(3, 3, dtype=torch.float64)
-    a, b = model(torch.tensor(x), zero).numpy(), model(torch.tensor(y), zero).numpy()
+    # Evaluated as the runtime readout does (under no_grad, openmm_torchforce.py evaluate_cvs): outside no_grad, after
+    # earlier grad calls, the equal-weight branch returns requires_grad=True (known limitation, contract §1.2).
+    # Gradients are covered by test_alternating_grad_modes and the difference checks.
+    with torch.no_grad():
+        sa, sb = model(torch.tensor(x), zero), model(torch.tensor(y), zero)
+    assert not sa.requires_grad and sa.grad_fn is None and not sb.requires_grad and sb.grad_fn is None
+    a, b = sa.numpy(), sb.numpy()
     names = [c.name for c in cvs]
     rot_inv = [names.index(n) for n in ("ro", "rw", "ps", "pz", "qs", "qz")]
     np.testing.assert_allclose(a[rot_inv], b[rot_inv], rtol=0, atol=1e4 * EPS64)
     assert abs(a[names.index("rs")] - b[names.index("rs")]) > 1e-3   # SIMPLE does not remove rotations
+
+
+def test_alternating_grad_modes():
+    """grad -> no_grad -> grad calls on eager, scripted and frozen modules (contract §1.2 known limitation: the scripted
+    equal-weight branch keeps requires_grad on plain calls after grad calls). Per CV (equal-weight rmsd ro and pathmsd
+    ps/pz; unequal-weight controls rw, qs/qz; simple rs), every call must give the eager grad-call values and gradients
+    within the floors of test_frozen_module_same_gradient; no_grad calls must return tensors without history.
+    The absolute check against differences stays in test_values_gradients_and_whole_molecules."""
+    cvs = specs()
+    models = {"eager": CVSet(cvs, np.ones(N), True), "scripted": torch.jit.script(CVSet(cvs, np.ones(N), True)),
+              "frozen": torch.jit.freeze(torch.jit.script(CVSet(cvs, np.ones(N), True)).eval())}
+    _, wrapped = configuration(5)
+    box = torch.tensor(BOX)
+
+    def with_grad(m):
+        x = torch.tensor(wrapped, requires_grad=True)
+        s = m(x, box)
+        g = [torch.autograd.grad(s[i], x, retain_graph=i < len(cvs) - 1)[0].numpy() for i in range(len(cvs))]
+        return s.detach().numpy(), np.array(g)
+
+    def without_grad(m):
+        with torch.no_grad():
+            s = m(torch.tensor(wrapped), box)
+        assert not s.requires_grad and s.grad_fn is None
+        return s.numpy(), None
+
+    ref_v, ref_g = with_grad(models["eager"])
+    worst_v = worst_g = 0.0
+    for label, m in models.items():
+        for call, (v, g) in enumerate((with_grad(m), without_grad(m), with_grad(m))):
+            for i, c in enumerate(cvs):
+                dv = abs(v[i] - ref_v[i])
+                assert dv <= 1e4 * EPS64 * max(1.0, abs(ref_v[i])), f"{label} call {call} {c.name}: value {dv:.1e}"
+                worst_v = max(worst_v, dv)
+                if g is not None:
+                    dg = np.abs(g[i] - ref_g[i]).max()
+                    assert np.all(np.isfinite(g[i])) and dg <= 1e4 * EPS64 * max(1.0, np.abs(ref_g[i]).max()), \
+                        f"{label} call {call} {c.name}: gradient {dg:.1e}"
+                    worst_g = max(worst_g, dg)
+    print(f"alternating grad modes: max |value - eager| {worst_v:.1e}, max |gradient - eager| {worst_g:.1e}")
 
 
 def test_jacobi_vs_numpy():

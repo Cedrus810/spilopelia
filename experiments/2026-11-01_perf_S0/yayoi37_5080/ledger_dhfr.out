@@ -1,0 +1,52 @@
+Warning on use of the timeseries module: If the inherent timescales of the system are long compared to those being analyzed, this statistical inefficiency may be an underestimate.  The estimate presumes the use of many statistically independent samples.  Tests should be performed to assess whether this condition is satisfied.   Be cautious in the interpretation of the data.
+/home/ruigengji/miniforge3/envs/openmm_dev/lib/python3.12/site-packages/jaxlib/plugin_support.py:91: RuntimeWarning: JAX plugin jax_cuda12_plugin version 0.11.1 is installed, but it is not compatible with the installed jaxlib version 0.10.2, so it will not be used.
+  warnings.warn(
+
+****** PyMBAR will use 64-bit JAX! *******
+* JAX is currently set to 32-bit bitsize *
+* which is its default.                  *
+*                                        *
+* PyMBAR requires 64-bit mode and WILL   *
+* enable JAX's 64-bit mode when called.  *
+*                                        *
+* This MAY cause problems with other     *
+* Uses of JAX in the same code.          *
+******************************************
+
+Warning: importing 'simtk.openmm' is deprecated.  Import 'openmm' instead.
+[2026-11-01 18:58:25] START dhfr: 23558 atoms, 159 protein residues (phi/psi on residue 79); host yayoi37.cluster.local; GPU NVIDIA GeForce RTX 5080; openmm 8.5.2; torch 2.12.0; precision mixed; rounds 10 x 2000 steps, warmup 500
+[2026-11-01 18:58:37] built + warmup base: 11.9 s
+[2026-11-01 18:58:40] built + warmup nativeA_pp: 3.1 s
+[2026-11-01 18:58:49] built + warmup torchA_pp_g1: 9.1 s
+[2026-11-01 18:58:51] built + warmup torchA_pp_g0: 2.5 s
+[2026-11-01 18:58:53] built + warmup nativeB_pp: 1.3 s
+[2026-11-01 18:58:57] built + warmup torchB_pp_g1: 4.2 s
+[2026-11-01 18:59:10] built + warmup torchA_rmsd_g1: 12.7 s
+[2026-11-01 18:59:18] built + warmup torchA_alpha_g1: 8.4 s
+[2026-11-01 18:59:19] built + warmup nativeA_coord: 1.3 s
+[2026-11-01 18:59:22] built + warmup torchA_coord_g1: 2.7 s
+[2026-11-01 18:59:23] built + warmup torchA_trivial_g1: 0.9 s
+[2026-11-01 18:59:24] built + warmup torchA_trivial_g0: 1.0 s
+[2026-11-01 18:59:34] round 1/10: base 0.1813, nativeA_pp 0.2020, torchA_pp_g1 0.4175, torchA_pp_g0 1.1354, nativeB_pp 0.2016, torchB_pp_g1 0.6413, torchA_rmsd_g1 0.6615, torchA_alpha_g1 0.4840, nativeA_coord 0.1913, torchA_coord_g1 0.4052, torchA_trivial_g1 0.3287, torchA_trivial_g0 0.3743
+[2026-11-01 18:59:45] round 2/10: base 0.1822, nativeA_pp 0.2030, torchA_pp_g1 0.4180, torchA_pp_g0 1.1367, nativeB_pp 0.2023, torchB_pp_g1 0.6420, torchA_rmsd_g1 0.6617, torchA_alpha_g1 0.4856, nativeA_coord 0.1921, torchA_coord_g1 0.4058, torchA_trivial_g1 0.3302, torchA_trivial_g0 0.3749
+[2026-11-01 18:59:55] round 3/10: base 0.1822, nativeA_pp 0.2027, torchA_pp_g1 0.4189, torchA_pp_g0 1.1373, nativeB_pp 0.2025, torchB_pp_g1 0.6432, torchA_rmsd_g1 0.6634, torchA_alpha_g1 0.4856, nativeA_coord 0.1922, torchA_coord_g1 0.4058, torchA_trivial_g1 0.3303, torchA_trivial_g0 0.3745
+[2026-11-01 19:00:06] round 4/10: base 0.1821, nativeA_pp 0.2031, torchA_pp_g1 0.4189, torchA_pp_g0 1.1377, nativeB_pp 0.2025, torchB_pp_g1 0.6435, torchA_rmsd_g1 0.6639, torchA_alpha_g1 0.4860, nativeA_coord 0.1921, torchA_coord_g1 0.4060, torchA_trivial_g1 0.3301, torchA_trivial_g0 0.3752
+[2026-11-01 19:00:16] round 5/10: base 0.1823, nativeA_pp 0.2030, torchA_pp_g1 0.4191, torchA_pp_g0 1.1389, nativeB_pp 0.2025, torchB_pp_g1 0.6434, torchA_rmsd_g1 0.6643, torchA_alpha_g1 0.4858, nativeA_coord 0.1924, torchA_coord_g1 0.4060, torchA_trivial_g1 0.3301, torchA_trivial_g0 0.3750
+[2026-11-01 19:00:27] round 6/10: base 0.1822, nativeA_pp 0.2032, torchA_pp_g1 0.4190, torchA_pp_g0 1.1427, nativeB_pp 0.2024, torchB_pp_g1 0.6434, torchA_rmsd_g1 0.6643, torchA_alpha_g1 0.4859, nativeA_coord 0.1923, torchA_coord_g1 0.4060, torchA_trivial_g1 0.3303, torchA_trivial_g0 0.3737
+[2026-11-01 19:00:37] round 7/10: base 0.1822, nativeA_pp 0.2031, torchA_pp_g1 0.4189, torchA_pp_g0 1.0372, nativeB_pp 0.2026, torchB_pp_g1 0.6439, torchA_rmsd_g1 0.6639, torchA_alpha_g1 0.4858, nativeA_coord 0.1923, torchA_coord_g1 0.4063, torchA_trivial_g1 0.3303, torchA_trivial_g0 0.3530
+[2026-11-01 19:00:47] round 8/10: base 0.1822, nativeA_pp 0.2034, torchA_pp_g1 0.4191, torchA_pp_g0 1.0395, nativeB_pp 0.2028, torchB_pp_g1 0.6435, torchA_rmsd_g1 0.6640, torchA_alpha_g1 0.4859, nativeA_coord 0.1924, torchA_coord_g1 0.4064, torchA_trivial_g1 0.3302, torchA_trivial_g0 0.3532
+[2026-11-01 19:00:58] round 9/10: base 0.1825, nativeA_pp 0.2036, torchA_pp_g1 0.4191, torchA_pp_g0 1.0392, nativeB_pp 0.2028, torchB_pp_g1 0.6433, torchA_rmsd_g1 0.6642, torchA_alpha_g1 0.4860, nativeA_coord 0.1928, torchA_coord_g1 0.4062, torchA_trivial_g1 0.3304, torchA_trivial_g0 0.3537
+[2026-11-01 19:01:08] round 10/10: base 0.1823, nativeA_pp 0.2032, torchA_pp_g1 0.4192, torchA_pp_g0 1.0388, nativeB_pp 0.2030, torchB_pp_g1 0.6431, torchA_rmsd_g1 0.6641, torchA_alpha_g1 0.4860, nativeA_coord 0.1922, torchA_coord_g1 0.4059, torchA_trivial_g1 0.3302, torchA_trivial_g0 0.3534
+[2026-11-01 19:01:08] base             median 0.1822 ms/step (948 ns/day); overhead vs base +0.0000 ms [+0.0000, +0.0000] (+0.0 %)
+[2026-11-01 19:01:08] nativeA_pp       median 0.2031 ms/step (851 ns/day); overhead vs base +0.0209 ms [+0.0208, +0.0210] (+11.5 %)
+[2026-11-01 19:01:08] torchA_pp_g1     median 0.4190 ms/step (412 ns/day); overhead vs base +0.2366 ms [+0.2364, +0.2368] (+129.9 %)
+[2026-11-01 19:01:08] torchA_pp_g0     median 1.1361 ms/step (152 ns/day); overhead vs base +0.9162 ms [+0.8861, +0.9460] (+503.0 %)
+[2026-11-01 19:01:08] nativeB_pp       median 0.2025 ms/step (853 ns/day); overhead vs base +0.0204 ms [+0.0203, +0.0205] (+11.2 %)
+[2026-11-01 19:01:08] torchB_pp_g1     median 0.6433 ms/step (269 ns/day); overhead vs base +0.4609 ms [+0.4605, +0.4612] (+253.0 %)
+[2026-11-01 19:01:08] torchA_rmsd_g1   median 0.6640 ms/step (260 ns/day); overhead vs base +0.4814 ms [+0.4809, +0.4818] (+264.3 %)
+[2026-11-01 19:01:08] torchA_alpha_g1  median 0.4858 ms/step (356 ns/day); overhead vs base +0.3035 ms [+0.3033, +0.3037] (+166.6 %)
+[2026-11-01 19:01:08] nativeA_coord    median 0.1922 ms/step (899 ns/day); overhead vs base +0.0101 ms [+0.0100, +0.0101] (+5.5 %)
+[2026-11-01 19:01:08] torchA_coord_g1  median 0.4060 ms/step (426 ns/day); overhead vs base +0.2238 ms [+0.2237, +0.2240] (+122.9 %)
+[2026-11-01 19:01:08] torchA_trivial_g1 median 0.3302 ms/step (523 ns/day); overhead vs base +0.1479 ms [+0.1478, +0.1480] (+81.2 %)
+[2026-11-01 19:01:08] torchA_trivial_g0 median 0.3740 ms/step (462 ns/day); overhead vs base +0.1839 ms [+0.1774, +0.1904] (+101.0 %)
+[2026-11-01 19:01:08] END -> experiments/2026-11-01_perf_S0/yayoi37_5080/ledger_dhfr_mixed_20261101_190108.json
