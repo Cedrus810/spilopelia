@@ -3,11 +3,15 @@
 Tolerance (double, no float32 involved): floor 1e4 * eps64 * max|Q| per quantity, the G0 / path A double rule. A real
 defect (wrong atom, sign, period, chain rule, missing minimum image) is O(|Q|), >= 1e10 x above it.
 """
+
+import pytest
+
 import numpy as np
 import torch
 
 from conftest import EPS64
 
+pytestmark = [pytest.mark.cpu]
 
 def _model(ala2):
     from om_sampling.backends.torch import BiasModel, BiasSet, CVSet
