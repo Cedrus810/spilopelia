@@ -1,0 +1,71 @@
+{
+ "host": "kasuga01",
+ "gpu": "NVIDIA GeForce RTX 2080 Ti",
+ "openmm": "8.5.2",
+ "torch": "2.12.0",
+ "date": "2026-11-02 16:18:10",
+ "system": "DHFR JAC.prmtop/inpcrd, PME 0.9 nm, HBonds",
+ "atoms": 23558,
+ "residue": 79,
+ "cv_atoms": {
+  "phi": [
+   1260,
+   1262,
+   1264,
+   1275
+  ],
+  "psi": [
+   1262,
+   1264,
+   1275,
+   1277
+  ]
+ },
+ "frames": 20,
+ "steps": [
+  1000,
+  2000,
+  3000,
+  4000,
+  5000,
+  6000,
+  7000,
+  8000,
+  9000,
+  10000,
+  11000,
+  12000,
+  13000,
+  14000,
+  15000,
+  16000,
+  17000,
+  18000,
+  19000,
+  20000
+ ],
+ "param_sets": [
+  {
+   "us_kappa_phi": 200.0,
+   "us_kappa_psi": 150.0,
+   "us_at_phi": -1.2,
+   "us_at_psi": 2.9
+  },
+  {
+   "us_kappa_phi": 300.0,
+   "us_kappa_psi": 100.0,
+   "us_at_phi": 0.5,
+   "us_at_psi": -0.5
+  }
+ ],
+ "cv_readout_vs_numpy_max_rad": 4.440892098500626e-16,
+ "energy_double_vs_numpy_max_kJmol": 2.2737367544323206e-13,
+ "energy_mixed_vs_double_max_kJmol": 0.002270542740916426,
+ "energy_range_kJmol": [
+  0.9483367987657647,
+  870.9932443476125
+ ],
+ "forces_mixed_vs_double_max_kJmolnm": 0.04483110108412802,
+ "forces_max_abs_kJmolnm": 8437.21381492028,
+ "forces_nonzero_outside_cv_atoms": 0
+}
