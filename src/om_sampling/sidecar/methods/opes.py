@@ -321,24 +321,60 @@ class OPESMethod:
         self.delta = []
 
     def grid_values(self) -> np.ndarray:
-        """V at every grid node in PLUMED's column-major layout (vectorised kernel sum; numpy summation order)."""
+        """V at every grid node in PLUMED's column-major layout.
+
+        Each kernel is evaluated only on the nodes of its cutoff box: per axis the nodes within ceil(cutoff *
+        max sigma_i / dx_i) of the kernel's cell (wrapped on periodic axes, the whole axis when the box would wrap onto
+        itself), which holds every node with |d_i / sigma_i| < cutoff and so every node where the kernel is non-zero.
+        The per-node sums run in kernel order (np.bincount, sequential), so the table is a deterministic function of
+        the kernel list (an exact resume rebuilds it bit for bit). Cost O(kernels x box) instead of O(nodes x kernels)
+        (2026-11-02, experiments/2026-11-02_perf_sidecar)."""
         g = self.grid
-        mesh = np.meshgrid(*g.axes, indexing="ij")
-        pts = np.stack([m.transpose(*range(g.d)[::-1]).ravel() for m in mesh], axis=1)  # column-major flat order
-        p = np.zeros(len(pts))
+        size = int(np.prod(g.nbin))
+        p = np.zeros(size)
         if self.kernels:
             H = np.array([k[0] for k in self.kernels])
             C = np.array([k[1] for k in self.kernels])
             S = np.array([k[2] for k in self.kernels])
-            step = max(1, TABLE_CHUNK // len(self.kernels))
-            for a in range(0, len(pts), step):
-                x = pts[a:a + step]
-                norm2 = np.zeros((len(x), len(H)))
+            cutoff = math.sqrt(self.cutoff2)
+            offs = []    # per axis: node offsets of the box, or None for the whole axis
+            for i in range(self.d):
+                nn = int(math.ceil(cutoff * float(S[:, i].max()) / float(g.dx[i])))
+                offs.append(None if 2 * nn + 1 >= g.nbin[i] else np.arange(-nn, nn + 1))
+            box = int(np.prod([g.nbin[i] if o is None else len(o) for i, o in enumerate(offs)]))
+            step = max(1, TABLE_CHUNK // box)
+            for a in range(0, len(H), step):
+                h, c, s = H[a:a + step], C[a:a + step], S[a:a + step]
+                k = len(h)
+                flat = np.zeros((k, box), dtype=np.int64)
+                valid = np.ones((k, box), dtype=bool)
+                norm2 = np.zeros((k, box))
+                stride, rep = 1, box
                 for i in range(self.d):
-                    di = g.difference(i, C[None, :, i], x[:, None, i]) / S[None, :, i]
-                    norm2 += di * di
-                val = H[None, :] * (np.exp(-0.5 * norm2) - self.val_at_cutoff)
-                p[a:a + step] = np.where(norm2 < self.cutoff2, val, 0.0).sum(axis=1)
+                    n = g.nbin[i]
+                    if offs[i] is None:
+                        idx = np.broadcast_to(np.arange(n), (k, n))
+                    else:
+                        cell = np.floor((c[:, i] - g.min[i]) / g.dx[i]).astype(np.int64)
+                        idx = cell[:, None] + offs[i][None, :]
+                    if g.periodic[i]:
+                        ok = np.ones(idx.shape, dtype=bool)
+                        idx = idx % n
+                    else:
+                        ok = (idx >= 0) & (idx < n)
+                        idx = np.where(ok, idx, 0)
+                    # box layout: axis 0 fastest, as the grid (column-major)
+                    rep //= idx.shape[1]
+                    tile = box // (idx.shape[1] * rep)
+                    expand = lambda v: np.tile(np.repeat(v, tile, axis=1), (1, rep))
+                    di = g.difference(i, c[:, i, None], g.axes[i][idx]) / s[:, i, None]
+                    norm2 += expand(di * di)
+                    flat += expand(idx) * stride
+                    valid &= expand(ok)
+                    stride *= n
+                val = h[:, None] * (np.exp(-0.5 * norm2) - self.val_at_cutoff)
+                val = np.where(valid & (norm2 < self.cutoff2), val, 0.0)
+                p += np.bincount(flat.ravel(), weights=val.ravel(), minlength=size)
         prob = p / self.kdenorm
         return self.kbt * self.prefactor * np.log(prob / self.zed + self.epsilon)
 

@@ -43,6 +43,9 @@ from . import state_store as S
 from .methods import SampleStatistics, make_method
 
 LANES = ("method", "analysis")
+# diagnostics (S1 cost ledger, 2026-11-02): with OM_ES_TIMING set, monotonic timestamps of every RESULT path are kept in
+# memory and written to <durable dir>/timing.jsonl at exit; off by default, nothing else changes
+TIMING = bool(os.environ.get("OM_ES_TIMING"))
 
 
 class Joint:
@@ -105,6 +108,7 @@ class Worker:
         self.zctx = zmq.Context.instance()
         self.wake_addr = f"inproc://om_es_wake_{id(self)}"
         self._tls = threading.local()
+        self.timing = {}         # OM_ES_TIMING: sample seq -> {stage: time.monotonic()}
 
     # ---- logging / output
     def log(self, msg: str) -> None:
@@ -129,7 +133,8 @@ class Worker:
         sock.send(b"")
 
     # ---- I/O thread
-    def on_message(self, ident: bytes, body: bytes) -> None:
+    def on_message(self, ident: bytes, body: list[bytes]) -> None:
+        t_recv = time.monotonic() if TIMING else None
         try:
             m = P.decode(body)
         except P.ProtocolError as e:
@@ -161,6 +166,8 @@ class Worker:
         elif kind == P.HELLO:
             self.on_hello(ident, m)
         else:
+            if t_recv is not None:
+                m["_t_recv"] = t_recv
             self.on_sequenced(ident, m)
 
     def on_hello(self, ident: bytes, m: dict) -> None:
@@ -205,6 +212,7 @@ class Worker:
             q.put(("hello", m, ctx, j))
 
     def on_sequenced(self, ident: bytes, m: dict) -> None:
+        t_recv = m.pop("_t_recv", None)  # OM_ES_TIMING only; never left in a message that lanes log
         ctx = {"ident": ident, "session": self.session}
         seq = m["seq"]
         if not self.session_open:
@@ -228,6 +236,9 @@ class Worker:
         self.router.send(ident, self.msg(P.ACK, ctx, step=m["step"], ack_seq=seq))
         kind = m["message"]
         if kind == P.CV_SAMPLE:
+            if TIMING and m.get("update"):
+                self.timing[seq] = {"step": m["step"], "recv": t_recv,
+                                    "dispatched": time.monotonic()}
             for q in self.queues.values():
                 q.put(("sample", m, ctx, None))
         elif kind == P.COMMITTED:
@@ -294,8 +305,13 @@ class Worker:
                 self.logs[n].truncate(part["logs"][n], part.get("tails", {}).get(n))
 
     def _method_sample(self, m, ctx, j):
+        tm = self.timing.get(m["seq"]) if TIMING else None
+        if tm is not None:
+            tm["lane_start"] = time.monotonic()
         self._inject("method", m["step"])
         self.method.on_sample(m)
+        if tm is not None:
+            tm["on_sample_done"] = time.monotonic()
         if m["update"]:  # the MD decides which boundaries are update boundaries (it counts segments)
             self._result(m, ctx)  # send first (D3), log after
         if "hills" in self.logs:
@@ -308,6 +324,9 @@ class Worker:
 
     def _result(self, m, ctx):
         target = self.method.prepare(m["step"])
+        tm = self.timing.get(m["seq"]) if TIMING else None
+        if tm is not None:
+            tm["prepare_done"] = time.monotonic()
         if target is not None and target != self.last_target:
             self.update_id += 1
             self.last_target = target
@@ -315,6 +334,8 @@ class Worker:
         rec = {"step": m["step"], "sample_seq": m["seq"], "update_id": self.update_id}
         summary = self.method.summary(target) if hasattr(self.method, "summary") and target is not None else None
         self.emit(ctx, self.msg(P.RESULT, ctx, parameters=target, summary=summary, **rec))  # send first (D3), log after
+        if tm is not None:
+            tm["emitted"] = time.monotonic()
         self.last_emitted["result"] = (ctx["session"], m["step"])
         self.logs["results"].append(dict(rec, summary=summary) if summary is not None else dict(rec, parameters=target))
 
@@ -406,7 +427,7 @@ class Worker:
                 if self.router.sock in ev:
                     while True:
                         try:
-                            ident, body = self.router.sock.recv_multipart(zmq.NOBLOCK)
+                            ident, *body = self.router.sock.recv_multipart(zmq.NOBLOCK)
                         except zmq.Again:
                             break
                         self.on_message(ident, body)
@@ -422,6 +443,8 @@ class Worker:
                     except queue.Empty:
                         break
                     self.router.send(ident, m)
+                    if TIMING and m["message"] == P.RESULT and m["sample_seq"] in self.timing:
+                        self.timing[m["sample_seq"]]["sent"] = time.monotonic()
                 if self.stopping and not any(t.is_alive() for t in threads) and self.outq.empty():
                     reason = "BYE"
                     break
@@ -429,6 +452,10 @@ class Worker:
                     reason = f"parent {self.parent_pid} gone"
                     break
         finally:
+            if TIMING:
+                with open(os.path.join(self.outdir, "timing.jsonl"), "a") as fh:
+                    for seq, tm in sorted(self.timing.items()):
+                        fh.write(json.dumps(dict(tm, seq=seq, incarnation=self.incarnation)) + "\n")
             for lg in self.logs.values():
                 lg.fh.flush()
             mirrored = self.mirror.stop()
