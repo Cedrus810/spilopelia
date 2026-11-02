@@ -30,7 +30,18 @@ Timing semantics (which bias version governs which steps) are in `docs/physics_c
     100 bytes.
   - Multi-node: a controlled `tcp://` endpoint. **Deferred**: there is no machine for cross-node experiments yet (user
     2026-10-16; 181/183 later). Nothing in the protocol is IPC-specific, but it is untested.
-- **Framing.** One frame per message, UTF-8 JSON (NaN refused). No pickles, no tensors (§1.3).
+- **Framing.** One ZeroMQ multipart message per protocol message. Frame 1 is UTF-8 JSON (NaN refused). No pickles, no
+  tensors (§1.3).
+  - **Table frames (2026-11-05; user: "可以试试").** In `RESULT.parameters` and `READY.target`, every value that is a
+    1-D list of floats (a bias table) is sent as a further frame of raw little-endian float64; the JSON holds
+    `{"$frame": k}` (k = 1, 2, … = frame k + 1) in its place. Scalars (global parameters) stay in the JSON. Non-finite
+    values are refused as before. `decode` returns the table as a Python list of floats, bitwise the values JSON would
+    have given, so nothing above the transport changes. Messages without tables are a single JSON frame, and a single
+    JSON frame with the tables inline still decodes (pending buffers written before 2026-11-05). The protocol string
+    stays `esc.v2`: message contents and semantics are unchanged.
+  - Why: JSON encode + decode of the table were ~30 ms of the ~40 ms strict wait per update in a real run (2D OPES,
+    23k points; `experiments/2026-11-02_perf_sidecar/RESULTS.md`). Offline the frames cost 1.25 ms instead of 18.8 ms
+    (101×101: 0.57 vs 8.1 ms; `experiments/2026-11-05_sidecar_binary_tables/`).
 - **Reliability comes from the protocol, not the socket.**
   - The MD sends with `NOBLOCK`, and both high-water marks are 0.
   - Every sequenced message stays in the MD's pending buffer until a Sidecar checkpoint covers it (§4). It is replayed
@@ -136,7 +147,8 @@ Duplicates (seq < expected) are re-ACKed and not processed again.
     at the recorded count must equal the state's `tails`; if not, the durable mirror is used if it matches;
   - lines the state expects that no copy has (the mirror's last ≤ `mirror_every_s`) are filled with
     `{"missing": true}` and logged.
-- **NFS cost.** Before v2 every checkpoint and rollback wrote Sidecar files on NFS (a small tmp + rename took 1.4 s on
+- **NFS cost.** (2026-11-06: the MD's own checkpoint files are now written by a background thread by default,
+  `docs/design_async_checkpoint.md`; the CHECKPOINT / CHECKPOINT_DONE exchange is unchanged.) Before v2 every checkpoint and rollback wrote Sidecar files on NFS (a small tmp + rename took 1.4 s on
   the loaded NFS, 181, 2026-10-16, load 7) and strict sync points waited for them. Now the only NFS writes on a sync
   path are the MD's own checkpoint files; the Sidecar's RESULT/DONE paths touch only the work directory.
 
@@ -236,6 +248,8 @@ statistic or control message is skipped). The bound comes from blocking the MD a
 | MD outdir | `sidecar_sync.jsonl` | One line per wait: `step`, `what` (`READY`, `RESULT`, `CHECKPOINT_DONE`, `BACKPRESSURE`), `wait_s`, `incarnation` (wall clock, not reproducible); `BACKPRESSURE` lines add `behind` (the Sidecar checkpoint step waited for) and `pending` (buffer length before the wait) |
 | Sidecar durable dir (default `<MD outdir>/sidecar`) | `config.yaml`, `incarnation`, `sidecar.log`, `worker.out`, `pids.txt` | Config copy, start counter, log, stdout/stderr, PIDs launched by the MD |
 | Sidecar work dir (mirrored to the durable dir) | `stats.json`, `samples.jsonl`, `results.jsonl`, `commits.jsonl`, `hills.jsonl` (MetaD) | Statistics at the last checkpoint or rollback; processed samples; results sent (MetaD: summary instead of the table); commits reported; hills deposited (step, time, centre, height as deposited, walker) |
+| MD outdir, with `run.trajectory` (2026-11-02) | `trajectory.dcd` (or `run.trajectory.file`; `<stem>_from<step>.dcd` after a layout change) | DCD frames at boundaries on the every_steps grid; cut back to the checkpoint on resume (physics_contract §3) |
+| MD outdir / Sidecar durable dir, only with `OM_ES_TIMING=1` (diagnostics, 2026-11-02) | `md_timing.jsonl`, `timing.jsonl` | `time.monotonic()` stamps of every waited RESULT: MD sample sent, `step(1)` returned, wait start, RESULT in, committed; Sidecar received, dispatched, lane start, on_sample done, prepare done, emitted, sent. The Sidecar keeps them in memory and writes at exit. Off by default; `experiments/2026-11-02_perf_sidecar/analyze_timing.py` joins them |
 | several walkers: `<outdir>/` | `pids.txt`, `sidecar/`, `w<k>/` | PIDs started by the launcher; the shared Sidecar's durable dir; walker k's MD outdir (as above, plus `walker.log` and its last two checkpoints `checkpoint_<step>.chk` + `state_<step>.json`) |
 
 **Methods** (`sidecar/methods`):
