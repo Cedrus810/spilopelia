@@ -1,0 +1,15 @@
+{
+ "gpu": "NVIDIA GeForce RTX 2080 Ti",
+ "cv_vs_numpy_max_rad": 4.2678692322439815e-06,
+ "energy_vs_torch_double_max_kJmol": 0.0022399752814408203,
+ "energy_torch_mixed_vs_double_max_kJmol": 0.002270542740916426,
+ "energy_vs_numpy_max_kJmol": 0.0022399752814408203,
+ "forces_vs_torch_double_max_kJmolnm": 0.04434281983412802,
+ "forces_torch_mixed_vs_double_max_kJmolnm": 0.04483110108412802,
+ "forces_vs_torch_mixed_max_kJmolnm": 0.001953125,
+ "forces_max_abs_kJmolnm": 8437.21381492028,
+ "forces_nonzero_outside_cv_atoms": 0,
+ "repeat_call_bitwise": true,
+ "frames": 20,
+ "param_sets": 2
+}

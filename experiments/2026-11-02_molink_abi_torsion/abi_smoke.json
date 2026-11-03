@@ -1,0 +1,81 @@
+{
+ "describe": {
+  "name": "ost_torsion_umbrella",
+  "variant": "native_cuda",
+  "abi": "0.1",
+  "n_cv": 2,
+  "globals": [
+   "kappa_phi",
+   "kappa_psi",
+   "at_phi",
+   "at_psi"
+  ]
+ },
+ "abi_equals_core_bitwise": true,
+ "energy_vs_torch_double_max_kJmol": 0.0022399752814408203,
+ "forces_vs_torch_double_max_kJmolnm": 0.04434281983412802,
+ "forces_vs_torch_mixed_max_kJmolnm": 0.001953125,
+ "error_paths": {
+  "enqueue_without_bind": {
+   "got": 3,
+   "expected": 3,
+   "ok": true
+  },
+  "binding_consumed": {
+   "got": 3,
+   "expected": 3,
+   "ok": true
+  },
+  "globals_wrong_size": {
+   "got": 1,
+   "expected": 1,
+   "ok": true
+  },
+  "positions_on_host": {
+   "got": 1,
+   "expected": 1,
+   "ok": true
+  },
+  "globals_missing": {
+   "got": 1,
+   "expected": 1,
+   "ok": true
+  },
+  "variant_unknown": {
+   "got": 2,
+   "expected": 2,
+   "ok": true
+  },
+  "atom_out_of_range": {
+   "got": 1,
+   "expected": 1,
+   "ok": true
+  },
+  "abi_version_wrong": {
+   "got": 1,
+   "expected": 1,
+   "ok": true
+  },
+  "manifest_no_torsions": {
+   "got": 1,
+   "expected": 1,
+   "ok": true
+  },
+  "globals_count_wrong": {
+   "got": 1,
+   "expected": 1,
+   "ok": true
+  }
+ },
+ "error_messages": {
+  "globals_wrong_size": "buffer slot 'globals' nbytes 24 != 2 * n_cv * sizeof(double) = 32",
+  "atom_out_of_range": "buffer slot torsion atom 23563 >= 23558 atoms in 'positions'"
+ },
+ "graph_capture": {
+  "enqueue_rc": 0,
+  "replay_energy": 0.9482707523962556,
+  "energy_P0": 0.9483367987657647,
+  "energy_P1": 791.0418879598249,
+  "replay_uses_capture_time_globals": true
+ }
+}
