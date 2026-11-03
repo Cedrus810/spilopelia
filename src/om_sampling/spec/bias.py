@@ -38,7 +38,8 @@ decisions P1-P4 2026-10-19). Parameters (PLUMED keyword in lower case):
 Not supported (P2): NLIST, EXCLUDED_REGION, EXTRA_BIAS, CALC_WORK, EXPLORE, several walkers.
 
 eabf (Phase 4, design §7.3 ②-a: subsampled extended-variable ABF + CZAR; semantics in sidecar/methods/eabf.py,
-runtime PathBEABF, proposal docs/design_abf.md, user decisions A1-A6 2026-10-20). One CV (A3). Parameters (PLUMED DRR
+runtime PathBEABF, proposal docs/design_abf.md, user decisions A1-A6 2026-10-20; two CVs: docs/design_abf_2d.md, B1-B6
+2026-11-03, per-CV lists as in _init_eabf_2d). One or two CVs. Parameters (PLUMED DRR
 keyword in lower case): grid_min / grid_max / grid_bin [per CV] (the lambda grid and the CZAR grid; a periodic CV needs
 [-pi, pi]), temperature (K), pace (= segment_steps * update_stride; bias commits), optional kappa (default kT /
 width^2), tau (ps, default 0.5; mass = kappa tau^2 / (4 pi^2)), fullsamples (default 500, counted in boundary
@@ -250,8 +251,9 @@ class BiasSpec:
         p = dict(self.parameters)
         if self.update_schedule:
             raise ValueError(f"bias {self.name}: eabf takes no update_schedule")
-        if n != 1:
-            raise ValueError(f"bias {self.name}: eabf takes one CV in this version (user decision A3, 2026-10-20)")
+        if n not in (1, 2):
+            raise ValueError(f"bias {self.name}: eabf takes one or two CVs (user decisions A3 2026-10-20, B1 "
+                             "2026-11-03: 3D is refused until validated)")
         known = {"grid_min", "grid_max", "grid_bin", "temperature", "pace", "kappa", "tau", "fullsamples", "maxfactor",
                  "lambda_lower_wall", "lambda_upper_wall"}
         if set(p) - known:
@@ -259,6 +261,9 @@ class BiasSpec:
         missing = [k for k in ("grid_min", "grid_max", "grid_bin", "temperature", "pace") if k not in p]
         if missing:
             raise ValueError(f"bias {self.name}: eabf needs {missing}")
+        if n == 2:
+            self._init_eabf_2d(p)
+            return
         out = {}
         for k in ("grid_min", "grid_max", "grid_bin"):
             v = p[k]
@@ -284,6 +289,52 @@ class BiasSpec:
                                                                                             "fullsamples")):
             raise ValueError(f"bias {self.name}: temperature, pace, kappa, tau, fullsamples must be > 0")
         if out.get("maxfactor", 1.0) < 0:
+            raise ValueError(f"bias {self.name}: maxfactor must be >= 0")
+        object.__setattr__(self, "parameters", out)
+
+    def _init_eabf_2d(self, p: dict) -> None:
+        """Two CVs (docs/design_abf_2d.md, user decisions B1-B6 2026-11-03). Per-CV lists: grid_min / grid_max /
+        grid_bin; optional kappa, tau, maxfactor (a scalar applies to both CVs; PLUMED DRR KAPPA / TAU / MAXFACTORS),
+        lambda_lower_wall / lambda_upper_wall ([{at, kappa} or null per CV]). Scalars: temperature, pace, fullsamples."""
+        out = {}
+        for k in ("grid_min", "grid_max", "grid_bin"):
+            v = p[k]
+            v = [v] if isinstance(v, (int, float, str)) else list(v)
+            if len(v) != 2:
+                raise ValueError(f"bias {self.name}: {k} has {len(v)} values for 2 cvs")
+            if k == "grid_bin" and any(float(x) != int(float(x)) for x in v):
+                raise ValueError(f"bias {self.name}: grid_bin must be integers, got {v}")
+            out[k] = tuple(int(float(x)) for x in v) if k == "grid_bin" else tuple(_number(x) for x in v)
+        out["temperature"], out["pace"] = float(p["temperature"]), int(p["pace"])
+        if p.get("fullsamples") is not None:
+            out["fullsamples"] = float(p["fullsamples"])
+        for k in ("kappa", "tau", "maxfactor"):
+            if p.get(k) is not None:
+                v = [p[k]] * 2 if isinstance(p[k], (int, float)) else list(p[k])
+                if len(v) != 2:
+                    raise ValueError(f"bias {self.name}: {k} has {len(v)} values for 2 cvs")
+                out[k] = tuple(float(x) for x in v)
+        for k in ("lambda_lower_wall", "lambda_upper_wall"):
+            if p.get(k) is not None:
+                ws = list(p[k])
+                if len(ws) != 2:
+                    raise ValueError(f"bias {self.name}: {k} is a list of 2 entries ({{at, kappa}} or null per cv)")
+                norm = []
+                for w in ws:
+                    if w is None:
+                        norm.append(None)
+                        continue
+                    w = dict(w)
+                    if set(w) != {"at", "kappa"}:
+                        raise ValueError(f"bias {self.name}: {k} entries are {{at, kappa}}, got {sorted(w)}")
+                    norm.append({"at": float(w["at"]), "kappa": float(w["kappa"])})
+                out[k] = tuple(norm)
+        if any(b < 3 for b in out["grid_bin"]) or any(hi <= lo for lo, hi in zip(out["grid_min"], out["grid_max"])):
+            raise ValueError(f"bias {self.name}: grid_bin >= 3 (CZAR's one-sided stencil) and grid_max > grid_min")
+        if out["temperature"] <= 0 or out["pace"] < 1 or out.get("fullsamples", 1.0) <= 0 or \
+                any(x <= 0 for k in ("kappa", "tau") for x in out.get(k, (1.0,))):
+            raise ValueError(f"bias {self.name}: temperature, pace, kappa, tau, fullsamples must be > 0")
+        if any(x < 0 for x in out.get("maxfactor", (1.0,))):
             raise ValueError(f"bias {self.name}: maxfactor must be >= 0")
         object.__setattr__(self, "parameters", out)
 

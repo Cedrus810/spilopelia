@@ -1,0 +1,78 @@
+[
+ {
+  "mode": "strict",
+  "steps": 10000,
+  "wall_s": 42.9,
+  "gpu": "NVIDIA GeForce RTX 2080 Ti",
+  "kappa": [
+   81.88430693643593,
+   81.88430693643593
+  ],
+  "dummy_mass": [
+   1.0370768625665223,
+   1.0370768625665223
+  ],
+  "phi_range": [
+   -3.124974091114,
+   -1.699319529555
+  ],
+  "psi_range": [
+   -3.137592581932,
+   3.140146411743
+  ],
+  "gap_mean_rad": [
+   0.13922357648463085,
+   0.1345919843888771
+  ],
+  "gap_max_rad": [
+   0.542145859073,
+   0.574467692591
+  ],
+  "rows": 401,
+  "samples_counted": 401,
+  "lambda_bins_sampled": 89,
+  "xi_bins_sampled": 70,
+  "bins": 1296,
+  "table_commits": 27,
+  "table_values_ms_offline": 3.06,
+  "relaunches": 0
+ },
+ {
+  "mode": "async",
+  "steps": 4000,
+  "wall_s": 24.0,
+  "gpu": "NVIDIA GeForce RTX 2080 Ti",
+  "kappa": [
+   81.88430693643593,
+   81.88430693643593
+  ],
+  "dummy_mass": [
+   1.0370768625665223,
+   1.0370768625665223
+  ],
+  "phi_range": [
+   -2.981092101428,
+   -1.899020623756
+  ],
+  "psi_range": [
+   -3.113493916402,
+   3.140146411743
+  ],
+  "gap_mean_rad": [
+   0.12565522810663968,
+   0.12730167831206213
+  ],
+  "gap_max_rad": [
+   0.4281882796469998,
+   0.47252841094800013
+  ],
+  "rows": 161,
+  "samples_counted": 161,
+  "lambda_bins_sampled": 54,
+  "xi_bins_sampled": 48,
+  "bins": 1296,
+  "table_commits": 3,
+  "table_values_ms_offline": 3.06,
+  "relaunches": 0
+ }
+]

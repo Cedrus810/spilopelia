@@ -1,0 +1,78 @@
+[
+ {
+  "mode": "strict",
+  "steps": 10000,
+  "wall_s": 83.6,
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "kappa": [
+   81.88430693643593,
+   81.88430693643593
+  ],
+  "dummy_mass": [
+   1.0370768625665223,
+   1.0370768625665223
+  ],
+  "phi_range": [
+   -3.075154559005,
+   3.138929191006
+  ],
+  "psi_range": [
+   -3.138456207308,
+   3.13428760263
+  ],
+  "gap_mean_rad": [
+   0.1443930765291158,
+   0.14059439800071816
+  ],
+  "gap_max_rad": [
+   0.5143238115160003,
+   0.5960037630070003
+  ],
+  "rows": 401,
+  "samples_counted": 401,
+  "lambda_bins_sampled": 88,
+  "xi_bins_sampled": 80,
+  "bins": 1296,
+  "table_commits": 26,
+  "table_values_ms_offline": 0.57,
+  "relaunches": 0
+ },
+ {
+  "mode": "async",
+  "steps": 4000,
+  "wall_s": 41.0,
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "kappa": [
+   81.88430693643593,
+   81.88430693643593
+  ],
+  "dummy_mass": [
+   1.0370768625665223,
+   1.0370768625665223
+  ],
+  "phi_range": [
+   -3.027292029078,
+   -1.876435026972
+  ],
+  "psi_range": [
+   -3.138456207308,
+   3.116614156841
+  ],
+  "gap_mean_rad": [
+   0.13819494855404346,
+   0.1385138084250895
+  ],
+  "gap_max_rad": [
+   0.5143238115160003,
+   0.5960037630070003
+  ],
+  "rows": 161,
+  "samples_counted": 161,
+  "lambda_bins_sampled": 52,
+  "xi_bins_sampled": 47,
+  "bins": 1296,
+  "table_commits": 3,
+  "table_values_ms_offline": 0.55,
+  "relaunches": 0
+ }
+]

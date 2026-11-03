@@ -1,0 +1,80 @@
+{
+ "biases": {
+  "ea": {
+   "cvs": [
+    "x"
+   ],
+   "kind": "eabf",
+   "parameters": {
+    "fullsamples": 4.0,
+    "grid_bin": [
+     20
+    ],
+    "grid_max": [
+     1.0
+    ],
+    "grid_min": [
+     -1.0
+    ],
+    "pace": 50,
+    "temperature": 300.0
+   },
+   "update_schedule": []
+  }
+ },
+ "cvs": {
+  "dA": {
+   "atoms": [
+    1,
+    0
+   ],
+   "kind": "distance",
+   "parameters": {},
+   "pbc": true,
+   "units": "nm"
+  },
+  "dB": {
+   "atoms": [
+    2,
+    0
+   ],
+   "kind": "distance",
+   "parameters": {},
+   "pbc": true,
+   "units": "nm"
+  },
+  "x": {
+   "kind": "combine",
+   "parameters": {
+    "args": [
+     "dA",
+     "dB"
+    ],
+    "coefficients": [
+     0.125,
+     -0.125
+    ],
+    "offsets": [
+     0.0,
+     0.0
+    ],
+    "powers": [
+     2.0,
+     2.0
+    ]
+   },
+   "units": ""
+  }
+ },
+ "platform": {
+  "name": "Reference",
+  "precision": null
+ },
+ "run": {
+  "mode": "strict",
+  "runner": "sidecar",
+  "segment_steps": 25,
+  "update_stride": 2,
+  "walkers": 1
+ }
+}
