@@ -1,0 +1,39 @@
+{
+ "host": "kasuga01",
+ "date": "2026-11-03 16:29:08",
+ "openmm": "8.5.2",
+ "molinkforce": "/home/ruigengji/molink/projects/openmm-kokkos/build/ldr-20261103T162122/cuda/python/molinkforce.py",
+ "module": "/home/ruigengji/openmm-ES/experiments/2026-11-03_molink_abi_align/libost_torsion_umbrella.so",
+ "atoms": 23558,
+ "frames": 20,
+ "mixed": {
+  "energy_vs_torch_double_max_kJmol": 0.0022399752814408203,
+  "forces_vs_torch_double_max_kJmolnm": 0.04434281983412802,
+  "energy_vs_torch_mixed_max_kJmol": 0.00013149300002623932,
+  "forces_vs_torch_mixed_max_kJmolnm": 0.001953125,
+  "energy_vs_ctypes_module_max_kJmol": 0.0,
+  "forces_vs_ctypes_module_max_kJmolnm": 0.0,
+  "forces_nonzero_outside_cv_atoms": 0,
+  "energy_P1_minus_P0_frame0_kJmol": 790.0955822751392
+ },
+ "double": {
+  "energy_vs_torch_double_max_kJmol": 0.0022399752814408203,
+  "forces_vs_torch_double_max_kJmolnm": 0.04434281983412802,
+  "energy_vs_torch_mixed_max_kJmol": 0.00013149300002623932,
+  "forces_vs_torch_mixed_max_kJmolnm": 0.001953125,
+  "energy_vs_ctypes_module_max_kJmol": 0.0,
+  "forces_vs_ctypes_module_max_kJmolnm": 0.0,
+  "forces_nonzero_outside_cv_atoms": 0,
+  "energy_P1_minus_P0_frame0_kJmol": 790.0955822751392
+ },
+ "create_error_through_loader": {
+  "raised": true,
+  "message": "MOLINKForce: molink_module_create failed for /home/ruigengji/openmm-ES/experiments/2026-11-03_molink_abi_align/libost_torsion_umbrella.so: torsion atom 23563 >= n_atoms 23558",
+  "has_reason": true
+ },
+ "baseline_noise": {
+  "energy_torch_mixed_vs_double_max_kJmol": 0.002270542740916426,
+  "forces_torch_mixed_vs_double_max_kJmolnm": 0.04483110108412802,
+  "forces_max_abs_kJmolnm": 8437.21381492028
+ }
+}

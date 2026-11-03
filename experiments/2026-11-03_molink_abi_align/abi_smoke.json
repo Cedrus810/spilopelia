@@ -1,0 +1,137 @@
+{
+ "describe": {
+  "name": "ost_torsion_umbrella",
+  "version": "0.2.0",
+  "variant": "native_cuda",
+  "abi": "0.1",
+  "n_atoms": 23558,
+  "n_cv": 2,
+  "globals": [
+   "us_kappa_phi",
+   "us_kappa_psi",
+   "us_at_phi",
+   "us_at_psi"
+  ]
+ },
+ "abi_equals_old_core_bitwise": true,
+ "without_cv_values_bitwise_and_all_3N_written": true,
+ "energy_vs_torch_double_max_kJmol": 0.0022399752814408203,
+ "forces_vs_torch_double_max_kJmolnm": 0.04434281983412802,
+ "forces_vs_torch_mixed_max_kJmolnm": 0.001953125,
+ "error_paths": {
+  "abi_version_wrong": {
+   "got": 1,
+   "expected": 1,
+   "message": "ABI version mismatch",
+   "ok": true
+  },
+  "format_missing": {
+   "got": 1,
+   "expected": 1,
+   "message": "\"molink_abi_module\" must be 1 (create JSON format, design \u00a72.4)",
+   "ok": true
+  },
+  "format_wrong": {
+   "got": 1,
+   "expected": 1,
+   "message": "\"molink_abi_module\" must be 1 (create JSON format, design \u00a72.4)",
+   "ok": true
+  },
+  "n_atoms_missing": {
+   "got": 1,
+   "expected": 1,
+   "message": "create JSON needs \"n_atoms\" >= 1",
+   "ok": true
+  },
+  "config_missing": {
+   "got": 1,
+   "expected": 1,
+   "message": "create JSON has no \"config\" (setModuleConfig)",
+   "ok": true
+  },
+  "config_without_torsions": {
+   "got": 1,
+   "expected": 1,
+   "message": "config has no \"torsions\"",
+   "ok": true
+  },
+  "atom_out_of_range": {
+   "got": 1,
+   "expected": 1,
+   "message": "torsion atom 23563 >= n_atoms 23558",
+   "ok": true
+  },
+  "globals_count_wrong": {
+   "got": 1,
+   "expected": 1,
+   "message": "\"globals\" must name 2 parameters per torsion (kappa_0.., at_0..): 4 expected, got 1",
+   "ok": true
+  },
+  "per_particle_nonempty": {
+   "got": 1,
+   "expected": 1,
+   "message": "this module takes no per-particle parameters, got 1",
+   "ok": true
+  },
+  "variant_unknown": {
+   "got": 2,
+   "expected": 2,
+   "message": "only variant 'native_cuda' is built, not 'cpu_vectorized'",
+   "ok": true
+  },
+  "config_cannot_shadow_runtime_keys": {
+   "got": 0,
+   "expected": 0,
+   "message": "",
+   "ok": true
+  },
+  "enqueue_without_bind": {
+   "got": 3,
+   "expected": 3,
+   "message": "no active binding: call bind_buffers before every enqueue (rule B1)",
+   "ok": true
+  },
+  "binding_consumed": {
+   "got": 3,
+   "expected": 3,
+   "message": "no active binding: call bind_buffers before every enqueue (rule B1)",
+   "ok": true
+  },
+  "positions_not_n_atoms": {
+   "got": 1,
+   "expected": 1,
+   "message": "buffer slot 'positions' nbytes 282684 != 3 * sizeof(float) * n_atoms = 282696",
+   "ok": true
+  },
+  "globals_wrong_size": {
+   "got": 1,
+   "expected": 1,
+   "message": "buffer slot 'globals' nbytes 24 != 2 * n_cv * sizeof(double) = 32",
+   "ok": true
+  },
+  "positions_on_host": {
+   "got": 1,
+   "expected": 1,
+   "message": "buffer slot 'positions' must be device memory",
+   "ok": true
+  },
+  "globals_missing": {
+   "got": 1,
+   "expected": 1,
+   "message": "buffer map incomplete: positions, forces, energy and globals are required",
+   "ok": true
+  }
+ },
+ "graph_capture": {
+  "enqueue_rc": 0,
+  "replay_energy": 0.9482707523962556,
+  "energy_P0": 0.9483367987657647,
+  "energy_P1": 791.0418879598249,
+  "replay_uses_capture_time_globals": true
+ },
+ "all_error_paths_ok": true,
+ "molink_module_create_error": {
+  "creates_checked": 12,
+  "all_ok": true
+ }
+}
