@@ -42,6 +42,10 @@
 - **Restrained string（用户 2026-10-20，S1–S6，方案 `docs/design_string.md`）**：S1 采用迭代式 restrained string，带平均力和度规（Maragliano 2006）；S2 一个 image 就是一个 walker，共用一个 Sidecar，新增方法 `string`，§7.4 的编排层这次不建轨迹池和任务队列（FFS、swarms 时再建）；S3 度规在读数时由 float64 Jacobian 按质量加权算出；S4 自由端点；S5 CV 单位不同时必须给每个 CV 的 `scale`；S6 κ、T、D、Δτ、迭代数都由用户给，不设收敛阈值。**用户要求这次只落设计文档，还没开工。**
 - **方法优先级（用户 2026-10-20）**：ABF 家族（§7.3，先做 ②-a 子采样 eABF/CZAR）要做，方案 `docs/design_abf.md`，用户已定 A1–A6（第一版：eABF + CZAR，单 walker，strict/async；lag 1；只做一维；PLUMED 默认参数；λ 出网格不停止、bias 为 0；先不用 PLUMED oracle——本地 PLUMED 没编进 DRR，用 numpy 参考 + 解析 FES），还没写代码；ML-CV（§8 mlcolvar）以后从其他项目接入，这个项目里不做训练；副本交换家族（§7 没有列）这次没有纳入。
 - **跨节点（`tcp://`）的 walker 暂不做（用户 2026-10-16）**：现在没有做跨节点实验的机器，181 / 183 以后再说。协议本身不依赖 IPC，但没有测过。
+- **MOLINKForce 作为正式的第二条力路径（用户 2026-11-05）**：
+  - 用户原话：2026-11-05 "根据当前结果 我认为 MOLINKForce 已经开始大搞特搞起来了 同意吗"；2026-11-05 "你可以转起来。。。。明确 MOLINK 做起来 多个方法 都做起来"。之前（2026-11-02）是 "我们先做 试验。。。 当然 可以这么加。。。"，当时 §13 没改。
+  - 依据：同卡、同一次运行、openmm-ES 自己的脚本（`experiments/2026-11-04_molink_vs_torch_5090/RESULTS.md`）：RTX 5090、DHFR mixed，φ/ψ umbrella 每步额外开销 MOLINKForce +0.0035 ms，TorchForce 路径 A +0.246 ms，openmm-plumed +0.15–0.17 ms，原生 CustomCVForce +0.017 ms。只测了 φ/ψ。
+  - 因此 §13 那条"不为最简单的几何 CV 自研一套 CUDA OpenMM 插件"作废；§7 加了 MOLINK 这条腿的说明。怎么做见 `docs/design_molink_leg.md`。TorchForce 这条腿保留，ML-CV（TorchScript 导出的模型）仍走它。
 
 ### 0.2 相对 v0.1 的修订（沿用 v0.2）
 
@@ -342,6 +346,8 @@ Torch V1 可以试用 `torch.multiprocessing` 共享 CUDA tensor。前提是用�
 ## 7. 方法谱与路线（v0.3.1，2026-10-15）
 
 **项目亮点（用户 2026-10-15）**：整个框架建立在 **openmm-torch** 之上。所有 CV 都是 TorchScript 模块，在 GPU 上、在 OpenMM 进程内计算；mlcolvar 这类 ML-CV 导出后可以直接作为 CV 子图接进来。这是本项目和 PLUMED（CPU）、PySAGES（JAX）的区别所在。下面所有方法共用同一个 CV 库，不同方法只在"bias 怎么表示""数据怎么流动"上有差别。
+
+**第二条力路径 MOLINKForce（用户 2026-11-05："明确 MOLINK 做起来 多个方法 都做起来"）**：CV + bias 也可以写成 openmm-ES 自己的 C ABI 模块（`.so`），由 molink 的 `MOLINKForce("abi.module")` 在 OpenMM 的 CUDA context 里执行，不经过 TorchForce 的插件开销。方法层（Sidecar、协议、段边界时序、checkpoint）两条腿共用；CV / bias 的语义按 `docs/physics_contract.md`，每个模块都要和 TorchForce 腿对拍。ML-CV 仍走 TorchForce。路线和验证见 `docs/design_molink_leg.md`。
 
 **目标**：逐步高度复刻主流增强采样方法（用户："慢慢来"）。复刻的范围大致和 PySAGES 的方法集对应。
 
@@ -764,7 +770,7 @@ PLUMED RATIONAL 的 D_MAX stretch，不能直接声称数值等价。前向使�
 - 不等 JAX 或 `PythonTorchForce` 完善才开工；不提前开发依赖于不存在或未验证接口的 adapter。
 - **不做 openmm-plumed，不用 PLUMED 驱动 MD，不把 PLUMED 当性能基线。**
 - 不复制 PLUMED 所有的 action，也不把完整的 PLUMED parser 当成 V1 的前提。
-- 不为最简单的几何 CV 自研一套 CUDA OpenMM 插件。
+- ~~不为最简单的几何 CV 自研一套 CUDA OpenMM 插件。~~ **作废（用户 2026-11-05："明确 MOLINK 做起来 多个方法 都做起来"；见 §0.1.1 和 `docs/design_molink_leg.md`）。**
 - 不在 ZeroMQ 里传每一步的完整 GPU 坐标和力，假装这样能加速积分。
 - 不把 `torch.multiprocessing` 共享 CUDA tensor 直接当成将来 JAX 也能用的通用跨进程协议。
 - 不把 Sidecar 的 async-lagged 更新冒充严格同步的 Metadynamics。
