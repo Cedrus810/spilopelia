@@ -1,0 +1,63 @@
+{
+ "biases": {
+  "ea": {
+   "cvs": [
+    "x",
+    "y"
+   ],
+   "kind": "eabf",
+   "parameters": {
+    "grid_bin": [
+     28,
+     27
+    ],
+    "grid_max": [
+     0.6,
+     1.05
+    ],
+    "grid_min": [
+     -0.8,
+     -0.3
+    ],
+    "pace": 100,
+    "temperature": 300.0
+   },
+   "update_schedule": []
+  }
+ },
+ "cvs": {
+  "x": {
+   "atoms": [
+    0
+   ],
+   "kind": "position",
+   "parameters": {
+    "component": "x"
+   },
+   "pbc": false,
+   "units": "nm"
+  },
+  "y": {
+   "atoms": [
+    0
+   ],
+   "kind": "position",
+   "parameters": {
+    "component": "y"
+   },
+   "pbc": false,
+   "units": "nm"
+  }
+ },
+ "platform": {
+  "name": "Reference",
+  "precision": null
+ },
+ "run": {
+  "mode": "strict",
+  "runner": "sidecar",
+  "segment_steps": 10,
+  "update_stride": 10,
+  "walkers": 1
+ }
+}

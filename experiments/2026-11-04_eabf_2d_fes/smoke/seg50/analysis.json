@@ -1,0 +1,14 @@
+{
+ "replicas": 1,
+ "steps": [
+  20000
+ ],
+ "samples": [
+  401
+ ],
+ "umax_kJmol": 25.0,
+ "min_count": 1,
+ "gradient_region_bins": 30,
+ "gradient_region_bins_without_sampling_mask": 158,
+ "fes_region_nodes": 45
+}
