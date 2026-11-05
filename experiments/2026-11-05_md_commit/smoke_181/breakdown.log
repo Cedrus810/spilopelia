@@ -1,0 +1,11 @@
+table [211, 111] = 23421 values; 2269 atoms
+  list_ne                      median    0.001 ms   max    0.005 ms
+  float_list                   median    0.617 ms   max    0.667 ms
+  setFunctionParameters        median    0.734 ms   max    0.785 ms
+  updateParametersInContext    median    8.521 ms   max    9.963 ms
+  set_values_total             median    9.821 ms   max   10.679 ms
+  step1_after                  median    2.509 ms   max    2.781 ms
+  append_nfs                   median    0.010 ms   max    0.028 ms
+  append_shm                   median    0.003 ms   max    0.009 ms
+  json_line                    median    0.016 ms   max    0.080 ms
+  step1_plain                  median    2.463 ms   max    2.621 ms

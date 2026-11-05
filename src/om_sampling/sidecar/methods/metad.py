@@ -200,7 +200,7 @@ class PlumedGrid:
                 a = self.d - 1 - ax
                 first = np.take(v, [0], axis=a)
                 v = np.concatenate([v, first], axis=a)
-        return [float(t) for t in v.ravel()]
+        return v.ravel().tolist()  # Python floats, same values as [float(t) for t in ...] (2026-11-05: faster)
 
     def table_shape(self) -> list:
         return [n + 1 if p else n for n, p in zip(self.nbin, self.periodic)]

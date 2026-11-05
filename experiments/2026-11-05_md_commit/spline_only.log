@@ -1,0 +1,3 @@
+SplineFitter 2D periodic [211, 111] (23421 nodes): median 9.481 ms
+SplineFitter 2D periodic [101, 101] (10201 nodes): median 3.874 ms
+SplineFitter 2D periodic [51, 51] (2601 nodes): median 0.965 ms

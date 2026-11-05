@@ -1,0 +1,355 @@
+"""MOLINK leg (docs/design_molink_leg.md; user 2026-11-05 "明确 MOLINK 做起来 多个方法 都做起来"): the force of path A
+computed by an openmm-ES C ABI module run by molink's MOLINKForce("abi.module") inside OpenMM's CUDA context, instead
+of a TorchForce.
+
+PathAMolink is a PathABias whose force is a MOLINKForce. Everything else is the PathABias it inherits: the resolved CVs,
+the static biases, the global parameter names and order ("<bias>_<kappa|at>_<cv>", so umbrella windows, schedules and
+string centres drive it unchanged through Context.setParameter), and the float64 §5.5 CV readout (colvar, Sidecar
+samples, string metric are the same as on the TorchForce leg). Runners need no change.
+
+PathBEABFMolink (M2b) is eABF (1 or 2 CVs) on the same module: PathBEABF's system edits, its CustomCVForce swapped for
+a MOLINKForce (springs + lambda table + lambda walls).
+
+PathBMolink (M2, decision K2 (a), user 2026-11-05 "走 a") is the path B table bias (metad / opes_metad) on the same
+module: the CVs and one 1-3D table whose spline coefficients are computed on the host by OpenMM's own SplineFitter
+(backends/molink/ost_spline_host.cpp), so the bias equals PathBMetaD's CustomCVForce table to rounding
+(experiments/2026-11-05_molink_m2_spline/RESULTS.md). Commits go through MOLINKForce.setTableValues +
+updateParametersInContext at segment boundaries, exactly where PathBMetaD commits (lag 1 unchanged).
+
+M1 module (src/om_sampling/backends/molink/ost_geom_bias.cu, built by build.sh into <project>/build/molink/):
+CVs distance / angle / torsion / position whose points are single atoms; biases harmonic / upper_wall / lower_wall.
+Only the CVs used by a static bias go into the module; any other kind there is refused (no silent fallback to
+TorchForce). Coordinates reach the module as float32 (MOLINK ABI), also on a double-precision Context.
+
+Environment: OM_ES_MOLINK_BUILD = molink's CUDA build directory (holding python/ with molinkforce and plugins/ with
+libOpenMMMOLINKCuda.so), e.g. /home/ruigengji/molink/projects/openmm-kokkos/build/<build>/cuda;
+OM_ES_MOLINK_MODULES = directory of the module .so files (default <project>/build/molink).
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import math
+import os
+import sys
+
+import numpy as np
+import openmm as mm
+
+from .openmm_torchforce import PathABias, PathBEABF, PathBMetaD
+from ..sidecar.methods.metad import PlumedGrid
+from ..spec.bias import TABLE_KINDS
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+CV_KINDS = {"distance": 0, "angle": 1, "torsion": 2}
+POSITION = {"x": 3, "y": 4, "z": 5}
+NEED = {"distance": 2, "angle": 3, "torsion": 4, "position": 1}
+TERM_KINDS = {"harmonic": 0, "upper_wall": 1, "lower_wall": 2}
+_LOADED = {}
+
+
+def molinkforce():
+    """molink's SWIG module, with its CUDA plugin loaded into OpenMM (once per process)."""
+    if "mod" in _LOADED:
+        return _LOADED["mod"]
+    build = os.environ.get("OM_ES_MOLINK_BUILD")
+    if not build:
+        raise RuntimeError("force_backend molink: set OM_ES_MOLINK_BUILD to molink's CUDA build directory "
+                           "(with python/molinkforce.py and plugins/libOpenMMMOLINKCuda.so)")
+    py, plugins = os.path.join(build, "python"), os.path.join(build, "plugins")
+    if not os.path.isfile(os.path.join(py, "molinkforce.py")) or not os.path.isdir(plugins):
+        raise RuntimeError(f"OM_ES_MOLINK_BUILD={build}: no python/molinkforce.py or plugins/ there")
+    mm.Platform.loadPluginsFromDirectory(plugins)   # once per process (cached below)
+    if py not in sys.path:
+        sys.path.insert(0, py)
+    import molinkforce as mod
+    _LOADED["mod"] = mod
+    return mod
+
+
+def module_library(name: str) -> str:
+    d = os.environ.get("OM_ES_MOLINK_MODULES", os.path.join(ROOT, "build", "molink"))
+    path = os.path.join(d, f"lib{name}.so")
+    if not os.path.isfile(path):
+        raise RuntimeError(f"MOLINK module {path} not found: run src/om_sampling/backends/molink/build.sh")
+    return path
+
+
+def _cv_entries(cfg: dict, names, byname, use_pbc: bool) -> None:
+    """Append the module's cv_* entries for the CVs `names` (M1 kinds, single-atom points)."""
+    for name in names:
+        c = byname[name]
+        if c.kind not in NEED:
+            raise ValueError(f"force_backend molink: CV {name} of kind {c.kind!r} has no MOLINK module yet "
+                             f"(M1: {sorted(NEED)}; docs/design_molink_leg.md)")
+        if any(isinstance(a, tuple) for a in c.atoms) or len(c.atoms) != NEED[c.kind]:
+            raise ValueError(f"force_backend molink: CV {name}: points must be single atoms in M1 (groups: M1b)")
+        kind = POSITION[c.parameters["component"]] if c.kind == "position" else CV_KINDS[c.kind]
+        cfg["cv_kind"].append(kind)
+        cfg["cv_atoms"] += [int(a) for a in c.atoms] + [-1] * (4 - len(c.atoms))
+        cfg["cv_pbc"].append(1 if (use_pbc and c.pbc) else 0)
+
+
+def geom_bias_config(cvs, biases, param_names, use_pbc: bool) -> dict:
+    """The setModuleConfig object of ost_geom_bias for the static biases (flat lists, see the .cu header)."""
+    byname = {c.name: c for c in cvs}
+    used = []
+    for b in biases:
+        for cv in b.cvs:
+            if cv not in used:
+                used.append(cv)
+    cfg = {k: [] for k in ("cv_kind", "cv_atoms", "cv_pbc", "term_cv", "term_kind", "term_exp", "term_eps",
+                           "term_offset", "term_period", "term_kappa", "term_at")}
+    _cv_entries(cfg, used, byname, use_pbc)
+    for b in biases:
+        if b.kind not in TERM_KINDS:
+            raise ValueError(f"force_backend molink: bias {b.name} of kind {b.kind!r} is not a static bias")
+        p = b.parameters
+        for i, cv in enumerate(b.cvs):
+            cfg["term_cv"].append(used.index(cv))
+            cfg["term_kind"].append(TERM_KINDS[b.kind])
+            cfg["term_exp"].append(float(p["exp"][i]) if b.kind != "harmonic" else 2.0)
+            cfg["term_eps"].append(float(p["eps"][i]) if b.kind != "harmonic" else 1.0)
+            cfg["term_offset"].append(float(p["offset"][i]) if b.kind != "harmonic" else 0.0)
+            cfg["term_period"].append(float(byname[cv].period))
+            cfg["term_kappa"].append(param_names.index(b.global_name("kappa", cv)))
+            cfg["term_at"].append(param_names.index(b.global_name("at", cv)))
+    return cfg
+
+
+class PathAMolink(PathABias):
+    """PathABias with the static biases on a MOLINKForce (module ost_geom_bias). Attributes as PathABias; `force` is
+    the MOLINKForce, `module_config` its configuration, `backend` = "molink"."""
+
+    backend = "molink"
+
+    def __init__(self, cvs, biases, system: mm.System, topology=None, *, force_group: int | None = None,
+                 readout_device: str | None = None, **ignored):
+        super().__init__(cvs, biases, system, topology, cuda_graphs=False, readout_device=readout_device,
+                         add_to_system=False)
+        self.module = self.force = self.force_index = None
+        self.module_config = None
+        if not self.biases:
+            return
+        self.module_config = geom_bias_config(self.cvs, self.biases, self.param_names, self.use_pbc)
+        f = molinkforce().MOLINKForce("abi.module")
+        f.setModuleLibrary(module_library("ost_geom_bias"))
+        f.setModuleConfig(json.dumps(self.module_config))
+        for g in self.param_names:
+            f.addGlobalParameter(g, self.initial_parameters[g])
+        if force_group is not None:
+            f.setForceGroup(force_group)
+        self.force = f
+        self.force_index = system.addForce(f)
+
+    @classmethod
+    def from_config(cls, config, system, topology=None, **kw):
+        return cls(config.cvs, config.biases, system, topology, **kw)
+
+
+_SPLINE = {}
+
+
+def _spline_lib():
+    if "lib" not in _SPLINE:
+        lib = ctypes.CDLL(module_library("ost_spline_host"))
+        D = ctypes.POINTER(ctypes.c_double)
+        lib.ost_spline1d.argtypes = [ctypes.c_int, D, D, ctypes.c_int, D]
+        lib.ost_spline2d.argtypes = [ctypes.c_int, ctypes.c_int, D, D, D, ctypes.c_int, D]
+        lib.ost_spline3d.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, D, D, D, D, ctypes.c_int, D]
+        _SPLINE["lib"], _SPLINE["D"] = lib, D
+    return _SPLINE["lib"], _SPLINE["D"]
+
+
+def spline_coefficients(values, shape, limits, periodic: bool) -> np.ndarray:
+    """OpenMM's SplineFitter coefficients of a Continuous{1,2,3}DFunction table (values first axis fastest, nodes
+    evenly spaced over [min, max] per axis) in the layout of ost_geom_bias (see its header)."""
+    lib, D = _spline_lib()
+    v = np.ascontiguousarray(values, dtype=np.float64)
+    axes = [np.linspace(limits[2 * a], limits[2 * a + 1], n) for a, n in enumerate(shape)]
+    ptr = lambda a: a.ctypes.data_as(D)
+    if len(shape) == 1:
+        d = np.zeros(shape[0])
+        rc = lib.ost_spline1d(shape[0], ptr(axes[0]), ptr(v), int(periodic), ptr(d))
+        out = np.concatenate([v, d])
+    elif len(shape) == 2:
+        out = np.zeros(16 * (shape[0] - 1) * (shape[1] - 1))
+        rc = lib.ost_spline2d(shape[0], shape[1], ptr(axes[0]), ptr(axes[1]), ptr(v), int(periodic), ptr(out))
+    else:
+        out = np.zeros(64 * (shape[0] - 1) * (shape[1] - 1) * (shape[2] - 1))
+        rc = lib.ost_spline3d(shape[0], shape[1], shape[2], ptr(axes[0]), ptr(axes[1]), ptr(axes[2]), ptr(v),
+                              int(periodic), ptr(out))
+    if rc != 0:
+        raise ValueError(f"spline coefficients: bad table shape {shape}")
+    return out
+
+
+class PathBMolink(PathBMetaD):
+    """Path B table bias (metad / opes_metad) on a MOLINKForce: same attributes, checks (periodic grids [-pi, pi], no
+    mixed periodicity, non-periodic clamp limits incl. the 8-ulp pull, interval) and check_inside as PathBMetaD (whose
+    constructor is not run: it would build the CustomCVForce); the table is the module's, its coefficients come from
+    spline_coefficients. `values` are the node values as for PathBMetaD."""
+
+    backend = "molink"
+
+    def __init__(self, pa: PathABias, spec, system: mm.System, *, force_group: int | None = None, **ignored):
+        if spec.kind not in TABLE_KINDS:
+            raise ValueError(f"{spec.name}: not a path B table bias ({TABLE_KINDS})")
+        self.method = {"metad": "metad", "opes_metad": "opes"}[spec.kind]
+        byname = {c.name: c for c in pa.cvs}
+        self.spec, self.name, self.cv_names = spec, spec.name, list(spec.cvs)
+        self.cv_index = [pa.cv_names.index(cv) for cv in self.cv_names]
+        p = spec.parameters
+        self.periodic = [byname[cv].period > 0 for cv in self.cv_names]
+        if any(self.periodic) and not all(self.periodic):
+            raise ValueError(f"metad {spec.name}: CVs {self.cv_names} mix periodic and non-periodic; an OpenMM table "
+                             "has one periodic flag for all its axes (user decision N3, 2026-10-19: not supported)")
+        for i, cv in enumerate(self.cv_names):
+            if self.periodic[i] and (abs(p["grid_min"][i] + np.pi) > 1e-12 or abs(p["grid_max"][i] - np.pi) > 1e-12):
+                raise ValueError(f"metad {spec.name}: periodic CV {cv} needs grid [-pi, pi] (as PLUMED)")
+        if p.get("interval") is not None and self.periodic[0]:
+            raise ValueError(f"metad {spec.name}: interval cannot be used with a periodic CV (as PLUMED)")
+        self.grid = PlumedGrid(p["grid_min"], p["grid_max"], p["grid_bin"], self.periodic)
+        self.grid_shape = self.grid.table_shape()
+        self.values = [0.0] * int(np.prod(self.grid_shape))
+        self.table_name = f"{'metad' if spec.kind == 'metad' else 'opes'}_{self.name}"
+        lo_hi = []
+        for i, cv in enumerate(self.cv_names):   # PathBMetaD's clamp limits, same arithmetic
+            gmin, gmax = float(p["grid_min"][i]), float(p["grid_max"][i])
+            if self.periodic[i]:
+                lo_hi.append((gmin, gmax))
+                continue
+            lo, hi = p["interval"] if p.get("interval") is not None else (gmin, gmax)
+            m = 8 * math.ulp(max(abs(gmin), abs(gmax)))
+            lo_hi.append((max(float(lo), gmin + m), min(float(hi), gmax - m)))
+        cfg = {k: [] for k in ("cv_kind", "cv_atoms", "cv_pbc")}
+        _cv_entries(cfg, self.cv_names, byname, pa.use_pbc)
+        cfg.update({"table_cv": list(range(len(self.cv_names))), "table_n": [int(n) for n in self.grid_shape],
+                    "table_min": [float(p["grid_min"][i]) for i in range(len(self.cv_names))],
+                    "table_max": [float(p["grid_max"][i]) for i in range(len(self.cv_names))],
+                    "table_periodic": [1 if all(self.periodic) else 0],
+                    "table_lo": [lh[0] for lh in lo_hi], "table_hi": [lh[1] for lh in lo_hi]})
+        self.module_config = cfg
+        coeffs = self._coefficients(self.values)
+        f = molinkforce().MOLINKForce("abi.module")
+        f.setModuleLibrary(module_library("ost_geom_bias"))
+        f.setModuleConfig(json.dumps(cfg))
+        self.table_index = f.addTable("bias", [len(coeffs)])
+        f.setTableValues(self.table_index, [float(x) for x in coeffs])
+        if force_group is not None:
+            f.setForceGroup(force_group)
+        self.cvforce = self.force = f
+        self.force_index = system.addForce(f)
+
+    def _coefficients(self, values):
+        return spline_coefficients(values, self.grid_shape, self._limits(), all(self.periodic))
+
+    def set_values(self, context: mm.Context, values) -> None:
+        """Commit a new table (only between step() calls): host coefficients, then one upload."""
+        if len(values) != len(self.values):
+            raise ValueError(f"metad {self.name}: table has {len(values)} values, expected {len(self.values)}")
+        vals = [float(v) for v in values]
+        self.force.setTableValues(self.table_index, [float(x) for x in self._coefficients(vals)])
+        self.force.updateParametersInContext(context)
+        self.values = vals
+
+    def cv_values(self, context: mm.Context) -> np.ndarray:
+        raise NotImplementedError("PathBMolink has no CustomCVForce readout; use the PathABias readout (§5.5)")
+
+
+class PathBEABFMolink(PathBEABF):
+    """eABF (1 or 2 CVs) on a MOLINKForce (M2b). PathBEABF builds everything as usual (dummy pairs, k = 0 bonds,
+    NonbondedForce entries, tether without PBC, lambda readout, table shape and limits); then its CustomCVForce (the
+    last Force it added) is removed and replaced by one MOLINKForce running ost_geom_bias with: the xi CVs (M1 kinds),
+    lambda_i = xdiff of pair i, springs 0.5 kappa_i wrap(xi_i - lambda_i)^2, one table over lambda (nodes at the bin
+    edges, as PathBEABF; periodic: wrapped into [-pi, pi); non-periodic: clamped 8 ulp inside the grid) and the lambda
+    walls as upper / lower wall terms with exp 2, eps 1, offset 0 (= PathBEABF's kappa step(arg) arg^2). kappa, the
+    wall kappa / at are constant global parameters "<bias>_mlk_<...>". set_values uploads the table's spline
+    coefficients (spline_coefficients)."""
+
+    backend = "molink"
+
+    def __init__(self, pa: PathABias, spec, system: mm.System, *, force_group: int | None = None, **ignored):
+        super().__init__(pa, spec, system, cuda_graphs=False, force_group=None)
+        if self.force_index != system.getNumForces() - 1:
+            raise RuntimeError("PathBEABFMolink: the CustomCVForce is not the last Force of the System")
+        system.removeForce(self.force_index)
+        byname = {c.name: c for c in pa.cvs}
+        nd = 1 if self.nd == 1 else 2
+        cv_names = [self.cv_name] if nd == 1 else list(self.cv_names)
+        pairs = [self.dummies] if nd == 1 else self.pairs
+        kappas = [self.kappa] if nd == 1 else list(self.kappa)
+        p = spec.parameters
+        lims = [self.limits[0:2]] if nd == 1 else [self.limits[0:2], self.limits[2:4]]
+        shape = [len(self.values)] if nd == 1 else list(self.table_shape)
+        cfg = {k: [] for k in ("cv_kind", "cv_atoms", "cv_pbc", "term_cv", "term_kind", "term_exp", "term_eps",
+                               "term_offset", "term_period", "term_kappa", "term_at", "spring_a", "spring_b",
+                               "spring_kappa", "spring_period")}
+        _cv_entries(cfg, cv_names, byname, pa.use_pbc)          # CVs 0 .. nd-1: xi
+        for pr in pairs:                                          # CVs nd .. 2 nd - 1: lambda
+            cfg["cv_kind"].append(6)
+            cfg["cv_atoms"] += [int(pr[0]), int(pr[1]), -1, -1]
+            cfg["cv_pbc"].append(0)
+        globals_ = []                                             # (name, value) in addGlobalParameter order
+        period = 2 * math.pi if self.periodic else 0.0
+        for i in range(nd):
+            globals_.append((f"{self.name}_mlk_kappa_{i}", float(kappas[i])))
+            cfg["spring_a"].append(i)
+            cfg["spring_b"].append(nd + i)
+            cfg["spring_kappa"].append(len(globals_) - 1)
+            cfg["spring_period"].append(period)
+        for wk, kind in (("lambda_lower_wall", 2), ("lambda_upper_wall", 1)):
+            w = p.get(wk)
+            if w is None:
+                continue
+            per_axis = [w] if nd == 1 else list(w)
+            for i, wi in enumerate(per_axis):
+                if wi is None:
+                    continue
+                globals_ += [(f"{self.name}_mlk_{wk}_kappa_{i}", float(wi["kappa"])),
+                             (f"{self.name}_mlk_{wk}_at_{i}", float(wi["at"]))]
+                cfg["term_cv"].append(nd + i)
+                cfg["term_kind"].append(kind)
+                cfg["term_exp"].append(2.0)
+                cfg["term_eps"].append(1.0)
+                cfg["term_offset"].append(0.0)
+                cfg["term_period"].append(0.0)
+                cfg["term_kappa"].append(len(globals_) - 2)
+                cfg["term_at"].append(len(globals_) - 1)
+        lo_hi = []
+        for lo, hi in lims:
+            if self.periodic:
+                lo_hi.append((lo, hi))
+            else:
+                m = 8 * math.ulp(max(abs(lo), abs(hi)))
+                lo_hi.append((lo + m, hi - m))
+        cfg.update({"table_cv": [nd + i for i in range(nd)], "table_n": [int(n) for n in shape],
+                    "table_min": [float(l[0]) for l in lims], "table_max": [float(l[1]) for l in lims],
+                    "table_periodic": [1 if self.periodic else 0], "table_lo": [l[0] for l in lo_hi],
+                    "table_hi": [l[1] for l in lo_hi]})
+        self.module_config = cfg
+        self._shape, self._lims = shape, [x for l in lims for x in l]
+        coeffs = spline_coefficients(self.values, self._shape, self._lims, self.periodic)
+        f = molinkforce().MOLINKForce("abi.module")
+        f.setModuleLibrary(module_library("ost_geom_bias"))
+        f.setModuleConfig(json.dumps(cfg))
+        for g, v in globals_:
+            f.addGlobalParameter(g, v)
+        self.table_index = f.addTable("bias", [len(coeffs)])
+        f.setTableValues(self.table_index, [float(x) for x in coeffs])
+        if force_group is not None:
+            f.setForceGroup(force_group)
+        self.cvforce = self.force = f
+        self.force_index = system.addForce(f)
+
+    def set_values(self, context: mm.Context, values) -> None:
+        if len(values) != len(self.values):
+            raise ValueError(f"eabf {self.name}: table has {len(values)} values, expected {len(self.values)}")
+        vals = [float(v) for v in values]
+        coeffs = spline_coefficients(vals, self._shape, self._lims, self.periodic)
+        self.force.setTableValues(self.table_index, [float(x) for x in coeffs])
+        self.force.updateParametersInContext(context)
+        self.values = vals
+
+
+__all__ = ["PathAMolink", "PathBMolink", "PathBEABFMolink", "geom_bias_config", "molinkforce", "module_library", "spline_coefficients"]

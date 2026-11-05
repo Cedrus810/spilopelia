@@ -1,4 +1,5 @@
-"""Message schema `esc.v2` (docs/protocol.md). Plain JSON, no tensors or pickles (v0.3 §1.3, §6.1), no hashes.
+"""Message schema `esc.v2` (docs/protocol.md). JSON, no tensors or pickles (v0.3 §1.3, §6.1), no hashes; large 1-D
+float tables of RESULT / READY ride in raw float64 frames after the JSON frame (2026-11-05, see encode()).
 
 v2 (Phase 3, decision D3): the Sidecar keeps no checkpoint files. CHECKPOINT_DONE carries the Sidecar state, the MD
 stores it inside its own checkpoint, and HELLO hands it back on resume. READY carries the current target.
@@ -7,6 +8,8 @@ from __future__ import annotations
 
 import json
 import time
+
+import numpy as np
 
 PROTOCOL = "esc.v2"
 
@@ -83,13 +86,69 @@ def validate(m: dict) -> dict:
     return m
 
 
-def encode(m: dict) -> bytes:
-    return json.dumps(m, allow_nan=False).encode()
+# Table frames (2026-11-05, docs/protocol.md §1 "Framing"): the 1-D float tables in RESULT.parameters and READY.target
+# travel as raw little-endian float64 frames after the JSON frame; the JSON keeps {"$frame": k} (k >= 1) in their place.
+# decode() turns them back into Python lists of floats, so every consumer sees exactly what plain JSON gave (float64
+# round-trips bitwise in both). Messages without tables stay one JSON frame. JSON encode/decode of a 23k-point table
+# cost ~25 + 5 ms per update in a strict run (experiments/2026-11-02_perf_sidecar/RESULTS.md).
+TABLE_FIELDS = {RESULT: "parameters", READY: "target"}
+FRAME_KEY = "$frame"
+_F64 = np.dtype("<f8")
 
 
-def decode(b: bytes) -> dict:
+def _table_array(v):
+    """A 1-D list of numbers that decodes back to the same Python floats -> float64 array; else None (stays JSON)."""
+    if not isinstance(v, list) or len(v) < 2 or not isinstance(v[0], float):
+        return None
+    a = np.asarray(v)
+    if a.dtype != np.float64 or a.ndim != 1:
+        return None
+    if not np.isfinite(a).all():
+        raise ValueError("Out of range float values are not JSON compliant")  # = json.dumps(allow_nan=False)
+    return a.astype(_F64, copy=False)
+
+
+def encode(m: dict) -> list[bytes]:
+    """Frames of one message: [JSON] or [JSON, table 1, table 2, ...]."""
+    field = TABLE_FIELDS.get(m.get("message"))
+    tables = m.get(field) if field else None
+    frames = []
+    if isinstance(tables, dict):
+        repl = {}
+        for k, v in tables.items():
+            a = _table_array(v)
+            if a is None:
+                repl[k] = v
+            else:
+                frames.append(a.tobytes())
+                repl[k] = {FRAME_KEY: len(frames)}
+        if frames:
+            m = dict(m, **{field: repl})
+    return [json.dumps(m, allow_nan=False).encode()] + frames
+
+
+def decode(frames) -> dict:
+    """Inverse of encode(); also takes a single bytes frame (plain JSON, as before 2026-11-05)."""
+    if isinstance(frames, (bytes, bytearray, memoryview)):
+        frames = [frames]
     try:
-        m = json.loads(b.decode())
+        m = json.loads(bytes(frames[0]).decode())
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
         raise ProtocolError(f"not JSON: {e}") from None
+    if not isinstance(m, dict):
+        raise ProtocolError(f"message is not an object: {type(m).__name__}")
+    extra = frames[1:]
+    field = TABLE_FIELDS.get(m.get("message"))
+    tables = m.get(field) if field else None
+    used = 0
+    if isinstance(tables, dict):
+        for k, v in tables.items():
+            if isinstance(v, dict) and set(v) == {FRAME_KEY}:
+                i = v[FRAME_KEY]
+                if not isinstance(i, int) or not 1 <= i <= len(extra) or len(extra[i - 1]) % 8:
+                    raise ProtocolError(f"{m.get('message')}: bad table frame {i!r} for {k!r} ({len(extra)} frames)")
+                tables[k] = np.frombuffer(bytes(extra[i - 1]), dtype=_F64).tolist()
+                used += 1
+    if used != len(extra):
+        raise ProtocolError(f"{m.get('message')}: {len(extra)} table frames, {used} referenced")
     return validate(m)

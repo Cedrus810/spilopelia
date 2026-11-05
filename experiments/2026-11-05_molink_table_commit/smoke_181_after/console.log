@@ -1,0 +1,18 @@
+Warning on use of the timeseries module: If the inherent timescales of the system are long compared to those being analyzed, this statistical inefficiency may be an underestimate.  The estimate presumes the use of many statistically independent samples.  Tests should be performed to assess whether this condition is satisfied.   Be cautious in the interpretation of the data.
+/home/ruigengji/miniforge3/envs/openmm_dev/lib/python3.12/site-packages/jaxlib/plugin_support.py:91: RuntimeWarning: JAX plugin jax_cuda12_plugin version 0.11.1 is installed, but it is not compatible with the installed jaxlib version 0.10.2, so it will not be used.
+  warnings.warn(
+
+****** PyMBAR will use 64-bit JAX! *******
+* JAX is currently set to 32-bit bitsize *
+* which is its default.                  *
+*                                        *
+* PyMBAR requires 64-bit mode and WILL   *
+* enable JAX's 64-bit mode when called.  *
+*                                        *
+* This MAY cause problems with other     *
+* Uses of JAX in the same code.          *
+******************************************
+
+Warning: importing 'simtk.openmm' is deprecated.  Import 'openmm' instead.
+MOLINK (160000 coefficients, [101, 101]): coeffs 4.516, tolist_comp 10.730, tolist_np 2.397, setTable_list 4.892, setTable_ndarray 0.274, update 0.625, getState 0.602, total_set_values 5.779
+TorchForce PathBMetaD: set_values 4.301, getState 1.669, total 5.993

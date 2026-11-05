@@ -37,14 +37,14 @@ class DealerChannel:
 
     def send(self, m: dict) -> bool:
         try:
-            self.sock.send(P.encode(m), zmq.NOBLOCK)
+            self.sock.send_multipart(P.encode(m), zmq.NOBLOCK)
             return True
         except zmq.Again:
             return False
 
     def recv(self, timeout_ms: int) -> dict | None:
         if self.sock.poll(timeout_ms, zmq.POLLIN):
-            return P.decode(self.sock.recv())
+            return P.decode(self.sock.recv_multipart())
         return None
 
     def close(self, linger_ms: int = 0) -> None:
@@ -66,12 +66,12 @@ class RouterChannel:
         self.sock.setsockopt(zmq.RCVHWM, 0)
         self.sock.bind(endpoint)
 
-    def recv(self) -> tuple[bytes, bytes]:
-        ident, body = self.sock.recv_multipart()
-        return ident, body
+    def recv(self) -> tuple[bytes, list[bytes]]:
+        ident, *frames = self.sock.recv_multipart()
+        return ident, frames
 
     def send(self, ident: bytes, m: dict) -> None:
-        self.sock.send_multipart([ident, P.encode(m)])
+        self.sock.send_multipart([ident, *P.encode(m)])
 
     def close(self) -> None:
         self.sock.close(linger=0)

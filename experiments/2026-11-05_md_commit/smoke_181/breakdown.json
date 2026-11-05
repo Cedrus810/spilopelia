@@ -1,0 +1,26 @@
+{
+ "median_ms": {
+  "list_ne": 0.0006115005817264318,
+  "float_list": 0.6169260013848543,
+  "setFunctionParameters": 0.7340439915424213,
+  "updateParametersInContext": 8.521314492099918,
+  "set_values_total": 9.82126549934037,
+  "step1_after": 2.5086274836212397,
+  "append_nfs": 0.00976199225988239,
+  "append_shm": 0.002889501047320664,
+  "json_line": 0.015887999325059354,
+  "step1_plain": 2.462593009113334
+ },
+ "max_ms": {
+  "list_ne": 0.0050910166464746,
+  "float_list": 0.6670019938610494,
+  "setFunctionParameters": 0.7848209934309125,
+  "updateParametersInContext": 9.962902986444533,
+  "set_values_total": 10.679369006538764,
+  "step1_after": 2.781376999337226,
+  "append_nfs": 0.02829998265951872,
+  "append_shm": 0.0093660200946033,
+  "json_line": 0.07970599108375609,
+  "step1_plain": 2.620548999402672
+ }
+}
