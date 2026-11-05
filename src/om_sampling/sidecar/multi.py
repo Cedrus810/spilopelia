@@ -87,7 +87,7 @@ class MultiWorker(Worker):
                                                           detail=tb[-2000:], ref_seq=None))
 
     # ---- I/O thread
-    def on_message(self, ident: bytes, body: bytes) -> None:
+    def on_message(self, ident: bytes, body: list[bytes]) -> None:
         try:
             m = P.decode(body)
         except P.ProtocolError as e:
