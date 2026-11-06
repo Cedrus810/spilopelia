@@ -1,0 +1,2 @@
+rmsd: RMSD REFERENCE=experiments/2026-10-30_openmm_plumed/run_fulda/plumed_rmsd/ref_rmsd.pdb TYPE=OPTIMAL
+b: RESTRAINT ARG=rmsd AT=0.1 KAPPA=100.0

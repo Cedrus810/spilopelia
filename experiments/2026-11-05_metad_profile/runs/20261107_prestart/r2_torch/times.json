@@ -1,0 +1,9 @@
+{
+ "backend": "torch",
+ "steps": 20000,
+ "checkpoint_every": 20,
+ "async_checkpoint": "async",
+ "profiled": false,
+ "setup_s": 0.24762916564941406,
+ "run_s": 16.110082149505615
+}

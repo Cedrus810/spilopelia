@@ -1,0 +1,83 @@
+Warning on use of the timeseries module: If the inherent timescales of the system are long compared to those being analyzed, this statistical inefficiency may be an underestimate.  The estimate presumes the use of many statistically independent samples.  Tests should be performed to assess whether this condition is satisfied.   Be cautious in the interpretation of the data.
+/home/ruigengji/miniforge3/envs/openmm_dev/lib/python3.12/site-packages/jaxlib/plugin_support.py:91: RuntimeWarning: JAX plugin jax_cuda12_plugin version 0.11.1 is installed, but it is not compatible with the installed jaxlib version 0.10.2, so it will not be used.
+  warnings.warn(
+
+****** PyMBAR will use 64-bit JAX! *******
+* JAX is currently set to 32-bit bitsize *
+* which is its default.                  *
+*                                        *
+* PyMBAR requires 64-bit mode and WILL   *
+* enable JAX's 64-bit mode when called.  *
+*                                        *
+* This MAY cause problems with other     *
+* Uses of JAX in the same code.          *
+******************************************
+
+PLUMED: PLUMED is starting
+PLUMED: Version: 2.10.1 (git: Unknown) compiled on Oct 31 2026 at 22:26:54
+PLUMED: Please cite these papers when using PLUMED [1][2]
+PLUMED: For further information see the PLUMED web page at http://www.plumed.org
+PLUMED: Root: /home/ruigengji/openmm-ES/experiments/2026-10-30_openmm_plumed/plumed_portable/lib/plumed
+PLUMED: LibraryPath: /home/ruigengji/openmm-ES/experiments/2026-10-30_openmm_plumed/plumed_portable/lib/libplumedKernel.so
+PLUMED: For installed feature, see /home/ruigengji/openmm-ES/experiments/2026-10-30_openmm_plumed/plumed_portable/lib/plumed/src/config/config.txt
+PLUMED: Molecular dynamics engine: OpenMM
+PLUMED: Precision of reals: 8
+PLUMED: Running over 1 node
+PLUMED: Number of threads: 1
+PLUMED: Cache line size: 512
+PLUMED: Number of atoms: 23558
+PLUMED: File suffix: 
+PLUMED: Timestep: 0.002000
+PLUMED: KbT has not been set by the MD engine
+PLUMED: It should be set by hand where needed
+PLUMED: Relevant bibliography:
+PLUMED:   [1] The PLUMED consortium, Nat. Methods 16, 670 (2019)
+PLUMED:   [2] Tribello, Bonomi, Branduardi, Camilloni, and Bussi, Comput. Phys. Commun. 185, 604 (2014)
+PLUMED: Please read and cite where appropriate!
+PLUMED: Finished setup
+PLUMED: FILE: (temporary)
+PLUMED: Action TORSION
+PLUMED:   with label phi
+PLUMED:   between atoms 1261 1263 1265 1276
+PLUMED:   using periodic boundary conditions
+PLUMED: Action TORSION
+PLUMED:   with label psi
+PLUMED:   between atoms 1263 1265 1276 1278
+PLUMED:   using periodic boundary conditions
+PLUMED: Action METAD
+PLUMED:   with label mtd
+PLUMED:   with arguments : 
+PLUMED:    scalar with label phi 
+PLUMED:    scalar with label psi 
+PLUMED:   added component to this action:  mtd.bias 
+PLUMED:   Gaussian width  0.350000 0.350000  Gaussian height 1.200000
+PLUMED:   Gaussian deposition pace 500
+PLUMED:   Gaussian file experiments/2026-11-05_metad_profile/runs/20261106T020617_vs_plumed/plumed_e2e_t1/HILLS
+PLUMED:   Well-Tempered Bias Factor 6.000000
+PLUMED:   Hills relaxation time (tau) 10.393078
+PLUMED:   KbT 2.494339
+PLUMED:   Grid min -pi -pi
+PLUMED:   Grid max pi pi
+PLUMED:   Grid bin 100 100
+PLUMED:   Grid uses spline interpolation
+PLUMED:   Bibliography [3][4]
+PLUMED: END FILE: (temporary)
+round 1: base 0.1415, plumed_metad 0.3113
+round 2: base 0.1417, plumed_metad 0.3080
+round 3: base 0.1415, plumed_metad 0.3130
+round 4: base 0.1415, plumed_metad 0.3118
+round 5: base 0.1416, plumed_metad 0.3122
+round 6: base 0.1415, plumed_metad 0.2976
+round 7: base 0.1416, plumed_metad 0.3171
+round 8: base 0.1418, plumed_metad 0.3073
+round 9: base 0.1415, plumed_metad 0.3153
+round 10: base 0.1416, plumed_metad 0.3074
+{"base": {"ms_per_step_median": 0.14155820230953398, "ns_per_day": 1220.6993108188256}, "plumed_metad": {"ms_per_step_median": 0.3115582113154233, "ns_per_day": 554.6315061651715}, "plumed_threads": "1"}
+PLUMED:                                               Cycles        Total      Average      Minimum      Maximum
+PLUMED:                                                    1     0.898345     0.898345     0.898345     0.898345
+PLUMED: 1 Prepare dependencies                        101988     0.016050     0.000000     0.000000     0.000003
+PLUMED: 2 Sharing data                                101988     0.046218     0.000000     0.000000     0.012261
+PLUMED: 3 Waiting for data                            101988     0.028323     0.000000     0.000000     0.000005
+PLUMED: 4 Calculating (forward loop)                  101988     0.120791     0.000001     0.000001     0.000020
+PLUMED: 5 Applying (backward loop)                    101988     0.065043     0.000001     0.000000     0.000101
+PLUMED: 6 Update                                      101000     0.388076     0.000004     0.000000     0.072622

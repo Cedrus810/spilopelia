@@ -1,0 +1,71 @@
+{
+ "biases": {
+  "mtd": {
+   "cvs": [
+    "phi",
+    "psi"
+   ],
+   "kind": "metad",
+   "parameters": {
+    "biasfactor": 6.0,
+    "grid_bin": [
+     100,
+     100
+    ],
+    "grid_max": [
+     3.141592653589793,
+     3.141592653589793
+    ],
+    "grid_min": [
+     -3.141592653589793,
+     -3.141592653589793
+    ],
+    "height": 1.2,
+    "pace": 500,
+    "sigma": [
+     0.35,
+     0.35
+    ],
+    "temperature": 300.0
+   },
+   "update_schedule": []
+  }
+ },
+ "cvs": {
+  "phi": {
+   "atoms": [
+    1260,
+    1262,
+    1264,
+    1275
+   ],
+   "kind": "torsion",
+   "parameters": {},
+   "pbc": true,
+   "units": "rad"
+  },
+  "psi": {
+   "atoms": [
+    1262,
+    1264,
+    1275,
+    1277
+   ],
+   "kind": "torsion",
+   "parameters": {},
+   "pbc": true,
+   "units": "rad"
+  }
+ },
+ "platform": {
+  "name": "CUDA",
+  "precision": "mixed"
+ },
+ "run": {
+  "mode": "strict",
+  "runner": "sidecar",
+  "segment_steps": 500,
+  "update_stride": 1,
+  "walkers": 1
+ }
+}

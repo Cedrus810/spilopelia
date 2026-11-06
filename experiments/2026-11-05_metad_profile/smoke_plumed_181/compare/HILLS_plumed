@@ -1,0 +1,9 @@
+#! FIELDS time phi psi sigma_phi sigma_psi height biasf
+#! SET multivariate false
+#! SET kerneltype stretched-gaussian
+#! SET min_phi -pi
+#! SET max_phi pi
+#! SET min_psi -pi
+#! SET max_psi pi
+                      1     -1.096200122029233    -0.5525802842779166                   0.35                   0.35                   1.44                      6
+                      2     -1.146306271445496    -0.6449764916541274                   0.35                   0.35      1.313475297238519                      6

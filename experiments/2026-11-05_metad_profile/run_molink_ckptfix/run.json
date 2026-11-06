@@ -1,0 +1,43 @@
+{
+ "records": [
+  {
+   "event": "start",
+   "time": "2026-11-05 19:10:14",
+   "steps": 20000,
+   "versions": {
+    "python": "3.12.13",
+    "openmm": "8.5.2",
+    "torch": "2.12.0",
+    "numpy": "2.4.6",
+    "openmm_torch": "unknown"
+   },
+   "code": {
+    "om_sampling": "0.1.0",
+    "OM_ES_CODE_VERSION": null
+   },
+   "platform": {
+    "name": "CUDA",
+    "properties": {
+     "Precision": "mixed"
+    }
+   },
+   "seeds": {
+    "base": 20261105,
+    "integrator": 20261105,
+    "velocity": 21261105
+   },
+   "run": {
+    "segment_steps": 500,
+    "mode": "strict",
+    "walkers": 1,
+    "precision": "mixed",
+    "checkpoint_every": 20,
+    "minimize": {
+     "tolerance": 10.0,
+     "max_steps": 200
+    },
+    "force_backend": "molink"
+   }
+  }
+ ]
+}
