@@ -30,3 +30,6 @@ __pycache__/
 /experiments/**/plumed/
 /experiments/**/diag_plumed/
 /experiments/**/ala2_*/
+
+# local build artifacts (src/om_sampling/backends/molink/build.sh output)
+/build/
