@@ -1,6 +1,6 @@
 # MOLINK 腿：CV / bias 写成 C ABI 模块，由 MOLINKForce 执行（设计，2026-11-05）
 
-**状态**：方向由用户定了（见第 0 节）。**M1 已完成（2026-11-05，正确性；`experiments/2026-11-05_molink_m1/RESULTS.md`）**：`ost_geom_bias` 模块、`PathAMolink`、`run.force_backend`（K1 按建议实现）。同卡计时没做。**M2 已完成（2026-11-05，正确性；`experiments/2026-11-05_molink_m2/RESULTS.md`）**：K2 = (a)（用户"走 a"），`PathBMolink`（metad / opes_metad）、`PathBEABFMolink`（eABF 1D / 2D），模块 0.2.0；每步时间没测。第 1–2 节是事实和架构；第 3 节是路线，M1 不需要用户另作决定，直接开工；第 5 节列出需要用户定的事。
+**状态**：方向由用户定了（见第 0 节）。**M1 已完成（2026-11-05，正确性；`experiments/2026-11-05_molink_m1/RESULTS.md`）**：`ost_geom_bias` 模块、`PathAMolink`、`run.force_backend`（K1 按建议实现）。同卡计时没做。**M2 已完成（2026-11-05，正确性；`experiments/2026-11-05_molink_m2/RESULTS.md`）**：K2 = (a)（用户"走 a"），`PathBMolink`（metad / opes_metad）、`PathBEABFMolink`（eABF 1D / 2D），模块 0.2.0；每步时间没测。**M3 第一个 CV（coordination / contacts）已完成（2026-11-07，正确性 + 5090 计时；`experiments/2026-11-07_molink_coordination/RESULTS.md`）**：模块 0.3.0，5090 上 1e5 对每步 +0.019 ms，和原生 CustomCVForce 同级；同时修了模块每个 Context 多占约 1.2 GB 显存的问题。**ALPHARMSD / ANTIBETARMSD（type drmsd）同日完成**（5090：ALPHARMSD +0.049 ms/步，ANTIBETARMSD 11,628 段 +0.139）；optimal / simple 未做（和 RMSD 一起）。RMSD 用户要换算法（2026-11-07："rmsd 我们要换算法。。。（这个不着急"）。第 1–2 节是事实和架构；第 3 节是路线，M1 不需要用户另作决定，直接开工；第 5 节列出需要用户定的事。
 设计稿 `OpenMM_ES_Plan_v0.3.md` 已同步修订：§0.1.1 加了记录，§7 加了 MOLINK 腿，§13 里"不为最简单的几何 CV 自研 CUDA 插件"一条作废。
 
 ## 必读（开工前全部读完）
@@ -47,7 +47,7 @@
 | **M1** | 通用几何模块：CV = distance / angle / torsion / position（点 = 单个原子；周期体系的 CV 用 `box` 做最小镜像，和 contract §1 一致）；bias = harmonic / upper_wall / lower_wall（PLUMED RESTRAINT / UPPER_WALLS / LOWER_WALLS，exp / eps / offset 是常数，kappa / at 是全局参数）；`PathAMolink` 组装器；`run.force_backend` | umbrella（多窗口）、walls、MOVINGRESTRAINT 式的 schedule、restrained string（中心是全局参数） | 不需要（K1 的键名我先按建议写，你可以改） |
 | M1b | 点 = 原子组（质心 / 几何中心）、COMBINE | 同上，更多 CV | 不需要 |
 | **M2**（K2 = (a)，可行性已证：`experiments/2026-11-05_molink_m2_spline/RESULTS.md`） | 路径 B：模块里做 CV + 表格插值（1–3 维）；Python 侧 `PathBMolink`，表经 molink 的 `addTable` / `setTableValues` / `updateParametersInContext` 在段边界提交（lag 1 不变） | MetaD、WT-MetaD、OPES、eABF（1D / 2D，λ 虚拟粒子照旧）、多 walker | **要（K2：插值语义）** |
-| M3 | 计算量大的 CV：coordination（上万对）、RMSD / PATHMSD、ALPHARMSD；每个都和 TorchForce、openmm-plumed 同卡计时 | 所有方法的更多 CV | 顺序要你定（K3），默认 coordination → RMSD → ALPHARMSD |
+| M3 | 计算量大的 CV：coordination（上万对）、RMSD / PATHMSD、ALPHARMSD；每个都和 TorchForce、openmm-plumed 同卡计时 | 所有方法的更多 CV | 顺序要你定（K3），默认 coordination → RMSD → ALPHARMSD ；**coordination / contacts 2026-11-07 完成** |
 | M4 | api 打通（`api.Job` 选后端，identity 里记后端）、文档、5090 上的性能账本 | 全部 | 不需要 |
 
 ### 每个模块的验证模板

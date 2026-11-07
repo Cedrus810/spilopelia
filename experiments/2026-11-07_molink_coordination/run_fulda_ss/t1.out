@@ -1,0 +1,191 @@
+Warning on use of the timeseries module: If the inherent timescales of the system are long compared to those being analyzed, this statistical inefficiency may be an underestimate.  The estimate presumes the use of many statistically independent samples.  Tests should be performed to assess whether this condition is satisfied.   Be cautious in the interpretation of the data.
+/home/ruigengji/miniforge3/envs/openmm_dev/lib/python3.12/site-packages/jaxlib/plugin_support.py:91: RuntimeWarning: JAX plugin jax_cuda12_plugin version 0.11.1 is installed, but it is not compatible with the installed jaxlib version 0.10.2, so it will not be used.
+  warnings.warn(
+
+****** PyMBAR will use 64-bit JAX! *******
+* JAX is currently set to 32-bit bitsize *
+* which is its default.                  *
+*                                        *
+* PyMBAR requires 64-bit mode and WILL   *
+* enable JAX's 64-bit mode when called.  *
+*                                        *
+* This MAY cause problems with other     *
+* Uses of JAX in the same code.          *
+******************************************
+
+Warning: importing 'simtk.openmm' is deprecated.  Import 'openmm' instead.
+[2026-11-07 18:30:30] START dhfr: 23558 atoms, 159 CA, 1268 protein heavy atoms; host fulda; GPU NVIDIA GeForce RTX 5090; openmm 8.5.2; torch 2.12.0; precision mixed; PLUMED_NUM_THREADS 1; rounds 10 x 1000 steps, warmup 200
+[2026-11-07 18:30:34] beta: 11628 segments, harmonic centre at s(crd) = 17.7908
+[2026-11-07 18:30:34] built + warmup base: 0.3 s
+[W1107 18:30:35.131745319 input_buffer.cpp:240] Warning: The AccumulateGrad node's stream does not match the stream of the node that produced the incoming gradient. This may incur unnecessary synchronization and break CUDA graph capture if the AccumulateGrad node's stream is the default stream. This mismatch is caused by an AccumulateGrad node created prior to the current iteration being kept alive. This can happen if the autograd graph is still being kept alive by tensors such as the loss, or if you are using DDP, which will stash a reference to the node. To resolve the mismatch, delete all references to the autograd graph or ensure that DDP initialization is performed under the same stream as subsequent forwards. If the mismatch is intentional, you can use torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False) to suppress this warning. (function operator())
+[2026-11-07 18:30:35] built + warmup torchA_alpha_g1: 1.5 s; bias E at crd 1793.06189
+[2026-11-07 18:30:36] built + warmup molinkA_alpha: 0.6 s; bias E at crd 1793.06195
+PLUMED: PLUMED is starting
+PLUMED: Version: 2.10.1 (git: Unknown) compiled on Oct 31 2026 at 22:26:54
+PLUMED: Please cite these papers when using PLUMED [1][2]
+PLUMED: For further information see the PLUMED web page at http://www.plumed.org
+PLUMED: Root: /home/ruigengji/openmm-ES/experiments/2026-10-30_openmm_plumed/plumed_portable/lib/plumed
+PLUMED: LibraryPath: /home/ruigengji/openmm-ES/experiments/2026-10-30_openmm_plumed/plumed_portable/lib/libplumedKernel.so
+PLUMED: For installed feature, see /home/ruigengji/openmm-ES/experiments/2026-10-30_openmm_plumed/plumed_portable/lib/plumed/src/config/config.txt
+PLUMED: Molecular dynamics engine: OpenMM
+PLUMED: Precision of reals: 8
+PLUMED: Running over 1 node
+PLUMED: Number of threads: 1
+PLUMED: Cache line size: 512
+PLUMED: Number of atoms: 23558
+PLUMED: File suffix: 
+PLUMED: Timestep: 0.002000
+PLUMED: KbT has not been set by the MD engine
+PLUMED: It should be set by hand where needed
+PLUMED: Relevant bibliography:
+PLUMED:   [1] The PLUMED consortium, Nat. Methods 16, 670 (2019)
+PLUMED:   [2] Tribello, Bonomi, Branduardi, Camilloni, and Bussi, Comput. Phys. Commun. 185, 604 (2014)
+PLUMED: Please read and cite where appropriate!
+PLUMED: Finished setup
+PLUMED: FILE: (temporary)
+PLUMED: Action MOLINFO
+PLUMED:   with label @0
+PLUMED:   pdb file named experiments/2026-11-07_molink_coordination/run_fulda_ss/plumed_alpha/struct.pdb contains 1 chains 
+PLUMED:   chain named A contains residues 1 to 7182 and atoms 1 to 23558 
+PLUMED: Action ALPHARMSD
+PLUMED:   with label alpha
+PLUMED:   examining secondary structure in residue positions : 1 , 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED:   distances from secondary structure elements are calculated using DRMSD algorithm
+PLUMED:   Bibliography [3]
+PLUMED: WARNING for action SECONDARY_STRUCTURE_RMSD with label alpha_rmsd : documentation for the value calculated by this action has not been included 
+PLUMED: Action LESS_THAN
+PLUMED:   with label alpha_lt
+PLUMED:   with arguments : 
+PLUMED:    vector with label alpha_rmsd 
+PLUMED:   using switching function with cutoff 0.08.  Using rational switching function with parameters d0=0 nn=8 mm=12
+PLUMED: Action SUM
+PLUMED:   with label alpha
+PLUMED:   with arguments : 
+PLUMED:    vector with label alpha_lt 
+PLUMED: Action RESTRAINT
+PLUMED:   with label b
+PLUMED: Action RESTRAINT_SCALAR
+PLUMED:   with label b
+PLUMED:   with arguments : 
+PLUMED:    scalar with label alpha 
+PLUMED:   added component to this action:  b.bias 
+PLUMED:   at 5.000000
+PLUMED:   with harmonic force constant 10.000000
+PLUMED:   and linear force constant 0.000000
+PLUMED:   added component to this action:  b.force2 
+PLUMED: END FILE: (temporary)
+[2026-11-07 18:30:38] built + warmup plumed_alpha: 1.6 s; bias E at crd 1793.06225
+[2026-11-07 18:30:41] built + warmup torchA_beta_g1: 3.5 s; bias E at crd 0
+[2026-11-07 18:30:42] built + warmup molinkA_beta: 1.1 s; bias E at crd 4.1544876e-12
+PLUMED: PLUMED is starting
+PLUMED: Version: 2.10.1 (git: Unknown) compiled on Oct 31 2026 at 22:26:54
+PLUMED: Please cite these papers when using PLUMED [1][2]
+PLUMED: For further information see the PLUMED web page at http://www.plumed.org
+PLUMED: Root: /home/ruigengji/openmm-ES/experiments/2026-10-30_openmm_plumed/plumed_portable/lib/plumed
+PLUMED: LibraryPath: /home/ruigengji/openmm-ES/experiments/2026-10-30_openmm_plumed/plumed_portable/lib/libplumedKernel.so
+PLUMED: For installed feature, see /home/ruigengji/openmm-ES/experiments/2026-10-30_openmm_plumed/plumed_portable/lib/plumed/src/config/config.txt
+PLUMED: Molecular dynamics engine: OpenMM
+PLUMED: Precision of reals: 8
+PLUMED: Running over 1 node
+PLUMED: Number of threads: 1
+PLUMED: Cache line size: 512
+PLUMED: Number of atoms: 23558
+PLUMED: File suffix: 
+PLUMED: Timestep: 0.002000
+PLUMED: KbT has not been set by the MD engine
+PLUMED: It should be set by hand where needed
+PLUMED: Relevant bibliography:
+PLUMED:   [1] The PLUMED consortium, Nat. Methods 16, 670 (2019)
+PLUMED:   [2] Tribello, Bonomi, Branduardi, Camilloni, and Bussi, Comput. Phys. Commun. 185, 604 (2014)
+PLUMED: Please read and cite where appropriate!
+PLUMED: Finished setup
+PLUMED: FILE: (temporary)
+PLUMED: Action MOLINFO
+PLUMED:   with label @0
+PLUMED:   pdb file named experiments/2026-11-07_molink_coordination/run_fulda_ss/plumed_beta/struct.pdb contains 1 chains 
+PLUMED:   chain named A contains residues 1 to 7182 and atoms 1 to 23558 
+PLUMED: Action ANTIBETARMSD
+PLUMED:   with label beta
+PLUMED:   examining secondary structure in residue positions : 1 , 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED: WARNING for action MOLINFO with label @0 : GLY residues are achiral - assuming HA1 atom is in CB position 
+PLUMED:   distances from secondary structure elements are calculated using DRMSD algorithm
+PLUMED:   Bibliography [3]
+PLUMED:   ignoring contributions from strands that are more than 1.000000 apart
+PLUMED: WARNING for action SECONDARY_STRUCTURE_RMSD with label beta_rmsd : documentation for the value calculated by this action has not been included 
+PLUMED: Action LESS_THAN
+PLUMED:   with label beta_lt
+PLUMED:   with arguments : 
+PLUMED:    vector with label beta_rmsd 
+PLUMED:   using switching function with cutoff 0.08.  Using rational switching function with parameters d0=0 nn=8 mm=12
+PLUMED: Action SUM
+PLUMED:   with label beta
+PLUMED:   with arguments : 
+PLUMED:    vector with label beta_lt 
+PLUMED: Action RESTRAINT
+PLUMED:   with label b
+PLUMED: Action RESTRAINT_SCALAR
+PLUMED:   with label b
+PLUMED:   with arguments : 
+PLUMED:    scalar with label beta 
+PLUMED:   added component to this action:  b.bias 
+PLUMED:   at 17.790800
+PLUMED:   with harmonic force constant 10.000000
+PLUMED:   and linear force constant 0.000000
+PLUMED:   added component to this action:  b.force2 
+PLUMED: END FILE: (temporary)
+[2026-11-07 18:30:46] built + warmup plumed_beta: 4.0 s; bias E at crd 1.06749561e-11
+[2026-11-07 18:30:46] bias energy at crd, alpha: torchA_alpha_g1 1793.06189, molinkA_alpha 1793.06195, plumed_alpha 1793.06225; max |dE| 3.61e-04 kJ/mol
+[2026-11-07 18:30:46] bias energy at crd, beta: torchA_beta_g1 0, molinkA_beta 4.1544876e-12, plumed_beta 1.06749561e-11; max |dE| 1.07e-11 kJ/mol
+[2026-11-07 18:30:54] round 1/10: base 0.1399, torchA_alpha_g1 0.4499, molinkA_alpha 0.1891, plumed_alpha 1.0872, torchA_beta_g1 2.0878, molinkA_beta 0.6621, plumed_beta 2.7017
+[2026-11-07 18:31:01] round 2/10: base 0.1413, torchA_alpha_g1 0.4519, molinkA_alpha 0.1900, plumed_alpha 1.0870, torchA_beta_g1 2.0886, molinkA_beta 0.6638, plumed_beta 2.6932
+[2026-11-07 18:31:08] round 3/10: base 0.1414, torchA_alpha_g1 0.4520, molinkA_alpha 0.1901, plumed_alpha 1.0953, torchA_beta_g1 2.0888, molinkA_beta 0.6636, plumed_beta 2.6897
+[2026-11-07 18:31:16] round 4/10: base 0.1412, torchA_alpha_g1 0.4520, molinkA_alpha 0.1899, plumed_alpha 1.0942, torchA_beta_g1 2.0887, molinkA_beta 0.6636, plumed_beta 2.7022
+[2026-11-07 18:31:23] round 5/10: base 0.1417, torchA_alpha_g1 0.4519, molinkA_alpha 0.1899, plumed_alpha 1.0985, torchA_beta_g1 2.0892, molinkA_beta 0.6638, plumed_beta 2.7000
+[2026-11-07 18:31:30] round 6/10: base 0.1416, torchA_alpha_g1 0.4532, molinkA_alpha 0.1902, plumed_alpha 1.0933, torchA_beta_g1 2.0897, molinkA_beta 0.6637, plumed_beta 2.6969
+[2026-11-07 18:31:38] round 7/10: base 0.1415, torchA_alpha_g1 0.4531, molinkA_alpha 0.1899, plumed_alpha 1.0883, torchA_beta_g1 2.0895, molinkA_beta 0.6642, plumed_beta 2.6840
+[2026-11-07 18:31:45] round 8/10: base 0.1409, torchA_alpha_g1 0.4528, molinkA_alpha 0.1900, plumed_alpha 1.1024, torchA_beta_g1 2.0894, molinkA_beta 0.6634, plumed_beta 2.6682
+[2026-11-07 18:31:52] round 9/10: base 0.1412, torchA_alpha_g1 0.4533, molinkA_alpha 0.1901, plumed_alpha 1.0907, torchA_beta_g1 2.0896, molinkA_beta 0.6636, plumed_beta 2.6913
+[2026-11-07 18:32:00] round 10/10: base 0.1410, torchA_alpha_g1 0.4532, molinkA_alpha 0.1897, plumed_alpha 1.0909, torchA_beta_g1 2.0895, molinkA_beta 0.6635, plumed_beta 2.6697
+[2026-11-07 18:32:00] base               median 0.1412 ms/step  overhead +0.0000 [+0.0000, +0.0000]
+[2026-11-07 18:32:00] torchA_alpha_g1    median 0.4524 ms/step  overhead +0.3112 [+0.3107, +0.3116]
+[2026-11-07 18:32:00] molinkA_alpha      median 0.1900 ms/step  overhead +0.0487 [+0.0486, +0.0489]
+[2026-11-07 18:32:00] plumed_alpha       median 1.0921 ms/step  overhead +0.9516 [+0.9489, +0.9546]
+[2026-11-07 18:32:00] torchA_beta_g1     median 2.0893 ms/step  overhead +1.9479 [+1.9477, +1.9482]
+[2026-11-07 18:32:00] molinkA_beta       median 0.6636 ms/step  overhead +0.5224 [+0.5223, +0.5225]
+[2026-11-07 18:32:00] plumed_beta        median 2.6923 ms/step  overhead +2.5485 [+2.5407, +2.5550]
+[2026-11-07 18:32:00] DONE
+PLUMED:                                               Cycles        Total      Average      Minimum      Maximum
+PLUMED:                                                    1     8.036925     8.036925     8.036925     8.036925
+PLUMED: 1 Prepare dependencies                         11074     0.003579     0.000000     0.000000     0.000005
+PLUMED: 2 Sharing data                                 11074     0.243809     0.000022     0.000011     0.000171
+PLUMED: 3 Waiting for data                             11074     0.004972     0.000000     0.000000     0.000007
+PLUMED: 4 Calculating (forward loop)                   11074     7.686127     0.000694     0.000678     0.000756
+PLUMED: 5 Applying (backward loop)                     11074     0.048953     0.000004     0.000004     0.000112
+PLUMED: 6 Update                                       10199     0.006058     0.000001     0.000000     0.000004
+PLUMED:                                               Cycles        Total      Average      Minimum      Maximum
+PLUMED:                                                    1    25.957847    25.957847    25.957847    25.957847
+PLUMED: 1 Prepare dependencies                         11072     0.005808     0.000001     0.000000     0.000008
+PLUMED: 2 Sharing data                                 11072     0.208962     0.000019     0.000012     0.000167
+PLUMED: 3 Waiting for data                             11072     0.006168     0.000001     0.000000     0.000007
+PLUMED: 4 Calculating (forward loop)                   11072    24.892547     0.002248     0.002078     0.003650
+PLUMED: 5 Applying (backward loop)                     11072     0.047386     0.000004     0.000003     0.000074
+PLUMED: 6 Update                                       10199     0.006816     0.000001     0.000000     0.000003

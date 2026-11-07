@@ -2,7 +2,7 @@
 method as experiments/2026-10-30_openmm_plumed/compare.py (copied, 2026-11-07; user "可以试试"): DHFR, all contexts side
 by side, every round runs every configuration once in a shuffled order, paired overhead vs base with a bootstrap 95 %
 interval. CVs: coordN = coordination heavy[0:n] x heavy[n:2n], 1/(1+(r/0.6)^6), no cutoff, harmonic;
-n = 30 / 100 / 316 / 634 (900 / 1e4 / ~1e5 / ~4e5 pairs); pp = phi/psi (sanity vs the 11-04 MOLINK number).
+n = 30 / 100 / 316 / 634 (900 / 1e4 / ~1e5 / ~4e5 pairs; n = 634 centred at s(crd), see below); pp = phi/psi (sanity vs the 11-04 MOLINK number).
 Bias energies at crd are logged for every configuration of a case (PLUMED COORDINATION stretches its switch by
 default, so its coordination energy differs; known, 10-30 RESULTS).
 Env: OM_ES_MOLINK_BUILD, OM_ES_MOLINK_MODULES (the 0.3.0 build), PLUMED_NUM_THREADS. Not resumable (minutes).
@@ -91,9 +91,14 @@ def main():
         "alpha": ([CVSpec("alpha", "alpharmsd", (), True, {"type": "drmsd", "residues": [r.index for r in prot]})],
                   harm("alpha", 5.0, 10.0)),
     }
+    from om_sampling.cv import reference as cref
     for n in COORD_N:
-        cases[f"coord{n}"] = ([CVSpec("coord", "coordination", (tuple(heavy[:n]), tuple(heavy[n:2 * n])), True,
-                                      {"r0": 0.6, "nn": 6})], harm("coord", 10.0, 1.0))
+        cv = CVSpec("coord", "coordination", (tuple(heavy[:n]), tuple(heavy[n:2 * n])), True, {"r0": 0.6, "nn": 6})
+        at = 10.0   # as 10-30 (comparable numbers) for n <= 316
+        if n > 316:  # at = 10 gives ~2e7 kJ/mol at crd and NaN within 1000 steps (fulda 2026-11-07 17:03): centre on s(crd)
+            at = round(float(cref.evaluate(resolve([cv], topology, n_atoms), pos, box, masses)["coord"]), 3)
+            log(f"coord{n}: harmonic centre at s(crd) = {at}")
+        cases[f"coord{n}"] = ([cv], harm("coord", at, 1.0))
 
     def plumed_script(case):
         cvs, biases = cases[case]

@@ -477,6 +477,11 @@ bias: the Sidecar's hills.
   (`PathBMolink`) and eabf (`PathBEABFMolink`) run on the same module; the table's spline coefficients are OpenMM's own
   SplineFitter coefficients computed on the host (decision K2 (a)), so the bias equals PathBMetaD / PathBEABF to rounding
   (`experiments/2026-11-05_molink_m2/RESULTS.md`).
+  M3 (module 0.3.0, 2026-11-07): coordination / contacts (§1.1, same pair list `cv.pairs.pair_indices`, same switch and
+  taper, per-pair minimum image) as pair sums in double; the module's pair reduction and force gather use fixed orders
+  (no atomics), so a call is bitwise reproducible (`experiments/2026-11-07_molink_coordination/RESULTS.md`).
+  Also alpharmsd / antibetarmsd with `type: drmsd` (§1.3, same segments / reference / switch / bond length / strand
+  translation and strands cutoff as the TorchForce leg); `optimal` / `simple` are refused on the MOLINK leg.
 - Identity: with molink the identity's platform section records `force_backend: molink`; TorchForce runs' identity is
   unchanged. Changing the backend on a resume refuses like a platform change (allow_platform_change=True overrides).
 - Evidence (`experiments/2026-11-05_molink_m1/RESULTS.md`): energy / forces vs TorchForce double within 3x TorchForce's

@@ -19,7 +19,7 @@ updateParametersInContext at segment boundaries, exactly where PathBMetaD commit
 M1 module (src/om_sampling/backends/molink/ost_geom_bias.cu, built by build.sh into <project>/build/molink/):
 CVs distance / angle / torsion / position whose points are single atoms; biases harmonic / upper_wall / lower_wall.
 M3 (module 0.3.0, 2026-11-07): coordination / contacts (pair sums, contract §1.1) on a fixed pair list, evaluated by
-deterministic multi-thread kernels (no atomics).
+deterministic multi-thread kernels (no atomics); alpharmsd / antibetarmsd with type drmsd (contract §1.3).
 Only the CVs used by a static bias go into the module; any other kind there is refused (no silent fallback to
 TorchForce). Coordinates reach the module as float32 (MOLINK ABI), also on a double-precision Context.
 
@@ -48,6 +48,7 @@ POSITION = {"x": 3, "y": 4, "z": 5}
 NEED = {"distance": 2, "angle": 3, "torsion": 4, "position": 1}
 TERM_KINDS = {"harmonic": 0, "upper_wall": 1, "lower_wall": 2}
 PAIR_KINDS = ("coordination", "contacts")   # cv_kind 7 (module 0.3.0, M3)
+SS_KINDS = ("alpharmsd", "antibetarmsd")    # cv_kind 8, type drmsd only (module 0.3.0, M3)
 _LOADED = {}
 
 
@@ -102,6 +103,37 @@ def _pair_entries(cfg: dict, c, use_pbc: bool) -> None:
     cfg["pcv_cut_end"].append(float(p["cutoff"]) if "cutoff" in p else 0.0)
 
 
+def _ss_entries(cfg: dict, c, use_pbc: bool) -> None:
+    """Append an ALPHARMSD / ANTIBETARMSD CV with type drmsd (cv_kind 8, module 0.3.0; contract §1.3): the resolved
+    30-atom segments, PLUMED's ideal reference (cv.protein), the RATIONAL switch and bond length of the TorchForce leg."""
+    from ..cv.protein import ALPHA_REFERENCE_NM, ANTIBETA_REFERENCE_NM
+    p = c.parameters
+    if p["type"] != "drmsd":
+        raise ValueError(f"force_backend molink: CV {c.name} ({c.kind}) type {p['type']!r}: only type drmsd has a "
+                         "MOLINK module (optimal / simple need the RMSD path; docs/design_molink_leg.md M3)")
+    ci = len(cfg["cv_kind"])
+    cfg["cv_kind"].append(8)
+    cfg["cv_atoms"] += [-1, -1, -1, -1]
+    cfg["cv_pbc"].append(1 if (use_pbc and c.pbc) else 0)
+    for k in ("ss_cv", "ss_alpha", "ss_r0", "ss_d0", "ss_nn", "ss_mm", "ss_bond", "ss_cut", "ss_ref", "ss_seg_cv",
+              "ss_seg_atoms"):
+        cfg.setdefault(k, [])
+    alpha = c.kind == "alpharmsd"
+    ref = ALPHA_REFERENCE_NM if alpha else ANTIBETA_REFERENCE_NM
+    cfg["ss_cv"].append(ci)
+    cfg["ss_alpha"].append(1 if alpha else 0)
+    cfg["ss_r0"].append(float(p["r_0"]))
+    cfg["ss_d0"].append(float(p["d_0"]))
+    cfg["ss_nn"].append(int(p["nn"]))
+    cfg["ss_mm"].append(int(p["mm"]))
+    cfg["ss_bond"].append(float(p["bondlength"]))
+    cfg["ss_cut"].append(float(p.get("strands_cutoff", 0.0)))
+    cfg["ss_ref"] += [float(v) for v in np.asarray(ref, dtype=np.float64).reshape(-1)]
+    for seg in p["segments"]:
+        cfg["ss_seg_cv"].append(ci)
+        cfg["ss_seg_atoms"] += [int(a) for a in seg]
+
+
 def _cv_entries(cfg: dict, names, byname, use_pbc: bool) -> None:
     """Append the module's cv_* entries for the CVs `names` (M1 kinds with single-atom points; M3 pair sums)."""
     for name in names:
@@ -109,9 +141,12 @@ def _cv_entries(cfg: dict, names, byname, use_pbc: bool) -> None:
         if c.kind in PAIR_KINDS:
             _pair_entries(cfg, c, use_pbc)
             continue
+        if c.kind in SS_KINDS:
+            _ss_entries(cfg, c, use_pbc)
+            continue
         if c.kind not in NEED:
             raise ValueError(f"force_backend molink: CV {name} of kind {c.kind!r} has no MOLINK module yet "
-                             f"(M1: {sorted(NEED)}; M3: {list(PAIR_KINDS)}; docs/design_molink_leg.md)")
+                             f"(M1: {sorted(NEED)}; M3: {list(PAIR_KINDS) + list(SS_KINDS)}; docs/design_molink_leg.md)")
         if any(isinstance(a, tuple) for a in c.atoms) or len(c.atoms) != NEED[c.kind]:
             raise ValueError(f"force_backend molink: CV {name}: points must be single atoms in M1 (groups: M1b)")
         kind = POSITION[c.parameters["component"]] if c.kind == "position" else CV_KINDS[c.kind]
