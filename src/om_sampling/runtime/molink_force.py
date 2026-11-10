@@ -20,6 +20,14 @@ M1 module (src/om_sampling/backends/molink/ost_geom_bias.cu, built by build.sh i
 CVs distance / angle / torsion / position whose points are single atoms; biases harmonic / upper_wall / lower_wall.
 M3 (module 0.3.0, 2026-11-07): coordination / contacts (pair sums, contract §1.1) on a fixed pair list, evaluated by
 deterministic multi-thread kernels (no atomics); alpharmsd / antibetarmsd with type drmsd (contract §1.3).
+M3 R1 (module 0.4.0, 2026-11-08): rmsd (PLUMED RMSD, optimal / simple, contract §1.2; Jacobi in the module, §3.1 of
+docs/design_molink_leg.md). pathmsd is not on the MOLINK leg yet (R2).
+M3+ (module 0.4.1, 2026-11-08): gyrate (PLUMED GYRATION RADIUS, contract §1.3) as a kind-9 MSD entry with reference 0.
+A1 (module 0.5.0, 2026-11-10; docs/design_molink_leg.md §3.2): hydration (contract §1.4) as cv_kind 10, every solvent x
+solute pair, exact product (warp prefix / suffix products), at most 256 solute atoms per CV.
+A2 (module 0.6.0, 2026-11-10; = M1b): points of distance / angle / torsion / position may be atom groups (COM by default,
+center: geometric = CENTER; unwrapped against the first atom when the CV uses PBC; contract §1); combine (cv_kind 11)
+over any non-combine CV of the module (its arguments are added to the module if no bias uses them directly).
 Only the CVs used by a static bias go into the module; any other kind there is refused (no silent fallback to
 TorchForce). Coordinates reach the module as float32 (MOLINK ABI), also on a double-precision Context.
 
@@ -49,6 +57,9 @@ NEED = {"distance": 2, "angle": 3, "torsion": 4, "position": 1}
 TERM_KINDS = {"harmonic": 0, "upper_wall": 1, "lower_wall": 2}
 PAIR_KINDS = ("coordination", "contacts")   # cv_kind 7 (module 0.3.0, M3)
 SS_KINDS = ("alpharmsd", "antibetarmsd")    # cv_kind 8, type drmsd only (module 0.3.0, M3)
+MSD_KINDS = ("rmsd",)                        # cv_kind 9 (module 0.4.0, M3 R1; pathmsd: R2, not yet)
+GYRATE_KINDS = ("gyrate",)                   # cv_kind 9 with reference 0 and msd_whole 2 (module 0.4.1, M3+)
+HYD_KINDS = ("hydration",)                   # cv_kind 10 (module 0.5.0, A1)
 _LOADED = {}
 
 
@@ -134,28 +145,206 @@ def _ss_entries(cfg: dict, c, use_pbc: bool) -> None:
         cfg["ss_seg_atoms"] += [int(a) for a in seg]
 
 
-def _cv_entries(cfg: dict, names, byname, use_pbc: bool) -> None:
-    """Append the module's cv_* entries for the CVs `names` (M1 kinds with single-atom points; M3 pair sums)."""
+def _msd_entries(cfg: dict, c, use_pbc: bool) -> None:
+    """Append a PLUMED RMSD CV (cv_kind 9, module 0.4.0, M3 R1; contract §1.2, docs/design_molink_leg.md §3.1): the
+    atoms in chaining order, the raw reference and weights (the module normalises the weights and centres the reference
+    with the align weights, as MSDBlock), type, squared; chaining iff the CV uses PBC and has > 1 atom (as CVSet)."""
+    p = c.parameters
+    ci = len(cfg["cv_kind"])
+    pbc = 1 if (use_pbc and c.pbc) else 0
+    cfg["cv_kind"].append(9)
+    cfg["cv_atoms"] += [-1, -1, -1, -1]
+    cfg["cv_pbc"].append(pbc)
+    for k in ("msd_cv", "msd_optimal", "msd_squared", "msd_whole", "msd_n", "msd_atoms", "msd_ref", "msd_align",
+              "msd_displace"):
+        cfg.setdefault(k, [])
+    atoms = [int(a) for a in c.atoms]
+    cfg["msd_cv"].append(ci)
+    cfg["msd_optimal"].append(1 if p["type"] == "optimal" else 0)
+    cfg["msd_squared"].append(1 if p["squared"] else 0)
+    cfg["msd_whole"].append(1 if (pbc and len(atoms) > 1) else 0)
+    cfg["msd_n"].append(len(atoms))
+    cfg["msd_atoms"] += atoms
+    cfg["msd_ref"] += [float(v) for v in np.asarray(p["reference"], dtype=np.float64).reshape(-1)]
+    cfg["msd_align"] += [float(v) for v in p["align"]]
+    cfg["msd_displace"] += [float(v) for v in p["displace"]]
+
+
+def _gyrate_entries(cfg: dict, c, use_pbc: bool, masses) -> None:
+    """Append a PLUMED GYRATION TYPE=RADIUS CV (contract §1.3) as a kind-9 MSD entry (module 0.4.1): reference 0, SIMPLE,
+    not squared, align = displace = 1 (center geometric) or the atoms' masses (center mass), atoms made whole against
+    the first atom (msd_whole 2, the group rule the TorchForce leg uses) iff the CV uses PBC and has > 1 atom.
+    MSD = sum w~_i |x_i - c|^2 = Rg^2 and the value is its square root."""
+    p = c.parameters
+    atoms = [int(a) for a in c.atoms]
+    if p.get("center", "geometric") == "geometric":
+        w = [1.0] * len(atoms)
+    else:
+        if masses is None:
+            raise ValueError(f"force_backend molink: gyrate {c.name} with center mass needs the System's masses")
+        w = [float(masses[a]) for a in atoms]
+    ci = len(cfg["cv_kind"])
+    pbc = 1 if (use_pbc and c.pbc) else 0
+    cfg["cv_kind"].append(9)
+    cfg["cv_atoms"] += [-1, -1, -1, -1]
+    cfg["cv_pbc"].append(pbc)
+    for k in ("msd_cv", "msd_optimal", "msd_squared", "msd_whole", "msd_n", "msd_atoms", "msd_ref", "msd_align",
+              "msd_displace"):
+        cfg.setdefault(k, [])
+    cfg["msd_cv"].append(ci)
+    cfg["msd_optimal"].append(0)
+    cfg["msd_squared"].append(0)
+    cfg["msd_whole"].append(2 if (pbc and len(atoms) > 1) else 0)
+    cfg["msd_n"].append(len(atoms))
+    cfg["msd_atoms"] += atoms
+    cfg["msd_ref"] += [0.0] * (3 * len(atoms))
+    cfg["msd_align"] += w
+    cfg["msd_displace"] += w
+
+
+def _hyd_entries(cfg: dict, c, use_pbc: bool) -> None:
+    """Append a hydration CV (cv_kind 10, module 0.5.0, A1; contract §1.4): the resolved solvent and solute atoms (in
+    the order given; the module checks they are disjoint), r_on / r_off; pair vectors minimum-imaged iff the CV uses PBC
+    (as HydrationBlock)."""
+    p = c.parameters
+    solvent, solute = ([int(a) for a in g] for g in c.atoms)
+    ci = len(cfg["cv_kind"])
+    cfg["cv_kind"].append(10)
+    cfg["cv_atoms"] += [-1, -1, -1, -1]
+    cfg["cv_pbc"].append(1 if (use_pbc and c.pbc) else 0)
+    for k in ("hyd_cv", "hyd_r_on", "hyd_r_off", "hyd_nw", "hyd_nl", "hyd_solvent", "hyd_solute"):
+        cfg.setdefault(k, [])
+    cfg["hyd_cv"].append(ci)
+    cfg["hyd_r_on"].append(float(p["r_on"]))
+    cfg["hyd_r_off"].append(float(p["r_off"]))
+    cfg["hyd_nw"].append(len(solvent))
+    cfg["hyd_nl"].append(len(solute))
+    cfg["hyd_solvent"] += solvent
+    cfg["hyd_solute"] += solute
+
+
+def _pad_grp(cfg: dict, n_cv: int) -> None:
+    """Keep cv_grp (4 per CV, -1 = atom) aligned with the CVs, if any group is used (module 0.6.0)."""
+    if "cv_grp" in cfg:
+        cfg["cv_grp"] += [-1] * (4 * n_cv - len(cfg["cv_grp"]))
+
+
+def finish_config(cfg: dict) -> dict:
+    """Pad cv_grp to every CV of the finished configuration (CVs appended after the groups use atoms only) and drop
+    the assembler's bookkeeping key."""
+    _pad_grp(cfg, len(cfg["cv_kind"]))
+    cfg.pop("_grp_keys", None)
+    return cfg
+
+
+def _group_index(cfg: dict, group, center: str, whole: bool, masses, name: str) -> int:
+    """Index of the group point (atoms, center, whole) in cfg's grp_* lists, added if new (module 0.6.0; as CVSet's
+    point_id: COM with the System's masses, or the geometric centre; unwrapped against the first atom if whole)."""
+    for k in ("grp_n", "grp_whole", "grp_atoms", "grp_w"):
+        cfg.setdefault(k, [])
+    if center == "geometric":
+        w = [1.0] * len(group)
+    else:
+        if masses is None:
+            raise ValueError(f"force_backend molink: CV {name}: a COM point needs the System's masses")
+        w = [float(masses[a]) for a in group]
+        if sum(w) <= 0:
+            raise ValueError(f"group {group}: total mass is zero")
+    key = (tuple(int(a) for a in group), tuple(w), int(whole))
+    keys = cfg.setdefault("_grp_keys", [])
+    if key in keys:
+        return keys.index(key)
+    keys.append(key)
+    if "cv_grp" not in cfg:
+        cfg["cv_grp"] = []
+    cfg["grp_n"].append(len(group))
+    cfg["grp_whole"].append(int(whole))
+    cfg["grp_atoms"] += list(key[0])
+    cfg["grp_w"] += w
+    return len(keys) - 1
+
+
+def _combine_entries(cfg: dict, c, index: dict, byname) -> None:
+    """Append a COMBINE CV (cv_kind 11, module 0.6.0; contract §1): one row per argument (module CV index, coefficient,
+    offset, power, the argument's period for the wrap)."""
+    p = c.parameters
+    ci = len(cfg["cv_kind"])
+    cfg["cv_kind"].append(11)
+    cfg["cv_atoms"] += [-1, -1, -1, -1]
+    cfg["cv_pbc"].append(0)
+    for k in ("comb_cv", "comb_arg", "comb_coef", "comb_off", "comb_pow", "comb_period"):
+        cfg.setdefault(k, [])
+    for a, co, of, pw in zip(p["args"], p["coefficients"], p["offsets"], p["powers"]):
+        cfg["comb_cv"].append(ci)
+        cfg["comb_arg"].append(index[a])
+        cfg["comb_coef"].append(float(co))
+        cfg["comb_off"].append(float(of))
+        cfg["comb_pow"].append(float(pw))
+        cfg["comb_period"].append(float(byname[a].period))
+
+
+def _cv_entries(cfg: dict, names, byname, use_pbc: bool, masses=None) -> None:
+    """Append the module's cv_* entries for the CVs `names` (in this order, so their module indices are
+    len(cfg["cv_kind"]) + 0, 1, ... at the call), then the arguments of combine CVs that are not in `names`. Call
+    finish_config before handing the configuration to the module."""
+    names = list(names)
+    base = len(cfg["cv_kind"])
+    extra = []
     for name in names:
         c = byname[name]
+        if c.kind == "combine":
+            extra += [a for a in c.parameters["args"] if a not in names and a not in extra]
+    order = names + extra
+    index = {n: base + i for i, n in enumerate(order)}
+    for name in order:
+        c = byname[name]
+        _pad_grp(cfg, len(cfg["cv_kind"]))
+        if c.kind == "combine":
+            _combine_entries(cfg, c, index, byname)
+            continue
         if c.kind in PAIR_KINDS:
             _pair_entries(cfg, c, use_pbc)
             continue
         if c.kind in SS_KINDS:
             _ss_entries(cfg, c, use_pbc)
             continue
+        if c.kind in MSD_KINDS:
+            _msd_entries(cfg, c, use_pbc)
+            continue
+        if c.kind in GYRATE_KINDS:
+            _gyrate_entries(cfg, c, use_pbc, masses)
+            continue
+        if c.kind in HYD_KINDS:
+            _hyd_entries(cfg, c, use_pbc)
+            continue
         if c.kind not in NEED:
             raise ValueError(f"force_backend molink: CV {name} of kind {c.kind!r} has no MOLINK module yet "
-                             f"(M1: {sorted(NEED)}; M3: {list(PAIR_KINDS) + list(SS_KINDS)}; docs/design_molink_leg.md)")
-        if any(isinstance(a, tuple) for a in c.atoms) or len(c.atoms) != NEED[c.kind]:
-            raise ValueError(f"force_backend molink: CV {name}: points must be single atoms in M1 (groups: M1b)")
+                             f"(M1: {sorted(NEED)}; M3: {list(PAIR_KINDS) + list(SS_KINDS) + list(MSD_KINDS) + list(GYRATE_KINDS)}; "
+                             f"A1: {list(HYD_KINDS)}; "
+                             "docs/design_molink_leg.md)")
+        if len(c.atoms) != NEED[c.kind]:
+            raise ValueError(f"force_backend molink: CV {name} of kind {c.kind}: expected {NEED[c.kind]} points")
         kind = POSITION[c.parameters["component"]] if c.kind == "position" else CV_KINDS[c.kind]
+        pbc = 1 if (use_pbc and c.pbc) else 0
+        center = c.parameters.get("center", "mass")
         cfg["cv_kind"].append(kind)
-        cfg["cv_atoms"] += [int(a) for a in c.atoms] + [-1] * (4 - len(c.atoms))
-        cfg["cv_pbc"].append(1 if (use_pbc and c.pbc) else 0)
+        slots_a, slots_g = [], []
+        for e in c.atoms:
+            group = e if isinstance(e, tuple) else (e,)
+            if len(group) == 1:
+                slots_a.append(int(group[0]))
+                slots_g.append(-1)
+            else:
+                slots_a.append(-1)
+                slots_g.append(_group_index(cfg, group, center, bool(pbc), masses, name))
+        cfg["cv_atoms"] += slots_a + [-1] * (4 - len(slots_a))
+        if "cv_grp" in cfg:                                       # some group exists (this CV's or an earlier one)
+            _pad_grp(cfg, len(cfg["cv_kind"]) - 1)
+            cfg["cv_grp"] += slots_g + [-1] * (4 - len(slots_g))
+        cfg["cv_pbc"].append(pbc)
 
 
-def geom_bias_config(cvs, biases, param_names, use_pbc: bool) -> dict:
+def geom_bias_config(cvs, biases, param_names, use_pbc: bool, masses=None) -> dict:
     """The setModuleConfig object of ost_geom_bias for the static biases (flat lists, see the .cu header)."""
     byname = {c.name: c for c in cvs}
     used = []
@@ -165,7 +354,8 @@ def geom_bias_config(cvs, biases, param_names, use_pbc: bool) -> dict:
                 used.append(cv)
     cfg = {k: [] for k in ("cv_kind", "cv_atoms", "cv_pbc", "term_cv", "term_kind", "term_exp", "term_eps",
                            "term_offset", "term_period", "term_kappa", "term_at")}
-    _cv_entries(cfg, used, byname, use_pbc)
+    _cv_entries(cfg, used, byname, use_pbc, masses)
+    finish_config(cfg)
     for b in biases:
         if b.kind not in TERM_KINDS:
             raise ValueError(f"force_backend molink: bias {b.name} of kind {b.kind!r} is not a static bias")
@@ -196,7 +386,7 @@ class PathAMolink(PathABias):
         self.module_config = None
         if not self.biases:
             return
-        self.module_config = geom_bias_config(self.cvs, self.biases, self.param_names, self.use_pbc)
+        self.module_config = geom_bias_config(self.cvs, self.biases, self.param_names, self.use_pbc, self.masses)
         f = molinkforce().MOLINKForce("abi.module")
         f.setModuleLibrary(module_library("ost_geom_bias"))
         f.setModuleConfig(json.dumps(self.module_config))
@@ -307,7 +497,8 @@ class PathBMolink(PathBMetaD):
             m = 8 * math.ulp(max(abs(gmin), abs(gmax)))
             lo_hi.append((max(float(lo), gmin + m), min(float(hi), gmax - m)))
         cfg = {k: [] for k in ("cv_kind", "cv_atoms", "cv_pbc")}
-        _cv_entries(cfg, self.cv_names, byname, pa.use_pbc)
+        _cv_entries(cfg, self.cv_names, byname, pa.use_pbc, pa.masses)
+        finish_config(cfg)
         cfg.update({"table_cv": list(range(len(self.cv_names))), "table_n": [int(n) for n in self.grid_shape],
                     "table_min": [float(p["grid_min"][i]) for i in range(len(self.cv_names))],
                     "table_max": [float(p["grid_max"][i]) for i in range(len(self.cv_names))],
@@ -369,8 +560,9 @@ class PathBEABFMolink(PathBEABF):
         cfg = {k: [] for k in ("cv_kind", "cv_atoms", "cv_pbc", "term_cv", "term_kind", "term_exp", "term_eps",
                                "term_offset", "term_period", "term_kappa", "term_at", "spring_a", "spring_b",
                                "spring_kappa", "spring_period")}
-        _cv_entries(cfg, cv_names, byname, pa.use_pbc)          # CVs 0 .. nd-1: xi
-        for pr in pairs:                                          # CVs nd .. 2 nd - 1: lambda
+        _cv_entries(cfg, cv_names, byname, pa.use_pbc, pa.masses)          # CVs 0 .. nd-1: xi (then combine args)
+        lam0 = len(cfg["cv_kind"])                                # CVs lam0 .. lam0 + nd - 1: lambda
+        for pr in pairs:
             cfg["cv_kind"].append(6)
             cfg["cv_atoms"] += [int(pr[0]), int(pr[1]), -1, -1]
             cfg["cv_pbc"].append(0)
@@ -379,7 +571,7 @@ class PathBEABFMolink(PathBEABF):
         for i in range(nd):
             globals_.append((f"{self.name}_mlk_kappa_{i}", float(kappas[i])))
             cfg["spring_a"].append(i)
-            cfg["spring_b"].append(nd + i)
+            cfg["spring_b"].append(lam0 + i)
             cfg["spring_kappa"].append(len(globals_) - 1)
             cfg["spring_period"].append(period)
         for wk, kind in (("lambda_lower_wall", 2), ("lambda_upper_wall", 1)):
@@ -392,7 +584,7 @@ class PathBEABFMolink(PathBEABF):
                     continue
                 globals_ += [(f"{self.name}_mlk_{wk}_kappa_{i}", float(wi["kappa"])),
                              (f"{self.name}_mlk_{wk}_at_{i}", float(wi["at"]))]
-                cfg["term_cv"].append(nd + i)
+                cfg["term_cv"].append(lam0 + i)
                 cfg["term_kind"].append(kind)
                 cfg["term_exp"].append(2.0)
                 cfg["term_eps"].append(1.0)
@@ -407,7 +599,8 @@ class PathBEABFMolink(PathBEABF):
             else:
                 m = 8 * math.ulp(max(abs(lo), abs(hi)))
                 lo_hi.append((lo + m, hi - m))
-        cfg.update({"table_cv": [nd + i for i in range(nd)], "table_n": [int(n) for n in shape],
+        finish_config(cfg)
+        cfg.update({"table_cv": [lam0 + i for i in range(nd)], "table_n": [int(n) for n in shape],
                     "table_min": [float(l[0]) for l in lims], "table_max": [float(l[1]) for l in lims],
                     "table_periodic": [1 if self.periodic else 0], "table_lo": [l[0] for l in lo_hi],
                     "table_hi": [l[1] for l in lo_hi]})

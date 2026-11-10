@@ -141,17 +141,17 @@ def test_set_parameter_next_evaluation():
 
 
 def test_refusals():
+    """A kind without a module is refused by name, never computed by TorchForce (gyrate until 0.4.1, hydration until
+    0.5.0, combine and group points until 0.6.0; pathmsd is still without one)."""
+    from om_sampling.cv.path import path_cv
     from om_sampling.runtime.molink_force import PathAMolink
-    from om_sampling.spec import config_from_dict
-    s = _system(False)
-    cfg = config_from_dict({"cvs": [{"name": "g", "kind": "gyrate", "atoms": [0, 1, 2]}],
-                            "biases": [{"name": "h", "kind": "harmonic", "cvs": ["g"], "kappa": [1.0], "at": [0.5]}]})
-    with pytest.raises(ValueError, match="kind 'gyrate' has no MOLINK module"):
-        PathAMolink(cfg.cvs, cfg.biases, s, None, readout_device="cpu")
-    cfg = config_from_dict({"cvs": [{"name": "d", "kind": "distance", "atoms": [[0, 1], 2]}],
-                            "biases": [{"name": "h", "kind": "harmonic", "cvs": ["d"], "kappa": [1.0], "at": [0.5]}]})
-    with pytest.raises(ValueError, match="single atoms"):
-        PathAMolink(cfg.cvs, cfg.biases, _system(False), None, readout_device="cpu")
+    from om_sampling.spec import BiasSpec
+    rng = np.random.default_rng(3)
+    frames = [rng.normal(0, 0.3, (3, 3)).tolist() for _ in range(3)]
+    cvs = list(path_cv("p", [0, 1, 2], lam=50.0, frames=frames, pbc=False))
+    biases = [BiasSpec("h", "harmonic", ("ps",), {"kappa": [10.0], "at": [2.0]})]
+    with pytest.raises(ValueError, match="kind 'pathmsd' has no MOLINK module"):
+        PathAMolink(cvs, biases, _system(False), None, readout_device="cpu")
 
 
 def test_runner_resume_bitwise():
