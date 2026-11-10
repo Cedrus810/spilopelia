@@ -33,3 +33,16 @@ __pycache__/
 
 # local build artifacts (src/om_sampling/backends/molink/build.sh output)
 /build/
+
+# 2026-11-11: plugin builds, profiler artifacts and run binaries
+/experiments/**/*.so
+/experiments/**/*.out
+/experiments/**/*.console
+/experiments/**/*.pstats
+/experiments/**/*.nsys-rep
+/experiments/**/*.npz
+/experiments/**/*.dat
+/experiments/**/*.before*
+/experiments/**/build*/
+/experiments/**/plugins_*/
+/experiments/**/*.o[0-9]*
