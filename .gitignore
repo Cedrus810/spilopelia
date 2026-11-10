@@ -46,3 +46,16 @@ __pycache__/
 /experiments/**/build*/
 /experiments/**/plugins_*/
 /experiments/**/*.o[0-9]*
+/experiments/**/*.sqlite
+/experiments/**/*.dcd
+/experiments/**/pids*.txt
+/experiments/**/plumed_portable/
+/experiments/**/openmm-plumed-master*
+/experiments/**/src_before/
+/experiments/**/*.pdb
+/experiments/**/*.xml.bz2
+/experiments/**/env.txt
+/experiments/**/breakdown.txt
+/experiments/**/*_kern.csv
+/experiments/**/*.py.[0-9]*
+/experiments/**/*.cu.[0-9]*
