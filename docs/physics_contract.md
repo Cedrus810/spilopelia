@@ -482,6 +482,24 @@ bias: the Sidecar's hills.
   (no atomics), so a call is bitwise reproducible (`experiments/2026-11-07_molink_coordination/RESULTS.md`).
   Also alpharmsd / antibetarmsd with `type: drmsd` (§1.3, same segments / reference / switch / bond length / strand
   translation and strands cutoff as the TorchForce leg); `optimal` / `simple` are refused on the MOLINK leg.
+  M3 R1 (module 0.4.0, 2026-11-08; `docs/design_molink_leg.md` §3.1): `rmsd` (§1.2, optimal / simple, squared, align /
+  displace weights, chaining iff pbc and > 1 atom, as the TorchForce leg); the 4x4 eigenproblem by cyclic Jacobi in
+  double in the module (at most 10 sweeps, stops at an exactly zero off-diagonal); w' != w uses PLUMED's first-order
+  perturbation as MSDBlock. Fixed-order reductions, no atomics: bitwise reproducible
+  (`experiments/2026-11-08_molink_rmsd/RESULTS.md`). `pathmsd` is refused on the MOLINK leg (R2).
+  gyrate (module 0.4.1, 2026-11-08): §1.3 RADIUS as a kind-9 MSD entry with reference 0, SIMPLE, weights 1 / masses,
+  atoms unwrapped against the first atom (`msd_whole` 2, the §1 group rule, as the TorchForce leg).
+  hydration (module 0.5.0, 2026-11-10; A1 of `docs/design_molink_leg.md` §3.2): §1.4 as cv_kind 10, every solvent x solute
+  pair on every call (no neighbour list), pair vectors minimum-imaged iff the CV uses PBC. The product is exact (warp
+  prefix / suffix products, no log / exp, no floor), so a saturated solvent atom (some q = 0) has an exactly zero gradient;
+  the TorchForce leg's exp(sum log max(q, 1e-30)) differs by < ~1e-19 per solvent atom. At most 256 solute atoms per CV
+  (create error beyond). Fixed-order reductions, no atomics: bitwise reproducible
+  (`experiments/2026-11-10_molink_hydration/RESULTS.md`).
+  Group points and combine (module 0.6.0, 2026-11-10; A2): points of distance / angle / torsion / position may be groups
+  (§1 group point and PBC rules: COM by default, CENTER with `center: geometric`, atoms unwrapped against the first atom
+  when the CV uses PBC); combine (§1) over any non-combine CV of the module, periodic arguments wrapped; arguments no
+  bias uses are added to the module. At most 128 group points per module. Fixed-order reductions and gathers, no atomics
+  (`experiments/2026-11-10_molink_a2_groups/RESULTS.md`).
 - Identity: with molink the identity's platform section records `force_backend: molink`; TorchForce runs' identity is
   unchanged. Changing the backend on a resume refuses like a platform change (allow_platform_change=True overrides).
 - Evidence (`experiments/2026-11-05_molink_m1/RESULTS.md`): energy / forces vs TorchForce double within 3x TorchForce's

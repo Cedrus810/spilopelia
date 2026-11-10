@@ -46,6 +46,7 @@
   - 用户原话：2026-11-05 "根据当前结果 我认为 MOLINKForce 已经开始大搞特搞起来了 同意吗"；2026-11-05 "你可以转起来。。。。明确 MOLINK 做起来 多个方法 都做起来"。之前（2026-11-02）是 "我们先做 试验。。。 当然 可以这么加。。。"，当时 §13 没改。
   - 依据：同卡、同一次运行、openmm-ES 自己的脚本（`experiments/2026-11-04_molink_vs_torch_5090/RESULTS.md`）：RTX 5090、DHFR mixed，φ/ψ umbrella 每步额外开销 MOLINKForce +0.0035 ms，TorchForce 路径 A +0.246 ms，openmm-plumed +0.15–0.17 ms，原生 CustomCVForce +0.017 ms。只测了 φ/ψ。
   - 因此 §13 那条"不为最简单的几何 CV 自研一套 CUDA OpenMM 插件"作废；§7 加了 MOLINK 这条腿的说明。怎么做见 `docs/design_molink_leg.md`。TorchForce 这条腿保留，ML-CV（TorchScript 导出的模型）仍走它。
+- **MOLINK 腿往大做（用户 2026-11-10："我 觉得 不是不可以 我们往大做一做"）**：路线图 `spilopelia_GPU_CV_Atlas_2026-11-10.md`（194 个 CV 候选、12 个 GPU 原语），采用方式和顺序见 `docs/design_molink_leg.md` §3.2。本设计稿和 contract 不变；§13 的"不复制 PLUMED 所有的 action"仍然成立：Atlas 是候选库，每项开工前单独写方案。
 
 ### 0.2 相对 v0.1 的修订（沿用 v0.2）
 
