@@ -31,6 +31,7 @@ t = clamp((r² − r_on²)/(r_off² − r_on²), 0, 1)，1 − S = t³(10 − 15
 - 每次调用计算全部 W × L 对（HSP90-25：16,549 × 25 = 4.1e5），形状固定，没有邻居表（与 §1.1 相同的取舍）。
 - 选原子只接受索引列表（现有语法没有"所有水氧"这类选择）；配置由调用方从 Topology 生成索引。
 - 没有 PLUMED 对应物，没有 `plumed driver` 对照；没有原生 `native_mirror` 实现。
+- MOLINK 腿（2026-11-10，模块 0.5.0，cv_kind 10）：同一定义，乘积精确（warp 前缀积 / 后缀积，不用 log、不设下限），每个 CV 溶质 ≤ 256；contract §7，`experiments/2026-11-10_molink_hydration/RESULTS.md`。
 
 ## 未确认（Claude 推断）
 
