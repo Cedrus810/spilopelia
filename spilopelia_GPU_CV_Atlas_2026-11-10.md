@@ -1,18 +1,28 @@
 # Spilopelia GPU-Native CV Algorithm Atlas
 
-> **版本** v0.1 · 2026-11-10 · 技术路线 / 算法候选，不是已实现功能清单。  
+> **版本** v0.2 · 2026-11-13 整理（文件名保留原创建日期）· 技术路线 / 算法候选；现状见 §0，近期顺序见 §7。
 > **目标** 设计覆盖 ~194 类 CV、descriptor、复合算子的大规模 GPU-native enhanced-sampling 算法库。  
 > **原则** 不把 PLUMED Action 名称当 CUDA kernel 边界；先设计可复用的数学 primitive，再编译成 device-resident value / VJP / bias / force pipeline。
 
 ## 0. 核查基础：哪些东西已经做了
 
-针对 `Cedrus810/spilopelia` 的 `main`（检查 README、`src/om_sampling/spec/cv.py`、`backends/torch/`、`backends/molink/ost_geom_bias.cu`、`runtime/molink_force.py`、2026-11-07 实验记录）：
+2026-11-13 按本地工作区源码、原始计时 JSON 和验收日志核对；最新实现与实验到 2026-11-11。设计基准仍为 `OpenMM_ES_Plan_v0.3.md`，数学与时序以 `docs/physics_contract.md` 为准。实现状态入口是 [STATUS](docs/STATUS.md)，接手入口是 [最新交接](docs/HANDOVER_2026-11-13.md)。
 
-- **已有 native MOLINK ABI**：distance / angle / torsion / point-position、静态 harmonic/walls、1–3D table、eABF spring、coordination/contacts、`ALPHARMSD`/`ANTIBETARMSD` 的 `drmsd`。最近的 pair + secondary 实现是 `ost_geom_bias.cu` 0.3.0。
-- **TorchForce 有而 native 尚无**：weighted `RMSD`、`PATHMSD`、`GYRATION`、group COM/CENTER、`hydration`、secondary `optimal/simple`、`combine` 等。必须区分 Torch 侧存在和 native 已实现。
-- **已有重要性能证据**：RTX 5090 / DHFR 23,558 atoms：coordination 1e5 pairs 的 MOLINK 增量约 0.019 ms/step；4e5 pairs 约 0.063；α-DRMSD 约 0.049，antiparallel β-DRMSD（11,628 segments，有 cutoff）约 0.139；这些都是特定实验的 *overhead*，不是通用性能保证。重 CV 的 WT-MetaD 约 0.166 ms/step（含 segment 边界代价）。
-- **已有求和约束**：无原子力 atomic、固定归约顺序、严格 checkpoint replay；ABI 坐标当前是 float32，不能假装 double OpenMM 上也读到了原始 FP64 坐标。
-- **具体可见遗留**：`geomBiasKernel<<<1,1>>>`、`kMaxCV=64` / `kMaxUnique=256`、固定 pair list、hydration 全配对、RMSD Torch 的 repeated-squaring 和 Jacobi、无公共 GPU 邻域后端、未有共享前向+VJP CV graph 编译器。
+| 路线 | 当前状态 | 证据 |
+|---|---|---|
+| M1 / M2 / pair / secondary DRMSD | 原生几何、静态 bias、1–3D 表、eABF spring、coordination / contacts、alpha / antibeta DRMSD 已实现 | `experiments/2026-11-05_molink_m2/RESULTS.md`、`experiments/2026-11-07_molink_coordination/RESULTS.md` |
+| RMSD / gyrate | OPTIMAL / SIMPLE、不同 align / displace 权重、gyrate 已实现；RMSD 有 5090 计时，gyrate 单独计时待补 | `experiments/2026-11-08_molink_rmsd/RESULTS.md` |
+| A1 hydration | 原生精确乘积及 VJP 已实现；0.6.1 优化有同卡对照 | `experiments/2026-11-10_molink_hydration/RESULTS.md`、`experiments/2026-11-10_molink_perf/RESULTS.md` |
+| A2 groups / COMBINE | COM / CENTER、组点几何与非嵌套 COMBINE 已实现 | `experiments/2026-11-10_molink_a2_groups/RESULTS.md` |
+| A3 PATHMSD | s / z 共享帧 MSD，值／力、路径 B、恢复和 5090 计时已完成 | `experiments/2026-11-11_molink_pathmsd/RESULTS.md` |
+| A5 neighbour integration | MOLINK 已提供 OpenMM 邻居对接口；hydration 已接入，已测配置下与全部对逐位一致；默认关 | `experiments/2026-11-11_molink_neighbor_hydration/RESULTS.md` |
+| A4 / A6 / P2 / P3 | secondary OPTIMAL / SIMPLE、Q4/Q6 和后续族尚未实现 | §7 |
+
+- **当前模块**：`ost_geom_bias` 源码 0.8.0；采用新底座 `np-20261110T155946` 的 `tests/molink` 为 105 passed；默认旧底座为 97 passed、8 skipped（邻居表接口缺失）。这些是指定构建的已有测试结果，本次未重跑。
+- **性能分层**：WT-MetaD φ/ψ 与十万对 coordination 的循环吞吐分别为 1098、1041 ns/day（RTX 5090、DHFR，含本实现的 Sidecar / 换表 / 后台 checkpoint）；RMSD、PATHMSD、hydration 表中的增量是 CV／bias 额外开销。两种量分别使用。
+- **已有求和约束**：原子力按固定顺序 gather；邻居位图的整数 `atomicOr` 与顺序无关。已测确定性和恢复保持；不同 Context 的整条轨迹对照需匹配 `DeterministicForces`。ABI 坐标／力缓冲区是 float32，内部 double 计算不恢复输入精度。
+- **执行边界**：当前原生模块直接在 runtime stream 上发 kernel；尚无通用 CV graph 编译器，也未验证原生模块的 CUDA Graph replay。TorchForce 已开启 Graph 的结果与这些原生优化分开归因。
+- **邻域边界**：hydration 是首个消费者；现有接口不等于通用 CSR、所有 CV 共享扫描或 Q4/Q6 已完成。小组 L=25 时邻居表略慢，大组 L=256 时获益；API 配置接入和适用范围整理见 §7 的 E1。
 
 **术语**：`PL` 表示 PLUMED 2.10 文档里有同名/近名功能，`NEW` 是这里提出的自定义 CV；`OFF` 是主要作为离线诊断，不保证适合在线施加 bias。名称相似≠数值语义完全相同。`B`=平滑并可解析求导，`P`=分段可微/需处理不连续或简并，`D`=默认仅诊断。
 
@@ -105,7 +115,7 @@
 | 48. metal first-shell coordination | NEW/B | metal–donor candidate list + element-aware switch（G2,G3） |
 | 49. permutation-invariant Na+ site occupancy | NEW/B | smooth sum/capped per-ion occupancy, no argmin switch（G2,G9） |
 | 50. multi-ion occupancy distribution | NEW/B | soft assignment / elementary symmetric polynomials（G3,G9） |
-| 51. ligand pocket hydration count | NEW/B; Torch 已有 | neighbor prescreen + per-water product and derivative（G2,G3） |
+| 51. ligand pocket hydration count | NEW/B; Torch / native 已有 | per-water product / VJP；可选 MOLINK 邻居位图（G2,G3） |
 | 52. water residence proxy (instantaneous) | NEW/B | smooth pocket membership; *residence time* requires history（G2） |
 | 53. shell density / shell count | NEW/B | differentiable radial window + pair reduction（G2,G3） |
 | 54. RDF / binned RDF descriptors | NEW/B | Gaussian or compact B-spline radial soft bins（G2,G3） |
@@ -310,7 +320,7 @@
 
 ### 3.1 Native hydration：warp-per-water + prefix/suffix product
 
-现有 `backends/torch/hydration.py` 全量计算 `W×L`，HSP90 记录约 `W=16549, L=25`，约 413,725 个 pair。原定义：
+**现状**：全部对原生路径、窗口外梯度计算跳过、可选邻居位图已实现（§0）。下列球形预筛等仍是候选，不覆盖当前已采用的实现。现有 `backends/torch/hydration.py` 全量计算 `W×L`，HSP90 记录约 `W=16549, L=25`，约 413,725 个 pair。原定义：
 
 \[
 N_h=\sum_i\left(1-\prod_{j=1}^{L} q_{ij}\right),\qquad
@@ -353,6 +363,8 @@ edge_dN_dr2[i,j] = -(left[j]*right[j])*dq[j];
 
 ### 3.2 Exact neighbor-pair backend：不要让 sparse optimization 改 CV 定义
 
+**现状**：MOLINK 提供 OpenMM cutoff 邻居对超集，hydration 通过位图保留全部对版本的乘积与归约顺序，已测值／力逐位一致。openmm-ES 本轮没有自建 cell list；下列自建空间索引和 Verlet 方案留作后续候选。是否适用于新 CV 要单独核对 cutoff、PBC、对顺序、容量和恢复。
+
 对 compact-support 的 `S(r)` 可用 `r_off` 精确剪枝。建议分三条路径：
 
 1. **Small `L` / few candidates**：先计算溶质的 periodic bounding sphere；水到中心距离的下界排除无效水，随后 water-warp 精确计算所有 25 个配体原子，免去 cell list 的建表成本。利用 periodic metric 的三角不等式；所有溶质原子和中心必须以相同的成像约定计算 `R`。
@@ -362,6 +374,8 @@ edge_dN_dr2[i,j] = -(left[j]*right[j])*dq[j];
 **不能做的“优化”**：coordination 目前没有有限 cutoff 时，把远距离 rational-switch 项全裁掉。即使每项很小，总和也可能不是小数值，特别是 4e5 个 pair。可以提出截断误差上界并作为 **另一个近似 CV** 开关，但不得冒充等价结果。
 
 ### 3.3 Native RMSD family：把一项修复变成三个 CV 引擎
+
+**现状**：RMSD、gyrate、PATHMSD 已实现；secondary OPTIMAL / SIMPLE 是下一个消费者。当前 native 求解器为融合在 MSD kernel 内的 double cyclic Jacobi，最多 10 轮、非对角项全零时早停；等权／非等权共用。QCP 和其他布局是候选，未采用。实现细节以 `docs/design_molink_leg.md` §3.1 和源码为准。
 
 - **common covariance**：一次遍历坐标得到 alignment weighted center、3×3 covariance、二阶矩；reference 的中心、norm 预处理常驻 GPU。
 - **same normalized align/displace weights**：4×4 quaternion matrix 上求最优 eigenvalue/eigenvector。只需值可走 QCP 特征值快速路径，需求力则从 quaternion 获得旋转矩阵并使用驻值原理；注意 `RMSD=0` 的非光滑归一化，优先允许 squared MSD。
@@ -490,6 +504,16 @@ execution:
 
 此例是**提案格式**，不是仓库已支持的 `CVSpec` YAML；`[water_O_index_list]` 是占位符。现有 runtime/api 语义保持不变，新增后端分支需显式校验，不能静默 fallback 到 TorchForce。
 
+### 5.4 执行图与动态状态：独立于 CV 数量的路线
+
+这里分别管理 CV 数学依赖图、MOLINK 任务／缓冲区依赖、CUDA 可执行 Graph。当前已有 COMBINE 链式回力、部分共享条目和固定地址 scratch；统一 IR 编译器与原生 Graph replay 仍属设计。
+
+新增路线的对象是当前模块的重复工作：先找共享 pair / reference / group 条目的实际重复，再决定是否抽象或融合；不预先新建通用编译框架。Graph 捕获范围先限于力模块，只有时间线支持时才扩大。
+
+若试验 CUDA Graph，需要同时验证：新坐标和 box、按值 global 参数、表值及地址变化、邻居重建／原子重排、restart 后的缓冲区重建。11-03 的独立模块实验已观察到捕获后的按值 globals 保留旧值，不能只测固定输入 replay。Graph on/off 与 fusion 前后分别消融，计入 capture、update、重捕获和完整 Job 成本，保持 D1 / strict 的原有生效时序。
+
+验收模板与性能采用条件见 `docs/PAPER_POSITIONING_2026-11-06.md`；Graph 收益不作为当前已实现功能的发布前提。
+
 ## 6. GPU 精度、可微性、状态的验收矩阵
 
 ### 6.1 数值规则（所有 CV 一视同仁）
@@ -518,7 +542,7 @@ execution:
 | graph | N=32/128/1k/10k nodes, gap wide/narrow | eig iterations、gap、gradient reliability |
 | SAXS | Q=4/16/64, atom coarse-grain 100/1k/10k | approximate-vs-direct accuracy and walltime |
 
-建议同时测 RTX 5090 / 2080 Ti / H200（视实际可用性），但每张卡都要记录 `compute capability`、precision、CUDA toolkit、驱动、编译 PTX/SASS、GPU occupancy；**不同卡的绝对数字不能直接用来评价算法改动**。`ns/day` 只在固定 MD integrator、同一 System、同一温控/步长下比较。必要时分别报告 *raw kernel*, *CV+gradient*, *CV+bias* 和 *full MD wallclock*。
+当前项目性能验收使用已授权的 4090 / 5090；2080 Ti 用于正确性和瓶颈定位，H200 留作可选扩展，不纳入近期必做。每张卡记录 `compute capability`、precision、CUDA toolkit、驱动、编译 PTX/SASS、GPU occupancy；**不同卡的绝对数字不能直接用来评价算法改动**。`ns/day` 在固定 MD integrator、同一 System、同一温控/步长下比较。分别报告 *raw kernel*、*CV+gradient*、CV／bias 增量、积分循环和 *full Job wallclock*。本路线不授权占卡。
 
 ### 6.3 性能判断：优先减少 work 和 kernel launch，再动精度
 
@@ -541,7 +565,31 @@ execution:
 | P3-b | SAXS/FRET/NOE/RDC | G8,G1 | 实验约束类 CV | ensemble/instantaneous 意义分离 |
 | P3-c | SOAP/ACE + frozen ML CV | G7,G11 | 能构建下一代 CV 特征库 | gradient 、模型域外检测 |
 
-**建议第一个微型交付组合**：`COM/GYRATION` + `Native Hydration` + `RMSD equal-weight`。覆盖 G0、G1、G2、G3、G4 五个原语，且有现成 Torch/reference baseline。接着 `PATHMSD` / `secondary optimal` 不再是从零开始。
+上表保留族间长期优先级；2026-11-13 的近期状态和顺序如下。首批 COM/GYRATION、hydration、RMSD（含非等权）和 PATHMSD 已落地，A5 已有 hydration 接入。
+
+```mermaid
+flowchart TD
+    Current["0.8.0：几何 / 组点 / pair / DRMSD / RMSD / hydration / PATHMSD"]
+    Current --> A4["下一项 A4：secondary OPTIMAL / SIMPLE"]
+    Neighbor["A5：MOLINK 邻居对 + hydration 消费者已完成"]
+    Neighbor --> A6["候选 A6：Q4/Q6；角向 VJP 与归一化待验证"]
+    A4 --> Later["后续按需求选 PIV / eRMSD / SPRINT / fields / ML"]
+    A6 --> Later
+    Current --> E1["并行收尾 E1：统一入口 / 证据 / 版本"]
+    Current --> E2["条件优化 E2：共享计算 / 原生 CUDA Graph"]
+```
+
+| 路线 | 近期任务 | 完成依据／范围 |
+|---|---|---|
+| A4 | 接续已有 MSD 原语，补 secondary OPTIMAL / SIMPLE | 新 CV 值、VJP、E/F、PBC、恢复、代表性同卡计时；当前未开工 |
+| A6 | Q4/Q6，先冻结所选版本的邻居权重、归一化、零邻居与 LOCAL 定义 | A5 的接口可用；需验证角向导数和消费者对接口的适用性，不能沿用 hydration 验收代替 |
+| E1 | 汇总当前证据、固定模块与底座版本；搭论文框架并确定应用选题 | 11-13 用户授权框架，明确应用体系尚未决定；入口 `paper/manuscript.md`，本轮不安排应用计算 |
+| E1 接口缺口 | 设计并补齐 `api.Job` 对邻居模式的显式配置，或文档明确现有底层调用方式 | 当前只在 `PathAMolink` / `PathBMolink` 提供 `hydration_neighbor_list`；默认关，普通 `run:` 尚未暴露。未实施自动选择 |
+| E1 覆盖缺口 | RMSD/PATHMSD 的独立 driver 力对照、组点／gyrate 计时和受影响的 runner 组合 | 使用现有 PLUMED 构建；缺 action 时不重编。按具体交付范围选检查，避免重复全量验收 |
+| E2 | 先定位 RMSD OPTIMAL 的额外成本、邻居转换固定成本，再决定共享计算／Graph 实验 | 同一实现消融，按 §5.4 处理动态状态；没有瓶颈和收益证据时不扩展实现 |
+| P2 / P3 | 保留排序、谱、核酸、场、实验量和 ML 等长期族 | 由具体科学需求、接口可用性和验收成本选择；不把 194 项当近期全实现指标 |
+
+本次整理只更新文档。A4 / A6 / E1 接口 / E2 的代码与计算依然按现有项目授权执行。
 
 ## 8. 具体复用矩阵：一次邻域扫描能喂多少 CV
 
@@ -588,9 +636,9 @@ execution:
 ## 10. 明确的结论
 
 - **194 个 CV/descriptor，不等于 194 个 CUDA 实现**。优先做 12 个可组合的 GPU primitive 和一个确定性 VJP/gather 后端，才有规模效应。
-- **第一个值得换算法的 CV 是 hydration**：warp product prefix/suffix 是自然映射，可以保留饱和乘积的真实解析梯度，并脱离 Torch 的 log-product workaround。
-- **第二个是 RMSD general**：若仅做 same-weight QCP，会在不同 alignment/displacement weights、PATH 和 secondary optimal 上留下物理语义缺口。
-- **第三个是邻居基础设施**：它决定 Q6、SOAP、Hbond graph、ion occupancy、pore hydration、contacts 能否共享同一条计算路径。
+- **hydration、general-weight RMSD 与 PATHMSD 已落地**：已有数值／力、恢复和目标卡性能证据；下一步复用现有原语补齐 secondary OPTIMAL / SIMPLE。
+- **邻居基础设施已到首个消费者**：MOLINK 提供对表，hydration 已验证；Q6、SOAP、Hbond graph 等新消费者继续各自验证。
+- **新增执行与交付路线**：共同中间量、动态参数／表的 Graph 复用、统一入口和版本化证据，与 CV 扩展分开验收。
 - **PIV、SPRINT、ML-CV 是第二波算法壁垒**：分别代表排序类、谱类、神经网络类 GPU CV；但 PIV ties、SPRINT eigengap、ML model forces 都需要强验证。
 - **不要把离线描述符硬包装成 biased CV**：严格 Voronoi、hard largest cluster、hard nearest、discrete topology 标签未必有可用梯度；可分别提供只读 `diagnostic` 和 *明确改了定义* 的 smooth surrogate。
 

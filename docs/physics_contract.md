@@ -4,7 +4,7 @@ This file fixes the semantics that every runtime and backend must reproduce. Eac
 
 | § | Content | Phase |
 |---|---|---|
-| 1 | CV conventions | 1 |
+| 1 | CV conventions (§1.5 Steinhardt q4 / q6, A6) | 1 |
 | 2 | Static bias conventions | 1 |
 | 3 | Parameter versions, commit timing, segment grid, restart, CV readout | 1 |
 | 4 | Sidecar timing: update boundaries, strict / async, failures | 2 |
@@ -24,7 +24,7 @@ The message-level rules are in `docs/protocol.md`; the decisions D1–D3 are in 
 | torsion | (−π, π] rad, periodic, PLUMED TORSION sign convention | G0 (1.2e-11 rad), Phase 1 (5.1e-13) |
 | combine | Σ cᵢ·diff(xᵢ, pᵢ)^nᵢ; diff wraps periodic arguments; output non-periodic; arguments must be geometric CVs (no nesting) | PLUMED COMBINE `PERIODIC=NO` |
 | group point | mass-weighted center (COM) by default, or geometric center (`center: geometric`, = CENTER) | PLUMED COM / CENTER with `--mc` masses |
-| PBC (`pbc: true`, the default) | minimum image for vectors between points. Group atoms are unwrapped relative to the group's first atom; PLUMED chains consecutive atoms instead. The two agree when the group spans less than half a box | image-invariance test; PLUMED. Ignored for non-periodic Systems |
+| PBC (`pbc: true`, the default) | minimum image for vectors between points. **Group atoms are made whole by PLUMED's chaining in the given order**, X_i = X_{i-1} + mic(x_i − x_{i-1}) (user decision 2026-11-15 "A"); correct whenever consecutive atoms of the group are less than half a box apart (list atoms in molecule order). Until 2026-11-15 the atoms were unwrapped relative to the group's first atom, which silently broke a molecule whose atoms lie more than half a box from the first atom (DHFR whole-protein gyrate / 600-atom COM distance vs PLUMED, `experiments/2026-11-14_molink_group_timing/RESULTS.md`) | image-invariance test; chain wider than half a box (`tests/torch_backend/test_cvset.py`, `tests/molink/test_molink_gyrate.py`); PLUMED. Ignored for non-periodic Systems |
 
 **Why cross-molecule CVs need the minimum image:** the CUDA platform passes TorchForce coordinates that have been wrapped back into the box per molecule. See smoke 4 (`experiments/2026-10-15_ala2_smoke`).
 
@@ -82,7 +82,7 @@ OpenMM 8.5.2, CPU float64.
 
 `gyrate` = PLUMED GYRATION TYPE=RADIUS: Rg = sqrt(sum_i w_i |x_i - c|^2 / sum_i w_i) over a flat atom list, unit
 weights and the geometric centre by default (`center: geometric`; `center: mass` = MASS_WEIGHTED for both the centre
-and the sum); group PBC rule as everywhere (unwrapped relative to the first atom). `position` = PLUMED POSITION, one
+and the sum); group PBC rule as everywhere (chaining, §1; until 2026-11-15 relative to the first atom). `position` = PLUMED POSITION, one
 scalar CV per component x/y/z (`cv.position_cv`; single atom, or a group = CENTER/COM + POSITION): with `pbc: true`
 the point's coordinate is minimum-imaged against the origin (PLUMED's `pbcDistance(0, x)`); components are
 non-periodic and jump at cell boundaries, as in PLUMED; the box (virial) derivatives PLUMED sets for x/y/z are not
@@ -124,6 +124,37 @@ equivalent. Backend: the product is exp(Σ log max(q, 1e-30)) (`torch.prod`'s ba
 `tests/torch_backend/test_hydration.py` (numpy reference, finite differences, lattice-image invariance, once-per-solvent
 count, hard limit, CUDA Graph replay) and `experiments/2026-11-01_hydration_cv/RESULTS.md` (stored HSP90 frames vs the
 hard count; production System on CUDA).
+
+### 1.5 Steinhardt q4 / q6 (A6, 2026-11-13; `docs/design_steinhardt.md`)
+
+`q4` / `q6` (l = 4, 6): atoms = (centres,) or (centres, neighbours) - PLUMED `SPECIES` / `SPECIESA` + `SPECIESB`;
+self pairs (the same atom index) never count. Per pair r_ij = x_j - x_i (minimum image with `pbc: true`), weight
+sigma_ij = the §1.1 switch with a **required** cutoff (`r0`, even `nn`, `cutoff_start` < `cutoff`; exactly 0 with zero
+gradient beyond the cutoff, so neighbour lists are exact). PLUMED's unnormalised vector
+q~_lm(i) = sum_j sigma_ij Y_lm(r_ij / |r_ij|), m = -l..l, Y_lm with PLUMED's normalisation and sign
+(`SphericalHarmonic.cpp`), and n_i = sum_j sigma_ij. PLUMED's per-atom value is Q_l(i) = |q~(i)| / n_i
+(|q~|^2 = sum_m |q~_lm|^2; no sqrt(4 pi / (2l+1)) factor), undefined (0/0) for an atom without neighbours and
+discontinuous when its last neighbour leaves. **The CV is the coordination-weighted mean
+Q = sum_i |q~(i)| / sum_i n_i** (user decision S1 = (b), 2026-11-13): continuous when neighbours leave; equals PLUMED's
+`MEAN` of Q_l(i) when all n_i are equal, otherwise a different (documented) average. If every centre is isolated
+(sum_i n_i = 0) the value and its gradient are 0. Non-periodic, dimensionless. LOCAL_Q4 / LOCAL_Q6 are not
+implemented yet (design step 2). Evidence (`experiments/2026-11-13_steinhardt/RESULTS.md`): numpy (scipy sph_harm_y)
+vs TorchScript values / finite-difference gradients, rotation invariance, fcc / bcc / sc first-shell values; `plumed
+driver` (plumed4dev) Q4 / Q6 with the same switch: Q, PLUMED's MEAN of Q_l(i), restraint energy and forces agree to
+<= 1.6e-10. MOLINK leg: module 0.8.2 (cv_kind 13, every centre x neighbour pair, pairs beyond the cutoff skipped, one
+force row per atom, no atomics); 0.8.3 adds the optional neighbour-list mode (same value and forces bit for bit) and a
+faster evaluation in which each centre's q~ and each atom's force are left-to-right sums over its pairs in a fixed
+gather order (values change from 0.8.2 at rounding level only).
+`local_q4` / `local_q6` (A6 step 2, 2026-11-14; `docs/design_steinhardt.md` §6): q~(i) as above; LOCAL pairs = pairs
+of distinct centres (by atom index) with a second §1.1 switch s' (`local_r0`, even `local_nn`, required
+`local_cutoff_start` < `local_cutoff`). **Q_loc = sum_{i!=j} s'_ij Re<q~(i), q~(j)> / sum_{i!=j} s'_ij |q~(i)| |q~(j)|**
+(user decision S2 = (c), 2026-11-14), Re<x, y> = Re sum_{m=-l..l} conj(x_m) y_m; 0 with zero gradient if the
+denominator is 0. Continuous, bounded gradient (|q~(i)| -> 0 removes the centre's weight). PLUMED LOCAL_Q (implementation:
+unit vectors v_i = q~(i) / |q~(i)|) gives per atom s_i = sum_j s'_ij v_i.v_j / sum_j s'_ij; Q_loc equals its MEAN when all
+|q~| and all sum_j s'_ij are equal. PLUMED's LOCAL SPECIESA / SPECIESB form is not supported. Evidence
+(`experiments/2026-11-14_local_q/RESULTS.md`): numpy / TorchScript / FD, perfect lattices = 1, `plumed driver` Q_loc,
+MEAN of s_i, restraint energy and forces <= 4.4e-14 / 1.9e-12 / 4.0e-11; MOLINK module 0.8.4 (cv_kind 13 with
+st_local; LOCAL pairs always all pairs).
 
 ## 2. Bias conventions (`src/om_sampling/spec/bias.py`)
 
@@ -481,14 +512,18 @@ bias: the Sidecar's hills.
   taper, per-pair minimum image) as pair sums in double; the module's pair reduction and force gather use fixed orders
   (no atomics), so a call is bitwise reproducible (`experiments/2026-11-07_molink_coordination/RESULTS.md`).
   Also alpharmsd / antibetarmsd with `type: drmsd` (§1.3, same segments / reference / switch / bond length / strand
-  translation and strands cutoff as the TorchForce leg); `optimal` / `simple` are refused on the MOLINK leg.
+  translation and strands cutoff as the TorchForce leg); `optimal` / `simple` were refused on the MOLINK leg until
+  module 0.8.1 (2026-11-13, A4): after the same segment preparation, D = RMSD to the reference centred with the mean,
+  uniform align = displace weights 1/30, OPTIMAL rotation by Jacobi (held fixed, w' = w), SIMPLE none, as
+  `rmsd.segment_msd`; separate segment kernel, no atomics (`experiments/2026-11-13_molink_ss_rmsd/RESULTS.md`).
   M3 R1 (module 0.4.0, 2026-11-08; `docs/design_molink_leg.md` §3.1): `rmsd` (§1.2, optimal / simple, squared, align /
   displace weights, chaining iff pbc and > 1 atom, as the TorchForce leg); the 4x4 eigenproblem by cyclic Jacobi in
   double in the module (at most 10 sweeps, stops at an exactly zero off-diagonal); w' != w uses PLUMED's first-order
   perturbation as MSDBlock. Fixed-order reductions, no atomics: bitwise reproducible
-  (`experiments/2026-11-08_molink_rmsd/RESULTS.md`). `pathmsd` is refused on the MOLINK leg (R2).
+  (`experiments/2026-11-08_molink_rmsd/RESULTS.md`). `pathmsd` was refused on the MOLINK leg until 0.8.0 (below).
   gyrate (module 0.4.1, 2026-11-08): §1.3 RADIUS as a kind-9 MSD entry with reference 0, SIMPLE, weights 1 / masses,
-  atoms unwrapped against the first atom (`msd_whole` 2, the §1 group rule, as the TorchForce leg).
+  atoms made whole by chaining (`msd_whole` 1, the §1 group rule since 2026-11-15 / module 0.8.6; 0.4.1-0.8.5 runtimes sent
+  `msd_whole` 2 = against the first atom).
   hydration (module 0.5.0, 2026-11-10; A1 of `docs/design_molink_leg.md` §3.2): §1.4 as cv_kind 10, every solvent x solute
   pair on every call (no neighbour list), pair vectors minimum-imaged iff the CV uses PBC. The product is exact (warp
   prefix / suffix products, no log / exp, no floor), so a saturated solvent atom (some q = 0) has an exactly zero gradient;
@@ -496,9 +531,20 @@ bias: the Sidecar's hills.
   (create error beyond). Fixed-order reductions, no atomics: bitwise reproducible
   (`experiments/2026-11-10_molink_hydration/RESULTS.md`).
   Group points and combine (module 0.6.0, 2026-11-10; A2): points of distance / angle / torsion / position may be groups
-  (§1 group point and PBC rules: COM by default, CENTER with `center: geometric`, atoms unwrapped against the first atom
-  when the CV uses PBC); combine (§1) over any non-combine CV of the module, periodic arguments wrapped; arguments no
-  bias uses are added to the module. At most 128 group points per module. Fixed-order reductions and gathers, no atomics
+  (§1 group point and PBC rules: COM by default, CENTER with `center: geometric`, atoms made whole by chaining
+  when the CV uses PBC - module 0.8.6; up to 0.8.5 against the first atom); combine (§1) over any non-combine CV of the module, periodic arguments wrapped; arguments no
+  bias uses are added to the module. At most 128 group points per module.
+  Hydration on molink's neighbor list (module 0.7.0, 2026-11-11; `hydration_neighbor_list=True`): the pairs come from the
+  runtime's list "hyd<CV index>" (solvent, solute, d_max = r_off; needs a NonbondedForce with a cutoff >= r_off); pairs
+  not in it are beyond the cutoff, where q = 1 exactly, so the value and forces equal the all-pairs ones bit for bit
+  (`experiments/2026-11-11_molink_neighbor_hydration/RESULTS.md`). Comparing whole trajectories of two Contexts needs
+  DeterministicForces on both: by default OpenMM CUDA's own forces differ between Contexts at the rounding level, with
+  or without a neighbor list (`diag_dynamics2.log`).
+  pathmsd (module 0.8.0, 2026-11-11; A3 = R2): §1.2 PATHMSD s / z as cv_kind 12; every frame is an OPTIMAL squared MSD
+  entry of the RMSD kernel (own align / displace weights, chaining iff the CV uses PBC and has > 1 atom, as CVSet), the
+  s and z CVs of one path share the frames; s / z and ds/dd_k by one thread per path CV in frame order, dE/dd_k summed
+  over the path CVs in order; no atomics, bitwise reproducible (`experiments/2026-11-11_molink_pathmsd/RESULTS.md`).
+  Fixed-order reductions and gathers, no atomics
   (`experiments/2026-11-10_molink_a2_groups/RESULTS.md`).
 - Identity: with molink the identity's platform section records `force_backend: molink`; TorchForce runs' identity is
   unchanged. Changing the backend on a resume refuses like a platform change (allow_platform_change=True overrides).

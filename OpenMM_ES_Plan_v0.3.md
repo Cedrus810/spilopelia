@@ -1,10 +1,13 @@
-# OpenMM Enhanced Sampling Runtime — Torch-first / JAX-ready / Sidecar-enabled
+# OpenMM Enhanced Sampling Runtime — TorchForce / Native MOLINK / Sidecar
 
 **总体设计与实施计划 v0.3.1**  
-**日期：2026-10-15**  
-**状态：待实现的工程设计。除引用的第三方接口外，本文中的模块和协议都是规划，不代表已经实现。本版取代 v0.2（`OpenMM_ES_Plan.md`），v0.2 中凡是基于 `PythonTorchForce` 的内容都已作废。**
+**初版日期：2026-10-15；现状整理：2026-11-13**
 
-> **一句话：在现有环境 `openmm_dev`（OpenMM 8.5.2 + openmm-torch 1.5.1）里，用 `TorchForce` 把 PLUMED 风格的 CV/Bias 和增强采样方法跑起来。MetaD 这类历史依赖的 bias 走 `TorchForce → CustomCVForce → Tabulated Bias` 这条路。计算后端和进程间协议从第一天起就隔离开；ZeroMQ Sidecar 承担不必在每一步积分时完成的计算、训练和状态更新。以后 `PythonTorchForce` 或 JAX 可用时，只替换 runtime adapter，不重建上层算法和通信协议。**
+**状态：设计基准，已分阶段实现。本文保留带日期的早期方案／验收记录；当前实现以 `docs/STATUS.md`、具体 RESULTS 和源码为准。本版取代 v0.2（`OpenMM_ES_Plan.md`）；未实现的 adapter 不因本次整理提前开工。**
+
+> **当前架构：共同的 CV／bias 语义、Sidecar、提交和恢复运行层，下接默认 TorchForce 与可选原生 MOLINKForce。原生模块 0.8.0 已覆盖几何、组点、pair、DRMSD、RMSD、gyrate、hydration 和 PATHMSD；邻居对由 MOLINK 提供，hydration 已接入。TorchForce/JAX adapter 的原始接口设计留作扩展。近期路线与证据见 Atlas §0／§7、`docs/design_molink_leg.md` 和 `docs/PAPER_POSITIONING_2026-11-06.md`。**
+
+当前接手入口：`docs/HANDOVER_2026-11-13.md`。本次整理只同步文档，不改物理／协议、不运行计算。§0.1 的 PLUMED 等决定按当时日期保留；后续已授权的原生后端、openmm-plumed 对照和邻居集成优先于早期范围。
 
 **动机（用户，2026-10-15）**：在高端 GPU（4090 / 5090 这一档）上，MD 本身已经足够快，CV 和 bias 的计算（例如 PLUMED 在 CPU 上算）成了瓶颈。所以要把 CV/Bias 放到 GPU 上算。
 
@@ -47,6 +50,8 @@
   - 依据：同卡、同一次运行、openmm-ES 自己的脚本（`experiments/2026-11-04_molink_vs_torch_5090/RESULTS.md`）：RTX 5090、DHFR mixed，φ/ψ umbrella 每步额外开销 MOLINKForce +0.0035 ms，TorchForce 路径 A +0.246 ms，openmm-plumed +0.15–0.17 ms，原生 CustomCVForce +0.017 ms。只测了 φ/ψ。
   - 因此 §13 那条"不为最简单的几何 CV 自研一套 CUDA OpenMM 插件"作废；§7 加了 MOLINK 这条腿的说明。怎么做见 `docs/design_molink_leg.md`。TorchForce 这条腿保留，ML-CV（TorchScript 导出的模型）仍走它。
 - **MOLINK 腿往大做（用户 2026-11-10："我 觉得 不是不可以 我们往大做一做"）**：路线图 `spilopelia_GPU_CV_Atlas_2026-11-10.md`（194 个 CV 候选、12 个 GPU 原语），采用方式和顺序见 `docs/design_molink_leg.md` §3.2。本设计稿和 contract 不变；§13 的"不复制 PLUMED 所有的 action"仍然成立：Atlas 是候选库，每项开工前单独写方案。
+
+- **2026-11-13 文档整理**：按本地 0.8.0 与截至 11-11 的证据同步 Atlas、STATUS、MOLINK 路线和论文证据；A1/A2/A3 完成、A5 hydration 已接入、下一项 A4。新增 E1（统一入口／发布证据）、E2（按瓶颈决定共享计算／Graph）跟踪项。openmm-plumed 的既有同卡对照纳入账本，遵守用户 11-10 禁止重编 PLUMED 的决定；没有新增实现或计算授权。
 
 ### 0.2 相对 v0.1 的修订（沿用 v0.2）
 
@@ -102,6 +107,8 @@ flowchart TB
         A --> OM[OpenMM Context / Integrator]
         OM --> TF[TorchForce：静态 / 全局参数 bias]
         OM --> CVF[CustomCVForce：每个 CV 一个 TorchForce + table 网格 bias]
+        OM --> MF[MOLINKForce：原生 CV / bias / VJP 模块]
+        MF --> OM
         TF --> OM
         CVF --> OM
         OM --> OBS[CV 读取 / 有界观察缓冲区]
@@ -117,6 +124,7 @@ flowchart TB
     ZMQ --> COMMIT[step 分段边界提交：setFunctionParameters / setParameter]
     COMMIT --> CVF
     COMMIT --> TF
+    COMMIT --> MF
     STATE -.-> JAX[JAX / PythonTorchForce Adapter：以后加入]
 ```
 
@@ -127,6 +135,7 @@ flowchart TB
 | `spec` | 选原子、拓扑、CV/Bias 定义、单位、PBC、算法参数 | 否 | 不改 |
 | `semantics` | 数学契约、步号语义、状态转移规范、验证数据 | 否 | 不改 |
 | `backends/torch` | `s(R)`、`V(s)`、梯度；**能过 TorchScript 的纯函数和模块** | 是 | 保留为正式后端 |
+| `backends/molink` / `runtime/molink_force` | 原生 CV／bias 模块、组装和表提交；已实现至 0.8.0 | 力计算不经 TorchForce；边界读数仍复用 Torch CV 图 | 保留，按共同语义对拍 |
 | `runtime/openmm_torchforce` | `TorchForce` 和 `CustomCVForce` 的组装、global parameter、tabulated bias 提交、force group | 是 | 并存；新增 `runtime/openmm_pythontorch` |
 | `sidecar` | 独立进程、事件消费、状态更新、多 walker | Torch 内核可插拔 | 协议不动，替换 worker backend |
 | `transport` | ZeroMQ 消息，以及可选的共享 GPU buffer | 否 | 不改 |
@@ -250,6 +259,8 @@ cvforce.updateParametersInContext(context)
 
 ## 5. Sidecar：把工作负载分出去，但不消除力的物理依赖
 
+以下分工保留初始设计；当前实现的事件、D1 生效时序、D4 背压与无本地 fallback 约定以 `docs/protocol.md`、`docs/physics_contract.md` 为准。ML 训练／模型热切换等候选不视为已经实现。
+
 ### 5.1 Sidecar 做什么
 
 - 根据 MD 发来的低维 CV 样本、必要的坐标快照和诊断量，更新 histogram、hills、bias 网格和训练数据。
@@ -274,7 +285,7 @@ cvforce.updateParametersInContext(context)
 
 **v0.3 补充：提交边界就是 `integrator.step(n)` 的分段边界。** 在 TorchForce runtime 下，`setFunctionParameters` / `updateParametersInContext` / `setParameter` 都只能在两次 `step()` 调用之间由 Python 执行。所以：
 
-**`strict`：默认模式，用于科学基准。** 以 PACE=500 的 MetaD 为例：每次跑 `step(PACE)` 一段，在段边界读 CV、沉积、提交，然后跑下一段。第 k·PACE 步沉积的 hill 从第几步开始生效，要和 PLUMED 的约定逐条对齐，写进 `docs/physics_contract.md`。Sidecar 迟到时，在提交边界等待，或者回退到本地更新，或者明确报错。禁止悄悄继续用过时的 bias 还声称语义相同。
+**`strict`：默认模式，用于科学基准。** 以 PACE=500 的 MetaD 为例：每次跑 `step(PACE)` 一段，在段边界读 CV、沉积、提交，然后跑下一段。第 k·PACE 步沉积的 hill 从第几步开始生效，要和 PLUMED 的约定逐条对齐，写进 `docs/physics_contract.md`。Sidecar 迟到时在规定边界等待，恢复失败则按协议明确退出；当前没有本地 fallback。禁止悄悄继续用过时的 bias 还声称语义相同。
 
 **`async-lagged`：可选的实验方法。** MD 继续用最后一个完整提交的 bias 版本运行；迟到的 hill / 网格 / 模型记录 `produced_at_step` 和 `activated_at_step`，延迟以段为单位离散化。它和严格同步 MetaD 的动力学历史不同，必须单独验证采样分布、FES 和 reweighting。
 
@@ -290,8 +301,8 @@ cvforce.updateParametersInContext(context)
 
 TorchForce 不输出 observables，所以 MD 要发给 Sidecar 的 CV 值得单独读取：
 
-- 路径 B：在段边界调 `CustomCVForce.getCollectiveVariableValues(context)`；
-- 路径 A：在段边界用 `getState(getPositions=True)` 取坐标，再在 GPU 上用同一个 TorchScript CV 图算一次。
+- 当前路径 A/B：在段边界用 `getState(getPositions=True)` 取坐标，再用同一个 CVSet 的 float64 读数图求值（纯数值调用在 `torch.no_grad()` 内）；MOLINK 也复用该路径。
+- TorchForce 路径 B 的 `getCollectiveVariableValues` 是早期设计／数值诊断接口，当前通用 runner 的读数按 contract §5.5 执行。
 
 **每次读取都是一个同步点**，采样频率直接决定这部分开销，§12 要单独统计。读取只在段边界做，不在力计算里做。
 
@@ -357,8 +368,8 @@ Torch V1 可以试用 `torch.multiprocessing` 共享 CUDA tensor。前提是用�
 | 类 | 方法 | bias 的形式 | 每步需要的数据 | 走哪条力路径 | 现在的状态 |
 |---|---|---|---|---|---|
 | **①** 周期更新的 bias，只依赖 s | umbrella、MetaD、WT-MetaD、OPES_METAD | 固定参数，或者是 s 上的网格 | 不需要；在段边界读一次 CV 就够 | umbrella 走路径 A；其余走路径 B | **ala2 冒烟已经跑通**（1D / 2D，开 CUDA Graphs） |
-| **②** 每步都要累积统计量 | ABF、eABF、spectral ABF、CFF、神经网络 ABF（如 FUNN） | 平均力估计积分后得到的网格，或者网络 | **要**：瞬时力在 CV 上的投影，或者扩展变量上的弹簧力 | 路径 B 加扩展变量（②-a），或者等 Phase 4.5（②-b） | 没有验证 |
-| **③** 不加 bias，靠编排轨迹 | forward flux（FFS）、string method（restrained / swarms / improved string） | 没有 bias，或者是路径 A 上的约束 | 只需要在段边界读 CV | 路径 A（string）；只读 CV（FFS） | 力这一层够用，**缺一层轨迹编排** |
+| **②** 每步统计或子采样扩展变量统计 | eABF / CZAR；其他 ABF 变体待做 | 平均力积分后的网格，或者网络候选 | 已实现方案在段边界读弹簧力统计 | 路径 B 加扩展变量（②-a），每步统计（②-b）待接口 | 1D / 2D 子采样 eABF 已有数值和解析 FES；不推广到全部变体 |
+| **③** 不加 bias，靠编排轨迹 | forward flux（FFS）、string method（restrained / swarms / improved string） | 没有 bias，或者是路径 A 上的约束 | 只需要在段边界读 CV | 路径 A（string）；只读 CV（FFS） | restrained string 最小编排已实现并有验证；通用 FFS / swarms 编排待做 |
 
 ### 7.2 第①类：周期更新的 bias
 
@@ -370,7 +381,9 @@ Torch V1 可以试用 `torch.multiprocessing` 共享 CUDA tensor。前提是用�
 
 **共同的限制**：最多 3 维，这是 `Continuous{1,2,3}DFunction` 的上限。
 
-### 7.3 第②类：ABF 家族（设计方案，没有验证）
+### 7.3 第②类：ABF 家族（子采样 eABF 已实现，其余为候选）
+
+当前 1D / 2D eABF/CZAR 证据见 `docs/STATUS.md` 与 `docs/physics_contract.md` §5.2；下列早期推导不替代实际虚拟粒子、积分和提交约定。
 
 **难点**：ABF 要用每一步的瞬时量来估计平均力，可 TorchForce runtime 只能在段边界读数据（§5.5）。经典 ABF 还要投影整个体系的总力，等于每步都要做一次 N×3 的 D2H 传输，所以**不采用经典 ABF，而是以扩展变量 ABF（eABF / CZAR）为基础**。
 
@@ -383,7 +396,7 @@ Torch V1 可以试用 `torch.multiprocessing` 共享 CUDA tensor。前提是用�
   - `table(lam)` 是只作用在 λ 上的 ABF bias 网格。
 - 每 n 步在段边界读一次 `(s, λ)`，统计量送到 Sidecar。Sidecar 累积 histogram 和 κ(λ−s) 的均值，做 CZAR 估计，积分成网格，再在段边界提交。
 - **语义声明**：bias 按段更新，统计量是子采样得到的，所以**和 PLUMED DRR 那种每步更新的 eABF 不是同一个动力学历史**。要按 §5.3 的 async 精神单独验证 FES，不能宣称和每步更新的版本等价。
-- oracle：PLUMED 的 `drr` 模块（eABF / CZAR，本地编译的 PLUMED 里已开），离线重放 `(s, λ)` 序列，对照估计量。
+- 实际 oracle：本地 PLUMED 构建没有可用 DRR，已采用独立 numpy 估计量与解析 FES；不为补该模块重编 PLUMED。
 - **ala2 冒烟结果（2026-10-15，见 `experiments/2026-10-15_ala2_smoke/RESULTS.md` 冒烟 3）**：
   1. 虚拟粒子可以作为 `CustomCVForce` 的 CV，但 **λ 必须用 pair 定义**：两个虚拟粒子用 k=0 的键连成同一个分子，λ = x₂ − x₁，通过 `CustomCompoundBondForce` 读取。如果用单个粒子的 x（`CustomExternalForce("x")`），CUDA 平台把分子平移回盒子时，λ 会跳一个盒长（实测跳变量等于盒长 3.28529 nm），而且还会被 barostat 缩放。
   2. pair 定义下，和约束、PME、MonteCarloBarostat 都没有冲突（barostat 下 λ 的相对变化约 6e-7）。CMMotionRemover 会把虚拟粒子算进质心，它对 λ 动力学的影响没有测量。
@@ -428,11 +441,11 @@ ala2 只能做冒烟（用户 2026-10-15："ala2 测不出来任何意义"），
 
 ## 8. mlcolvar、PySAGES、PLUMED 的分工
 
-**mlcolvar = Torch 侧的 ML-CV 模型生态。** 训练好的模型**导出成 TorchScript**，作为 CV 子图使用（路径 A 的模块，或路径 B 里的一个 CV）。输入特征规格要包含训练和推理时相同的 normalization、PBC 和模型版本号。mlcolvar 的源码在 `./mlcolvar/`，只作参考，没有装进 openmm_dev（依赖冲突：`pydantic<2`、`scikit-learn<1.8`、`lightning`、`KDEpy`）。训练环境在 Phase 4 之前再定。[3]
+**mlcolvar = Torch 侧的 ML-CV 模型生态。** 训练好的模型**导出成 TorchScript**，作为 CV 子图使用（路径 A 的模块，或路径 B 里的一个 CV）。输入特征规格要包含训练和推理时相同的 normalization、PBC 和模型版本号。mlcolvar 的源码在 `./mlcolvar/`，只作参考，没有装进 openmm_dev（依赖冲突：`pydantic<2`、`scikit-learn<1.8`、`lightning`、`KDEpy`）。模型由其他项目训练并提供，本项目不新增训练环境或训练任务。[3]
 
 **PySAGES = 增强采样方法设计和 JAX 后端的参考。** 借鉴它的 CV 微分、采样方法的 `initialize/update` 结构、bias 状态变换和 OpenMM 适配经验。但不直接套用它的完整运行时，也不假定它的所有方法在我们的 Sidecar 模式下都能保持原来的严格时序。[8]
 
-**PLUMED = 离线数值 oracle（v0.3 收窄）。** 只用 `plumed driver`（PLUMED 2.10，装在 `./plumed4dev/`）对同一 topology / 坐标 / PBC / CV 定义的帧做对照：CV 值、bias 能量、每个原子上的力、WT-MetaD 的 hill 序列重放（把我们 MD 跑出的轨迹喂给参数相同的 `METAD`，PLUMED 那边开 `GRID_*`，然后比较两边的 HILLS）。**不做 openmm-plumed，不用 PLUMED 驱动 MD，不把 PLUMED 当性能基线。** 不能只比较最终的 FES 而不管力的局部正确性。[2]
+**PLUMED = 离线数值 oracle（v0.3 收窄）。** 只用 `plumed driver`（PLUMED 2.10，装在 `./plumed4dev/`）对同一 topology / 坐标 / PBC / CV 定义的帧做对照：CV 值、bias 能量、每个原子上的力、WT-MetaD 的 hill 序列重放（把我们 MD 跑出的轨迹喂给参数相同的 `METAD`，PLUMED 那边开 `GRID_*`，然后比较两边的 HILLS）。**本项目运行路径不依赖 PLUMED；既有 openmm-plumed 构建已用于独立性能对照。** 不只比较最终 FES，还核对局部数值和力；使用现有构建，不再编译 PLUMED。[2]
 
 ## 9. Repo 结构：模块边界专门为替换后端做准备
 
@@ -531,6 +544,8 @@ openmm-ES/
 - **路径 A 的版本时序测试放的位置**：在 `tests/restart` 里。
 
 ## 10. 分阶段开发计划与验收
+
+以下保留各日期的原始开发／验收记录；未勾选项需结合当时日期理解，当前完成状态以 STATUS 的 Current snapshot 和具体 RESULTS 为准。
 
 ### Phase 0 — 确认真实环境，建立性能账本，过 G0
 
@@ -662,7 +677,7 @@ PLUMED RATIONAL 的 D_MAX stretch，不能直接声称数值等价。前向使�
   - **共享中间量。** 多个 CV 共用一张距离矩阵 / 接触矩阵只算一次（PLUMED 重写后正是靠这个消掉大部分额外代价）。我们"所有 CV 放进一个 TorchScript 模块"的做法（§4.3）天然支持，新 CV 要沿用。
   - **前向和反向分开计时。** PLUMED 实测算力会让代价翻 2–3 倍；我们的力来自 autograd 反向，性能账本里要把 CV 前向和反向分开列。
   - **多时间步。** 昂贵的 CV / bias 放进单独的 force group 用多时间步积分（§5.2 已列为候选），要单独验证数值稳定性和方法定义。
-- [ ] mlcolvar 训练（环境另定）→ 导出 TorchScript → MD 本地推理和求力；模型切换作为显式重启点。
+- [ ] 接入其他项目提供的冻结 ML-CV：特征／归一化／PBC、梯度、模型身份和本地推理；模型切换作为显式重启点。本项目不训练，MOLINK 远期推理接口按既有路线等待。
 - [ ] 比较 CUDA Graphs 开 / 关、CV batch、减少 Force 数量、减少数据分配的效果。
 - [ ] 只有确实存在频繁的大数据跨进程传输时，才做 CUDA IPC staging buffer 原型。
 - [ ] 如果 Torch 调度或反向图仍然是瓶颈，再挑热点试 Triton / CUDA / 自定义 autograd；**这不是强制里程碑**。
@@ -712,11 +727,13 @@ PLUMED RATIONAL 的 D_MAX stretch，不能直接声称数值等价。前向使�
 3. OpenMM + TorchForce 路径 A（静态 bias）
 4. OpenMM + TorchForce 路径 B（CustomCVForce + table）
 5. 3 或 4，再加上 Sidecar
-6. （以后）`PythonTorchForce` / JAX
+6. OpenMM + MOLINKForce（原生 CV／bias，含对应 Sidecar／输出策略）
+7. OpenMM + openmm-plumed（使用既有构建；记录线程、输入及定义差异）
+8. （以后）`PythonTorchForce` / JAX
 
 第 2 项可以用 `src/om_sampling/diagnostics/native_mirror.py` 从同一份配置生成（一个 CustomCVForce，全局参数名和路径 A 一样）。限制：组中心不能跨分子。
 
-**PLUMED 不进入性能对照**（不做 openmm-plumed）。用户的判断：只要 GPU 版能跑起来，一定比 PLUMED 快（用户 2026-10-15）。项目内没有测 PLUMED 性能的基线。
+**后续范围更新（2026-10-30 起）**：用户已授权 openmm-plumed 对照，已有可移植构建与多线程同卡结果；它与原生 OpenMM、TorchForce、MOLINK 一并进入账本。用户 2026-11-10 禁止再编译 PLUMED；某 action 在现有目标机构建中缺失时，记录缺口并保留能做的数值对拍，不为它重建依赖。
 
 **为什么不拿 `plumed benchmark` 当对照（2026-10-16，用户确认）**：PLUMED 2.10 自带 `plumed benchmark`（本地 `plumed4dev` 里有），它在内存里的固定坐标上反复算一份 input，测的是 CV 本身的计算代价 [10]。但在 GPU MD 里接 PLUMED，每一步都要：坐标 GPU→CPU、CPU 算 CV 和 bias、力 CPU→GPU，并且每步都有一次同步，打断 GPU 的 kernel 队列。这一来回和同步的代价不随 CPU 优化而消失，卡越快、单步越短占比越大，5090 上最不能容忍（用户 2026-10-16）。`plumed benchmark` 恰好把这部分排除在外，拿它对照会让 PLUMED 显得比实际快。所以不用。
 
@@ -769,7 +786,7 @@ PLUMED RATIONAL 的 D_MAX stretch，不能直接声称数值等价。前向使�
 ### 首先明确不做
 
 - 不等 JAX 或 `PythonTorchForce` 完善才开工；不提前开发依赖于不存在或未验证接口的 adapter。
-- **不做 openmm-plumed，不用 PLUMED 驱动 MD，不把 PLUMED 当性能基线。**
+- 本项目实际采样不依赖 PLUMED；openmm-plumed 仅用于已授权对照。使用现有构建，禁止再编译 PLUMED（用户 2026-11-10）。
 - 不复制 PLUMED 所有的 action，也不把完整的 PLUMED parser 当成 V1 的前提。
 - ~~不为最简单的几何 CV 自研一套 CUDA OpenMM 插件。~~ **作废（用户 2026-11-05："明确 MOLINK 做起来 多个方法 都做起来"；见 §0.1.1 和 `docs/design_molink_leg.md`）。**
 - 不在 ZeroMQ 里传每一步的完整 GPU 坐标和力，假装这样能加速积分。
@@ -790,7 +807,7 @@ PLUMED RATIONAL 的 D_MAX stretch，不能直接声称数值等价。前向使�
 - 盒矢量会不会引入每一步的 CPU→GPU 小数据更新；barostat 更新盒子时，缓存怎么失效。
 - `torch.multiprocessing` 共享 CUDA tensor 的对象生命周期、生产者和消费者的关闭顺序，以及 Sidecar 崩溃后的恢复。
 - 不同体系规模、CV 密度和同卡 Sidecar GPU 负载下，是否真的有加速；什么时候另配 GPU 更合理（在 4090 / 5090 上测）。
-- 5090（sm_120）上 openmm_dev（cu129 构建）能不能跑。
+- 5090（sm_120）兼容性已有多轮实际运行证据；新模型／新模块仍先做相应冒烟。
 - JAX 的接入路径，以有公开、可维护的接口能真正完成 `positions → CV → energy/forces → OpenMM integration` 为验收条件；**不能因为 JAX 支持 DLPack，就当作 OpenMM-JAX 的力桥接已经完成**。
 
 ## 15. 参考资料（优先官方源码和文档）
@@ -808,12 +825,11 @@ PLUMED RATIONAL 的 D_MAX stretch，不能直接声称数值等价。前向使�
 
 ---
 
-## 最终决策
+## 当前实施原则（2026-11-13 整理）
 
-**现在就在 openmm_dev 里用 `TorchForce` 开工。** 静态和按时间调参的 bias 走路径 A（global parameter）；MetaD 走路径 B（`TorchForce → CustomCVForce → Tabulated Bias`），由 Phase 0 的 G0 强制验证，不通过就阻断 MetaD。
-
-**Sidecar 从第一天起就作为正式架构的一部分来设计**，但只把可以脱离积分关键路径的任务异步化；实时的 bias 力留在 OpenMM 进程里，所有提交都发生在 step 分段边界。
-
-**PLUMED 只做离线数值验证；性能以纯 OpenMM、原生 CustomCVForce 和 TorchForce 为基线，结论在高端卡上测。**
-
-**`PythonTorchForce` 和 JAX 都是将来的 runtime / backend adapter，不是现在的开发依赖。** 等接口真正可用，只替换 adapter，不重写 CV 定义、bias 协议、消息管理、checkpoint 或科学测试。
+- 保留 TorchForce 默认路径与原生 MOLINKForce；数学语义、Sidecar、提交／恢复运行层共用。原生模块当前为 0.8.0，能力和覆盖以 STATUS / RESULTS 为准。
+- A1 hydration、A2 groups、A3 PATHMSD、A5 hydration 邻居接入已完成。近期 A4 secondary OPTIMAL / SIMPLE，A6 Q4/Q6 按接口和科学需求接续；Atlas 的其余 194 项保留长期候选身份。
+- 每步力与历史状态更新分开；D1、strict/async、D4 和联合 checkpoint 按现有 contract / esc.v2 执行，不以性能优化改写方法语义。
+- E1 整理入口、版本和论文证据，按 11-13 授权搭框架；应用体系用户尚未决定，见 `paper/`；E2 仅在瓶颈证据支持时探索共享计算／原生 Graph。当前文档整理不启动实现、构建或占卡。
+- 性能分别报告 CV／bias 增量、积分循环和完整 Job，使用同机对照。PLUMED 作独立数值／性能参照，使用现有构建；禁止重编。
+- ML 模型由其他项目提供；JAX / PythonTorchForce 在约定接口可用后再接，不提前写空 adapter。
