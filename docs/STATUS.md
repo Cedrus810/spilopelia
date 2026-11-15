@@ -1,11 +1,97 @@
-# openmm-ES status (updated 2026-10-22)
+# openmm-ES status (paper update 2026-11-15; implementation records through 2026-11-14)
 
-The design baseline is `OpenMM_ES_Plan_v0.3.md`. Taking over? Start with `docs/HANDOVER_2026-10-22.md` (then the code
-map in `docs/HANDOVER_2026-10-17.md`). This page gives the current position and pointers only. Conclusions
-and evidence live in each experiment's `RESULTS.md`, and semantics live in `docs/physics_contract.md` and
-`docs/protocol.md`.
+Design baseline: `OpenMM_ES_Plan_v0.3.md`; physics and timing: `docs/physics_contract.md` and `docs/protocol.md`.
+Start from `docs/HANDOVER_2026-11-13.md` (documents / paper) and `docs/HANDOVER_2026-11-14.md` (implementation: A6 closed incl. local_q4 / local_q6; source = `build/molink/` = 0.8.5, swapped 2026-11-14 19:36; before that `docs/HANDOVER_2026-11-13_pm.md`). The Atlas is the long-term candidate map; `docs/design_molink_leg.md`
+records implementation order. The current snapshot below supersedes present-tense statements in older dated records.
+The 11-15 paper update consolidates existing records through 11-14; it adds manuscript/SI prose and offline figures, with no new runtime changes, builds, GPU tests or simulations.
 
-## Where we are
+## Current snapshot
+
+- **Native module:** source and `build/molink/` = `ost_geom_bias` 0.8.5 (Steinhardt forces once per pair + LOCAL list; swapped
+  2026-11-14 19:36, default-path `tests/molink` 127 passed, 21 skipped (fulda); 0.8.4 backup in
+  `experiments/2026-11-14_local_q/build_molink_0.8.4_backup/`). Before: 0.8.4 (A6 step 2 local_q4 / local_q6; swapped 18:42,
+  default-path 127 passed, 18 skipped; 0.8.3 backup in `experiments/2026-11-14_local_q/build_molink_0.8.3_backup/`).
+  Before: 0.8.3 (A6 Steinhardt q4 / q6 + neighbour-list mode;
+  swapped 2026-11-13 23:52, default-path `tests/molink` 117 passed, 17 skipped (fulda); 0.8.1 backup in
+  `experiments/2026-11-13_steinhardt/build_molink_0.8.1_backup/`). Before: 0.8.1 (A4; swapped 14:57, 101 passed, 8 skipped).
+- **Implemented native families:** distance / angle / torsion / position, group COM / CENTER, COMBINE,
+  coordination / contacts, ALPHARMSD / ANTIBETARMSD (DRMSD / OPTIMAL / SIMPLE; the latter two added in 0.8.1 with
+  correctness + RTX 5090 timing), RMSD OPTIMAL / SIMPLE (including distinct weights),
+  gyrate, hydration, PATHMSD s / z, q4 / q6 and local_q4 / local_q6 (the explicitly defined weighted aggregates).
+  Static bias, MetaD / OPES tables and eABF 1D / 2D use the common runtime.
+  Availability of a CV in an assembler does not certify every CV × method × walker combination.
+- **Neighbour integration:** MOLINK build `np-20261110T155946` exposes the OpenMM neighbour-pair interface;
+  hydration is the verified consumer. It preserves all-pairs values/forces bitwise on tested cases.
+  `hydration_neighbor_list` defaults to false in the low-level PathAMolink / PathBMolink constructors;
+  `api.Job` does not yet expose it as a `run:` option. The old TorchForce screening proposal remains on hold.
+- **Latest recorded tests:** 0.8.5 + the neighbour-capable build: `tests/molink` **148 passed**;
+  0.8.5 + the old default build: **127 passed, 21 skipped** (neighbour tests). Torch backend **77 passed** and
+  PLUMED Steinhardt references **5 passed** are separate records. The broader runtime regression **166 passed** on
+  11-07 is an earlier result, not a full-runtime test count for 0.8.5. The earlier targeted `stl0` failure and later
+  complete-suite pass remain to be reconciled; see the 11-14 handover and local_q report.
+- **Execution:** shared pair/MSD/group primitives, fixed-order force gather, and PATHMSD s/z frame reuse are
+  implemented. Order-parameter forces use pair-once 64-bit fixed-point accumulation in 0.8.5. Native CUDA Graph replay
+  and a general CV-graph compiler remain unimplemented experiments/designs.
+- **Application/paper:** on 11-13 the user authorised the manuscript framework and clarified that the
+  molecular application has **not been selected**. This supersedes the earlier interpretation of the 11-10 message.
+  Start from `paper/manuscript.md` and `paper/author_notes.md`; the user retains final authorship decisions.
+  No application-specific result or simulation is assumed by the framework.
+  On 11-15, the user authorised further writing: the expanded draft includes 0.8.5 evidence, Figures 1–3,
+  Figure S1, and `paper/supporting_information.md`. Section 3.6 / Figure 4 await application selection.
+  The user then fixed the manuscript set at **three Markdown files and three DOCX files**: main text and SI are
+  editable Markdown sources; `paper/manuscript_and_si.md` is their derived combined reading copy. The two canonical
+  separate Word exports retain their existing names; `Spilopelia_Manuscript_and_SI.docx` provides the combined Word.
+  `python paper/export_docx.py` reuses the ABFE_IBS general converter;
+  `--check` verifies exact sources, combined text, Word content and embedded current figures against the export record.
+  The paper distinguishes state recovery from trajectory identity (DHFR/PME restart is not bitwise in the recorded
+  diagnostic) and excludes the two unmatched whole-protein PLUMED group cases from matched performance comparisons.
+
+### Representative performance evidence
+
+All rows below are DHFR 23,558 atoms, CUDA mixed, RTX 5090. Keep integration-loop throughput, whole `Job.run()`
+wall time and CV/bias overhead separate. Reported ranges/uncertainties live in the linked experiment reports.
+
+| Workload | Recorded result | Scope / evidence |
+|---|---|---|
+| 2D phi/psi WT-MetaD | MOLINK 1098 vs openmm-plumed (8 threads) 579 ns/day; 1.90x loop throughput | 5 rotated rounds; our loop includes Sidecar, commits and background checkpoints; whole MOLINK Job median 840 ns/day. `experiments/2026-11-05_metad_profile/RESULTS.md` |
+| 1D coordination WT-MetaD, ~1e5 pairs | MOLINK 1041 vs PLUMED (16 threads) 410 ns/day; 2.54x loop throughput | 3 rotated rounds; PLUMED stretches its switch, so definitions differ slightly. `experiments/2026-11-07_metad_coordination/RESULTS.md` |
+| OPTIMAL RMSD, 159 CA / 1268 heavy atoms | Native overhead +0.040 / +0.077 ms/step; PLUMED +0.149–0.177 | Static bias overhead, not whole-run speedup. `experiments/2026-11-08_molink_rmsd/RESULTS.md` |
+| PATHMSD, 159 CA x 5 / 20 refs; 1268 heavy x 5 | Native overhead +0.043 / +0.053 / +0.083 ms/step; 2.6–3.8x lower than the fastest tested PLUMED thread setting | Static bias, 10 paired rounds; s/z share frame calculations. `experiments/2026-11-11_molink_pathmsd/RESULTS.md` |
+| Hydration, W=7023, L=256 | All-pairs overhead +0.1419 -> neighbour +0.0581 ms/step | 2.44x lower overhead; whole-step speedup ~1.42x. At L=25 neighbours are slightly slower, so default remains off. `experiments/2026-11-11_molink_neighbor_hydration/RESULTS.md` |
+
+### Current work order
+
+1. Develop the manuscript framework in `paper/`, choose the application, and consolidate release/paper
+   evidence: module/base-build versions, commands, timing definitions and relevant regression scope. The latest changes are still in the working tree;
+   preserve existing commit drafts and the user's commit workflow.
+2. Native CV extensions A4 (secondary OPTIMAL / SIMPLE, 0.8.1) and A6 (q4 / q6 0.8.2-0.8.3, local_q4 / local_q6 0.8.4,
+   pair-once forces + LOCAL list 0.8.5) are done (correctness + RTX 5090 timing); `build/molink/` = 0.8.5.
+3. A6 closed 2026-11-14 (user: "可以了 就这样。。。 暂时不用查性能 往下推"); performance hook in item 5.
+4. Targeted closure: MOLINK vs plumed driver directly for gyrate / group points / secondary structure (**done 2026-11-15**,
+   incl. the wide DHFR groups after the chaining fix; Steinhardt: forces pass, but the module's internal Q is only ~1e-12
+   relative vs PLUMED (TorchForce leg 1e-14), energies 2-4x above the double floor, cause not found;
+   `experiments/2026-11-15_molink_plumed_more/RESULTS.md`); independent RMSD/PATHMSD driver force checks (**done 2026-11-14**: MOLINK 0.8.5 vs plumed driver directly,
+   E 9.1e-11 / F <= 6.6e-6 once both sides use the float32 positions the module sees; `experiments/2026-11-14_molink_plumed_rmsd/RESULTS.md`),
+   api.Job neighbour-list keys (**implemented 2026-11-15**, user N1 = (a): `run.hydration_neighbor_list` / `steinhardt_neighbor_list`, MOLINK only,
+   in run.json, not in the identity; `docs/design_api_neighbor_list.md`). **Regression 2026-11-15** (`experiments/2026-11-15_regression/RESULTS.md`):
+   tests/molink 150 passed (np- build) / 128 passed + 22 skipped (default ldr), tests/torch_backend 78, tests/api 23, CPU plumed_driver 7, group/gyrate timings (**done 2026-11-14**; multi-group angle / torsion / COMBINE 2026-11-15: MOLINK +0.008-0.015 ms/step vs PLUMED-16 +0.15-0.17; RTX 5090: MOLINK +0.004-0.031 ms/step vs TorchForce +0.26, PLUMED-16 +0.14-0.19;
+   PLUMED disagrees on the two whole-protein groups, cause not checked; `experiments/2026-11-14_molink_group_timing/RESULTS.md`), and the
+   API neighbour-option gap as required by the chosen delivery scope. Use existing PLUMED builds only.
+5. **Fixed 2026-11-15 (user "A")**: the §1 group PBC rule (atoms unwrapped relative to the group's first atom) silently
+   broke molecules wider than half a box (DHFR whole-protein gyrate / 600-atom COM distance vs PLUMED). Groups and gyrate
+   are now made whole by PLUMED's chaining on all legs (numpy, TorchForce `CVSet`, MOLINK 0.8.6 = `build_v9`); the three
+   legs agree with openmm-plumed at the DHFR crd structure; new wide-chain tests. `build/molink/` still 0.8.5 (its
+   groupKernel uses the old rule). `experiments/2026-11-14_molink_group_timing/RESULTS.md`.
+5b. **Hook (dig here later; user 2026-11-14 "暂时不用查性能 往下推 … 给这个留一个挂钩 说这里可以挖")**: Steinhardt at large N is still
+   costly (0.8.5, local_q6 over all 7023 water O: +1.45 ms/step on the 5090, 10x the base step; not profiled). Starting
+   points: `experiments/2026-11-14_local_q/RESULTS.md` section "可挖".
+6. Conditional optimisation: measure RMSD OPTIMAL and neighbour-conversion costs, then choose sharing/fusion or
+   Graph work. Native Graph experiments must include changing parameters/tables, atom reordering and restart.
+7. PIV / eRMSD / SPRINT / fields / ML stay on the long-term Atlas; model inference waits for the agreed interface.
+
+These are documentation priorities, not new authorisation to launch compute, rebuild dependencies or change runtime semantics.
+
+## Where we are (dated evidence ledger)
 
 Correctness results are on 181 (2080 Ti). First performance numbers: 2026-10-28, RTX 5090 (Phase 0 row below).
 
@@ -129,7 +215,9 @@ run through it (`analytic_models` stays a native-mirror smoke); `examples/user_s
 **How to run:** `PYTHONPATH=src` (the package is not installed). Test commands and durations are in the project-root
 `CLAUDE.md`.
 
-## Open items (in order)
+## Detailed method records and historical follow-ups
+
+Use the current work order above for priority. The following dated records preserve method-specific decisions and evidence.
 
 Done since 2026-10-19, for reference (details in the RESULTS files):
 - path B non-periodic tables (N1–N4) and V6 (WT-MetaD FES = exact within statistics, 2026-10-19);
@@ -247,10 +335,14 @@ Open:
    (`2026-10-18_0152`), non-periodic tables + V6 (`2026-10-19_1844`), RMSD (`2026-10-19_2051`; `tests/metad` re-run
    2026-10-20, 45 passed). No draft yet for OPES (user 2026-10-20: commits later).
 8. **Deferred (user 2026-10-16):** walkers on several nodes (`tcp://`).
-9. **[ON HOLD, user 2026-11-02: "邻居表哪个问题先挂起来"] Neighbour screening for the hydration CV** (user 2026-11-02: "可以挖一挖。。。 邻居表 是可以 ***次更新一下的"): proposal `docs/design_neighbor_hydration.md` (no code). TorchForce 1.5.1 cannot take a new list from outside (no updateParametersInContext / setModule), so the proposal recommends a stateless per-step sphere pre-screen (exact by the triangle inequality, fixed capacity K) over a list refreshed every N calls; open user decisions: B vs A2, overflow handling, card for V-B0.
-
-10. **MOLINK leg (user 2026-11-05: "明确 MOLINK 做起来 多个方法 都做起来")**: design `docs/design_molink_leg.md` (plan §0.1.1 / §7 / §13 revised). **M1 done 2026-11-05 (correctness, `experiments/2026-11-05_molink_m1/RESULTS.md`)**: module `ost_geom_bias` (distance / angle / torsion / position, harmonic / walls), `PathAMolink`, `run.force_backend` (K1 as proposed), backend in the identity; parity with TorchForce within its own mixed-vs-double noise, SegmentRunner resume bitwise, api round trip; same-card timing not done; **M2 done 2026-11-05 (correctness; K2 = (a), user "走 a"; `experiments/2026-11-05_molink_m2/RESULTS.md`)**: metad / opes_metad (`PathBMolink`) and eabf 1D / 2D (`PathBEABFMolink`) on MOLINK, parity with PathBMetaD / PathBEABF within their own mixed-vs-double noise, strict Sidecar MetaD and 2D eABF crash + resume bitwise; per-step timing not measured; M3 heavy CVs; M4 api + 5090 ledger.
-11. **MOLINK leg, scaled up (user 2026-11-10: "我 觉得 不是不可以 我们往大做一做")**: roadmap `spilopelia_GPU_CV_Atlas_2026-11-10.md`; adoption and order in `docs/design_molink_leg.md` §3.2: A1 native hydration (full W × L, warp prefix / suffix product) → A2 COM / CENTER + COMBINE → A3 PATHMSD → A4 secondary optimal / simple → A5 neighbour engine (handed to molink, user 2026-11-10 "已经丢给molink 那面了": OpenMM's own neighbour list through the MOLINK ABI) → A6 Q4 / Q6 → P2 / P3. **A1 done 2026-11-10 (correctness; user "同意")**: module 0.5.0 (cv_kind 10, exact product, ≤ 256 solute atoms per CV), parity with TorchForce within its own mixed-vs-double noise, saturated solvent forces exactly 0, resume bitwise; `tests/molink` 62 passed on 181; `build/molink/` still 0.4.1; RTX 5090 (DHFR, W = 7023): L = 25 MOLINK +0.070 ms/step vs TorchForce +0.263, L = 64 +0.128 vs +0.317, L = 256 +0.482 vs +0.591; module 0.6.1 (hydKernel skips its second pass for solvent atoms outside the window, reciprocal-box minimum image; values unchanged): +0.025 / +0.041 / +0.138 (`experiments/2026-11-10_molink_perf/RESULTS.md`); `experiments/2026-11-10_molink_hydration/RESULTS.md`. `build/molink/` swapped to 0.5.0 (user "收尾的开始收尾"; default-path `tests/molink` 62 passed). **A2 done 2026-11-10 (correctness)**: module 0.6.0, group points (COM / CENTER, ≤ 128 per module) and combine (cv_kind 11); parity with TorchForce / PathBMetaD within their own mixed-vs-double noise, resume bitwise; `tests/molink` 77 passed on 181; `build/molink/` still 0.5.0; `experiments/2026-11-10_molink_a2_groups/RESULTS.md`.
+9. **TorchForce hydration screening remains on hold.** `docs/design_neighbor_hydration.md` is the 11-02 proposal;
+   it has not been implemented. The separately authorised MOLINK neighbour integration is complete for hydration
+   (11-11, 0.7.0 onward), as recorded in the current snapshot; this does not reopen the old TorchForce proposal.
+10. **MOLINK implementation:** M1, M2, pair/DRMSD, RMSD/gyrate, A1 hydration, A2 groups and A3 PATHMSD are complete
+    within their recorded validation scope. Source is 0.8.0. See `docs/design_molink_leg.md` and the current snapshot
+    rather than treating old M1/M2-era “timing not done” notes as current status.
+11. **Atlas:** current adoption/status is in its §0 and §7. A4 done in source 0.8.1 (below). **A6 module 0.8.5 (2026-11-14, `build_v8`, correctness only)**: Steinhardt forces pair by pair (each pair once, 64-bit fixed-point integer atomics: order-free, bitwise reproducible, list == all) and LOCAL pairs on molink's list "stl<CV>"; vs 0.8.4 energies bitwise, forces <= 5.2e-8 relative; full `tests/molink` 148 passed (fulda); RTX 5090 all-pairs overhead 6-29 % lower than 0.8.4 (q6 2000 water O +0.149 -> +0.123, local_q6 2000 +0.264 -> +0.220, local_q6 all 7023 +1.96 -> +1.45 ms/step); the LOCAL list is slower at 500 / 2000 centres and 3 % faster at 7023, default stays all pairs; **`build/molink/` = 0.8.5** (2026-11-14 19:36). **A6 step 2 local_q4 / local_q6 (2026-11-14, correctness)**: design_steinhardt §6, user S2 = (c) (Q_loc = sum s'_ij Re<q~_i, q~_j> / sum s'_ij |q~_i||q~_j|); TorchForce leg + module 0.8.4 (`experiments/2026-11-13_steinhardt/build_v7`, cv_kind 13 with st_local); CPU 15, PLUMED parity 2 (<= 4e-11 forces), MOLINK 11 new tests; full `tests/molink` 145 passed, `tests/torch_backend` 77 passed (fulda); **`build/molink/` = 0.8.4** (2026-11-14 18:42, user "可以"; default path 127 passed, 18 skipped; 0.8.3 backup in `experiments/2026-11-14_local_q/build_molink_0.8.3_backup/`); RTX 5090 (DHFR, local_q6 over 500 / 2000 water O): MOLINK +0.075 / +0.264 ms/step vs TorchForce +1.75 / +36.9; `experiments/2026-11-14_local_q/RESULTS.md`. **A6 q4 / q6 (2026-11-13, correctness mostly done)**: **Update 2026-11-13 late (performance fix closed):** source 0.8.3 = `experiments/2026-11-13_steinhardt/build_v6/` (optional neighbour-list mode `steinhardt_neighbor_list`, list == all pairs bitwise; float prefilter; per-warp compaction with left-to-right per-centre / per-row sums; l-templated Y_lm, no local memory); fulda full `tests/molink` 134 passed; RTX 5090 all pairs q6 500 / 2000 water O and q4wp +0.045 / +0.149 / +0.080 ms/step (was +0.169 / +1.203 / +0.621); list mode is not faster on these cases, default stays all pairs; **`build/molink/` = 0.8.3** (2026-11-13 23:52, user "可以"; 0.8.1 backup `experiments/2026-11-13_steinhardt/build_molink_0.8.1_backup/`; default path on fulda 117 passed, 17 skipped = the two neighbour-list files). Earlier: contract §1.5, `docs/design_steinhardt.md` (user S1 = (b): coordination-weighted mean); TorchForce leg + module 0.8.2 (cv_kind 13); CPU 15, PLUMED parity 3 (<= 1.6e-10), MOLINK 16 tests pass; full `tests/molink` 124 passed, 1 intermittent failure (eABF 2D resume, 3/3 alone; cause not investigated); `build/molink/` still 0.8.1; RTX 5090 (all pairs, DHFR): q6 over 500 / 2000 water O MOLINK +0.169 / +1.203 ms/step vs TorchForce +1.409 / +32.71, q4 2000 water O x 1268 heavy atoms +0.621 vs +14.92; LOCAL_Q not done; `experiments/2026-11-13_steinhardt/RESULTS.md`. **A4 secondary OPTIMAL / SIMPLE done 2026-11-13 (correctness; user chose "A4 写代码")**: module 0.8.1 (`ss_type`; separate `ssRmsdKernel`, the DRMSD kernel unchanged); DHFR parity for drmsd / optimal / simple / mixed within 3x TorchForce's own mixed-vs-double noise, determinism; `tests/molink` 109 passed on 181; **`build/molink/` = 0.8.1** (2026-11-13 14:57, user "落盘"; default path 101 passed, 8 skipped); RTX 5090 (user "跑起来"): alpha optimal / simple MOLINK +0.076 / +0.036 ms/step vs TorchForce +0.485 / +0.294, PLUMED-16 +0.225 / +0.192; beta optimal (11,628 segments) +0.298 vs +1.491, PLUMED-16 +0.447; DRMSD controls unchanged from 11-07; `experiments/2026-11-13_molink_ss_rmsd/RESULTS.md`.
+    Execution/update/Graph and release evidence are tracked separately; 194 entries remain candidates.
 
 ## Known caveats (details in the RESULTS files and the contract)
 
@@ -295,12 +387,25 @@ that: 1.4 s per small write on the loaded NFS).
 **Reference/CPU platform.** TorchForce costs about 300 µs/step there: fine for analytic-model tests, not a
 performance number.
 
+**Resume on large PME systems (found 2026-11-13).** On DHFR (PME, mixed, with or without DeterministicForces) a
+SegmentRunner run resumed from its checkpoint is not bitwise equal to the uninterrupted run, for the TorchForce leg as
+well as MOLINK: rows agree up to the resume step and differ from the next row on (final |dpos| ~3e-6 with
+DeterministicForces). Cause not investigated. The bitwise-resume evidence so far is ala2 / free particles
+(`experiments/2026-11-13_molink_ss_rmsd/RESULTS.md`, `diag_resume.log`).
+
+**OpenMM CUDA leaks a failed Context (found 2026-11-13).** A Context whose creation throws on the CUDA platform
+keeps its CUDA context (~158 MiB each, plain OpenMM 8.5.2 too); dozens of create-error tests exhausted the GPU for later
+tests. Create-error tests now build on the Reference platform (`experiments/2026-11-13_steinhardt/diag_leak*.log`).
+Anything that retries failed Context creation on CUDA in one process will leak the same way.
+
 **Not covered yet:**
-- New pair CVs on GPU / CUDA Graphs; sparse-neighbour scaling; full CV semantic identity on resume.
-- gyrate / position / secondary-structure CVs on GPU / CUDA Graphs and on real proteins (2026-10-25: CPU
-  correctness + frozen-module smoke only); PARABETARMSD, POSITION SCALED_COMPONENTS, GYRATION TYPE variants.
+- Native secondary OPTIMAL / SIMPLE, PARABETARMSD, POSITION SCALED_COMPONENTS, and additional GYRATION TYPE variants.
+- Native CUDA Graph replay/update ablations; broader sparse-neighbour scaling and additional consumers beyond hydration.
+- Separate target-card timings for native gyrate and groups; larger CV batches and broader native-system scaling.
 - path B with CVs spanning molecules: one 2000-step GPU smoke only (2026-10-19);
 - non-periodic MetaD with 2–3 CVs in a full run (grid level only);
-- FES-level checks beyond V6 / O-V4 (1D analytic double well, strict, one walker): async, several walkers, 2D;
+- FES validation outside the recorded method/ensemble scope. Two-dimensional eABF/CZAR has a smooth analytic
+  validation (`experiments/2026-11-04_eabf_2d_fes_v2/RESULTS.md`); its common-mask min_count=5 was selected post hoc.
+  Async and multi-walker FES claims need their own evidence.
 - NPT on path B;
-- large systems.
+- Native performance generalisation beyond the current DHFR workloads.

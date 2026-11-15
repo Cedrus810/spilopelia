@@ -67,7 +67,8 @@ job.run(steps)        # rerunning the same command resumes / extends (existing r
   修改实验脚本".
 - **T6 (config keys).** `run:` gains: platform, precision, cuda_graphs, mode (strict|async), segment_steps,
   checkpoint_every, temperature_K, friction_per_ps, timestep_ps, seed, minimize, walkers (under `sidecar:` as
-  today). Unknown `run:` keys fail closed.
+  today). Unknown `run:` keys fail closed. (Later additions: force_backend, async_checkpoint, trajectory; 2026-11-15
+  hydration_neighbor_list / steinhardt_neighbor_list, MOLINK only, not in the identity: `docs/design_api_neighbor_list.md`.)
 
 ## 3. Resume identity + run provenance (decisions T7–T10)
 

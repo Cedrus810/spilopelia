@@ -12,6 +12,8 @@ Evidence: `experiments/2026-10-25_cv_gyrate_position_secondary/RESULTS.md`.
 Rg = sqrt(Σᵢ wᵢ |xᵢ − c|² / Σᵢ wᵢ) with **unit weights by default** (wᵢ = 1, c = geometric centre,
 denominator N); the `MASS_WEIGHTED` flag (or `MASS` / `WEIGHTS=@Masses`) uses atomic masses both in the centre and
 the sum. PBC: the atom list is made whole by chaining in the given order (local to the action), unless `NOPBC`.
+**Ours since 2026-11-15 (user "A") is the same chaining** (contract §1); until then groups / gyrate were unwrapped relative to
+the first atom, which differed from PLUMED for molecules spanning more than half a box.
 Other TYPE values (TRACE, GTPC_*, ASPHERICITY, …) exist; we do not implement them.
 
 **POSITION** — components x, y, z of one atom (`ATOM=`), each non-periodic. **By default the value is the
