@@ -2,7 +2,7 @@
 
 方案：`docs/design_molink_leg.md` §3.2 的 A2（= 原 M1b）。用户原话：2026-11-10 "你这边可以开始了 收尾的开始收尾 A2  工作量大 开始"。
 
-**状态：正确性完成（181）。5090 计时没做（用 fulda 要用户点头）。`build/molink/` 没换（是 0.5.0），新模块在 `build_v1/`。**
+**状态：正确性完成（181）。5090 计时没做（用 fulda 要用户点头；**2026-11-14 补做：`experiments/2026-11-14_molink_group_timing/RESULTS.md`**）。`build/molink/` 没换（是 0.5.0），新模块在 `build_v1/`。**
 
 ## 语义（和 TorchForce 腿相同，contract §1）
 

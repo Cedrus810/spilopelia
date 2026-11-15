@@ -84,7 +84,7 @@ ptxas（sm_75）：msdKernel 每线程栈 256 B、128 寄存器、26.8 KB shared
 
 - R2 pathmsd；R3 二级结构 optimal / simple。
 - MOLINK RMSD 开销的拆分（nsys / 分段计时）。
-- 和 `plumed driver` 的直接对拍：方案 §3.1 R1 写了"沿用 `tests/plumed_driver` 里已有的参考"，这次没做；TorchForce 腿本身对 `plumed driver` 已验证（`experiments/2026-10-19_rmsd_path/RESULTS.md`：CV ≤ 1e-14），这里对的是 TorchForce 腿和独立的 numpy SVD。
+- 和 `plumed driver` 的直接对拍：方案 §3.1 R1 写了"沿用 `tests/plumed_driver` 里已有的参考"，这次没做（**2026-11-14 补做，通过：`experiments/2026-11-14_molink_plumed_rmsd/RESULTS.md`**）；TorchForce 腿本身对 `plumed driver` 已验证（`experiments/2026-10-19_rmsd_path/RESULTS.md`：CV ≤ 1e-14），这里对的是 TorchForce 腿和独立的 numpy SVD。
 - 原子很多（几千）时一个 block 是否够快：没测。
 
 ## 未确认（Claude 推断）

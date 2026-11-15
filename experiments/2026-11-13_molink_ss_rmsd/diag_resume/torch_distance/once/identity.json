@@ -1,0 +1,42 @@
+{
+ "biases": {
+  "us": {
+   "cvs": [
+    "a"
+   ],
+   "kind": "harmonic",
+   "parameters": {
+    "at": [
+     1.5
+    ],
+    "kappa": [
+     5.0
+    ]
+   },
+   "update_schedule": []
+  }
+ },
+ "cvs": {
+  "a": {
+   "atoms": [
+    4,
+    400
+   ],
+   "kind": "distance",
+   "parameters": {},
+   "pbc": true,
+   "units": "nm"
+  }
+ },
+ "platform": {
+  "name": "CUDA",
+  "precision": "mixed"
+ },
+ "run": {
+  "mode": null,
+  "runner": "segment",
+  "segment_steps": 25,
+  "update_stride": 1,
+  "walkers": 1
+ }
+}
