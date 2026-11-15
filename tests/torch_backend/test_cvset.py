@@ -80,14 +80,55 @@ def test_image_invariance(ala2):
 
 
 def test_group_extent_precondition(ala2):
-    """Group unwrapping relative to the first atom is exact only if every group spans < half a box (spec.cv docstring);
-    check it holds on the test frames so that the comparisons above are meaningful."""
+    """Group chaining (contract §1, 2026-11-15) is exact if consecutive group atoms are < half a box apart (spec.cv
+    docstring); check it holds on the test frames so that the comparisons above are meaningful."""
     from om_sampling.cv.reference import mic
     for c in ala2.cvs:
         if c.kind == "combine":
             continue
         for e in c.atoms:
-            if isinstance(e, tuple):
-                ext = max(np.abs(mic(f[list(e)] - f[e[0]], ala2.box)).max() for f in ala2.frames)
-                print(f"  {c.name}: group {e} max |offset from first atom| {ext:.3f} nm (half box {ala2.box[0, 0] / 2:.3f})")
+            if isinstance(e, tuple) and len(e) > 1:
+                ext = max(np.abs(mic(f[list(e[1:])] - f[list(e[:-1])], ala2.box)).max() for f in ala2.frames)
+                print(f"  {c.name}: group {e} max |step between consecutive atoms| {ext:.3f} nm (half box {ala2.box[0, 0] / 2:.3f})")
                 assert ext < ala2.box[0, 0] / 2
+
+
+def test_group_wider_than_half_box():
+    """2026-11-15 (user "A"): a whole chain molecule spanning ~3.5x half the box (consecutive atoms 0.25 nm apart),
+    wrapped atom by atom by random lattice vectors: gyrate (geometric / mass) and a COM distance from CVSet (plain and
+    scripted) equal the values of the unwrapped chain (raw coordinates; the COM distance is minimum-imaged between the
+    two points as every distance, §1) and the numpy reference; the old rule
+    (relative to the first atom) gives different numbers, so the test separates the two."""
+    import torch
+    from om_sampling.backends.torch import CVSet
+    from om_sampling.cv import resolve
+    from om_sampling.cv.reference import evaluate, mic
+    from om_sampling.spec import CVSpec
+    box = np.array([[2.0, 0.0, 0.0], [0.3, 2.1, 0.0], [-0.2, 0.4, 2.2]])
+    rng = np.random.default_rng(71)
+    n = 30
+    steps = rng.normal(0, 1, (n - 1, 3))
+    steps = 0.25 * steps / np.linalg.norm(steps, axis=1, keepdims=True) + np.array([0.2, 0.05, 0.0])
+    whole = np.vstack([np.zeros(3), np.cumsum(steps, 0)]) + 1.0
+    masses = rng.choice([1.008, 12.01, 14.01, 16.0], n)
+    wrapped = whole + rng.integers(-2, 3, (n, 3)) @ box
+    half = 0.5 * min(box[0, 0], box[1, 1], box[2, 2])
+    span = np.abs(whole - whole[0]).max()
+    assert span > 3 * half and np.linalg.norm(steps, axis=1).max() < half
+    grp = tuple(range(n))
+    cvs = resolve([CVSpec("g", "gyrate", grp, True, {}), CVSpec("gm", "gyrate", grp, True, {"center": "mass"}),
+                   CVSpec("d", "distance", (grp[:10], grp[-10:]), True, {})], n_atoms=n)
+    raw = evaluate(cvs, whole, None, masses, use_pbc=False)                # the unwrapped molecule
+    com = lambda g: (masses[list(g)][:, None] * whole[list(g)]).sum(0) / masses[list(g)].sum()
+    raw["d"] = float(np.linalg.norm(mic(com(grp[-10:]) - com(grp[:10]), box)))   # between points: minimum image (§1)
+    ref = evaluate(cvs, wrapped, box, masses)
+    for m in (CVSet(cvs, masses, True), torch.jit.script(CVSet(cvs, masses, True))):
+        s = m(torch.tensor(wrapped), torch.tensor(box)).numpy()
+        for i, c in enumerate(cvs):
+            assert abs(s[i] - raw[c.name]) <= 1e4 * EPS64 * max(1, abs(raw[c.name])), c.name
+            assert abs(ref[c.name] - raw[c.name]) <= 1e4 * EPS64 * max(1, abs(raw[c.name])), c.name
+    old = wrapped[0] + mic(wrapped - wrapped[0], box)                      # the pre-2026-11-15 rule
+    old_rg = np.sqrt(((old - old.mean(0)) ** 2).sum(1).mean())
+    print(f"\n  chain span {span:.2f} nm (half box {half:.2f}): Rg {raw['g']:.4f}, Rg(mass) {raw['gm']:.4f}, d {raw['d']:.4f}; "
+          f"old first-atom rule Rg {old_rg:.4f}")
+    assert abs(old_rg - raw["g"]) > 0.1

@@ -12,8 +12,8 @@ numpy reference (cv/reference.py: SVD Kabsch, independent of the quaternion rout
      float32-rounded positions the module sees (MOLINK ABI): generic, 180-degree rotation (q = (0,1,0,0)), identical
      structures (d = 0), collinear and planar structures (degenerate eigenvalues; squared, w' = w);
   4. create errors are reported by reason;
-  5. runner: SegmentRunner with an rmsd umbrella, uninterrupted vs checkpoint + resume: bitwise;
-  6. pathmsd is still refused by name (R2).
+  5. runner: SegmentRunner with an rmsd umbrella, uninterrupted vs checkpoint + resume: bitwise.
+(pathmsd, refused here until 0.8.0, is tested in test_molink_pathmsd.py.)
 Needs OM_ES_MOLINK_BUILD and the 0.4.0 module (OM_ES_MOLINK_MODULES pointing at a build of it).
 """
 import json
@@ -257,7 +257,10 @@ def _module_context(config):
     f.addGlobalParameter("k", 1.0)
     f.addGlobalParameter("a", 0.0)
     s.addForce(f)
-    return _context(s, "mixed", False)
+    # Reference platform: a Context whose creation fails on CUDA leaks its CUDA context in OpenMM 8.5.2 (~158 MiB each,
+    # plain OpenMM too; experiments/2026-11-13_steinhardt/diag_leak*.log); dozens of create-error tests then exhausted
+    # the GPU for every later test. The module's create (and its reason strings) is the same on Reference.
+    return mm.Context(s, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
 
 
 @pytest.mark.parametrize("change,reason", [
@@ -269,7 +272,7 @@ def _module_context(config):
     ({"msd_cv": [], "msd_optimal": [], "msd_squared": [], "msd_whole": [], "msd_n": [], "msd_atoms": [],
       "msd_ref": [], "msd_align": [], "msd_displace": []}, "has no msd_\\* entry"),
     ({"msd_squared": []}, "one entry per RMSD CV"),
-    ({"cv_kind": [12]}, "cv_kind must be 0..11"),
+    ({"cv_kind": [14]}, "cv_kind must be 0..13"),
 ])
 def test_create_errors(change, reason):
     good = {"cv_kind": [9], "cv_atoms": [-1, -1, -1, -1], "cv_pbc": [0], "term_cv": [0], "term_kind": [0],
@@ -325,17 +328,3 @@ def test_runner_resume_bitwise():
     print(f"\n  runner: max |dpos| {np.abs(pa_ - pb).max():.1e}, |dvel| {np.abs(va - vb).max():.1e}, colvar identical "
           f"{ca == cb}; r {rows[:, 3].min():.3f}..{rows[:, 3].max():.3f}")
     assert np.array_equal(pa_, pb) and np.array_equal(va, vb) and ca == cb
-
-
-# ---------------------------------------------------------------- 6. pathmsd still refused
-
-def test_pathmsd_refused():
-    from om_sampling.runtime.molink_force import PathAMolink
-    from om_sampling.cv.path import path_cv
-    from om_sampling.spec import BiasSpec
-    rng = np.random.default_rng(3)
-    frames = [rng.normal(0, 0.3, (5, 3)).tolist() for _ in range(3)]
-    cvs = list(path_cv("p", list(range(5)), lam=50.0, frames=frames, pbc=False))
-    biases = [BiasSpec("h", "harmonic", ("ps",), {"kappa": [10.0], "at": [2.0]})]
-    with pytest.raises(ValueError, match="has no MOLINK module yet"):
-        PathAMolink(cvs, biases, _free_system(5, False), None, readout_device="cpu")

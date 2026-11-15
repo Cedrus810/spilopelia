@@ -74,6 +74,15 @@ def resolve_cv(cv: CVSpec, topology=None, n_atoms: int | None = None) -> CVSpec:
         bad = [a for a in flat if not 0 <= a < n_atoms]
         if bad:
             raise ValueError(f"CV {cv.name}: atom indices {bad} out of range (System has {n_atoms})")
+    if cv.kind in ("q4", "q6", "local_q4", "local_q6"):   # contract §1.5: groups of single atoms
+        atoms = tuple(a if isinstance(a, tuple) else (a,) for a in atoms)
+        for g in atoms:
+            if len(set(g)) != len(g):
+                raise ValueError(f"CV {cv.name}: duplicate atoms in a group")
+        if len(set(atoms[0]) | set(atoms[-1])) < 2:     # some centre i and neighbour j != i must exist
+            raise ValueError(f"CV {cv.name}: no non-self pairs")
+        if cv.kind.startswith("local_") and len(atoms[0]) < 2:   # LOCAL pairs are centre pairs i != j
+            raise ValueError(f"CV {cv.name}: {cv.kind} needs at least two centres (LOCAL pairs)")
     if cv.kind == "hydration":
         atoms = tuple(a if isinstance(a, tuple) else (a,) for a in atoms)
         common = sorted(set(atoms[0]) & set(atoms[1]))

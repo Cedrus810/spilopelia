@@ -8,7 +8,7 @@ CENTER) of distance / angle / torsion / position and COMBINE in ost_geom_bias 0.
      no bias uses directly); bound 3x TorchForce's own mixed-vs-double difference + 1e3 eps; readout vs numpy;
      determinism;
   2. split groups: free particles of different masses in a triclinic box, four clusters wrapped onto other cell faces
-     (groups unwrapped against their first atom, contract §1);
+     (groups made whole by chaining since module 0.8.6, contract §1);
   3. path B: a 2D metad table over (COM distance, COMBINE) on PathBMolink vs PathBMetaD;
   4. create errors by reason;
   5. runner: SegmentRunner with a COMBINE umbrella over COM distances and a schedule, uninterrupted vs resume: bitwise.
@@ -207,7 +207,7 @@ GOOD = {"cv_kind": [0, 11], "cv_atoms": [-1, 3, -1, -1, -1, -1, -1, -1], "cv_grp
     ({"comb_cv": [], "comb_arg": [], "comb_coef": [], "comb_off": [], "comb_pow": [], "comb_period": []},
      "has no comb_\\* row"),
     ({"cv_kind": [6, 11]}, "group points only for"),
-    ({"cv_kind": [0, 12]}, "cv_kind must be 0..11"),
+    ({"cv_kind": [0, 14]}, "cv_kind must be 0..13"),
 ])
 def test_create_errors(change, reason):
     _module_context(GOOD)       # the unchanged config creates

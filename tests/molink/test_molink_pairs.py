@@ -204,7 +204,10 @@ def _module_context(config):
     f.addGlobalParameter("k", 1.0)
     f.addGlobalParameter("a", 0.0)
     s.addForce(f)
-    return _context(s, "mixed", False)
+    # Reference platform: a Context whose creation fails on CUDA leaks its CUDA context in OpenMM 8.5.2 (~158 MiB each,
+    # plain OpenMM too; experiments/2026-11-13_steinhardt/diag_leak*.log); dozens of create-error tests then exhausted
+    # the GPU for every later test. The module's create (and its reason strings) is the same on Reference.
+    return mm.Context(s, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
 
 
 @pytest.mark.parametrize("change,reason", [

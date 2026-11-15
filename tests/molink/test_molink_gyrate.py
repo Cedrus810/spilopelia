@@ -1,6 +1,6 @@
 """MOLINK leg M3+ gyrate (user 2026-11-08 "gyrate 做" / "顺序接着做 gyrate"): PLUMED GYRATION TYPE=RADIUS (contract
-§1.3) in ost_geom_bias 0.4.1 as a kind-9 MSD entry (reference 0, SIMPLE, atoms made whole against the first atom,
-msd_whole 2) vs the TorchForce leg (backends/torch/cvset.py) and the numpy reference (cv/reference.py).
+§1.3) in ost_geom_bias 0.4.1 as a kind-9 MSD entry (reference 0, SIMPLE, atoms made whole - since
+module 0.8.6 by chaining, msd_whole 1; 0.4.1-0.8.5 against the first atom, msd_whole 2) vs the TorchForce leg (backends/torch/cvset.py) and the numpy reference (cv/reference.py).
 
   1. parity (DHFR, periodic): gyrate geometric over 80 CA, gyrate mass-weighted over 400+ heavy atoms (> 256), an
      rmsd sharing the CA (both kinds in one module); bound as test_molink_rmsd (3x TorchForce's own mixed-vs-double
@@ -8,7 +8,10 @@ msd_whole 2) vs the TorchForce leg (backends/torch/cvset.py) and the numpy refer
   2. split cluster: free particles of different masses in a triclinic box, wrapped onto other cell faces: geometric
      and mass-weighted gyrate vs TorchForce and numpy;
   3. create error: msd_whole outside 0..2.
-Needs OM_ES_MOLINK_BUILD and the 0.4.1 module.
+  4. (module 0.8.6, user 2026-11-15 "A": groups made whole by PLUMED's chaining) a whole chain molecule spanning ~5x
+     half the box, wrapped atom by atom: gyrate (geometric / mass) and a COM distance on both legs equal the unwrapped
+     molecule; the old first-atom rule differs.
+Needs OM_ES_MOLINK_BUILD and the 0.4.1 module (4.: 0.8.6).
 """
 import os
 
@@ -103,3 +106,42 @@ def test_create_error_whole_mode():
     _module_context(good)
     with pytest.raises(Exception, match="msd_whole must be 0 \\(none\\), 1 \\(chaining\\) or 2"):
         _module_context(dict(good, msd_whole=[3]))
+
+
+def test_group_wider_than_half_box():
+    from om_sampling.cv.reference import evaluate, mic
+    from om_sampling.spec import BiasSpec, CVSpec
+    n = 40
+    rng = np.random.default_rng(73)
+    steps = rng.normal(0, 1, (n - 1, 3))
+    steps = 0.25 * steps / np.linalg.norm(steps, axis=1, keepdims=True) + np.array([0.15, 0.05, 0.02])
+    whole = np.vstack([np.zeros(3), np.cumsum(steps, 0)]) + 1.0
+    masses = rng.choice([1.008, 12.01, 14.01, 16.0], n)
+    half = 0.5 * min(BOX[0, 0], BOX[1, 1], BOX[2, 2])
+    span = np.abs(whole - whole[0]).max()
+    assert span > 3 * half and np.linalg.norm(steps, axis=1).max() < half
+
+    def make():
+        s = _free_system(n, True)
+        for i in range(n):
+            s.setParticleMass(i, masses[i])
+        return s
+
+    grp = tuple(range(n))
+    cvs = [CVSpec("g", "gyrate", grp, True, {}), CVSpec("gm", "gyrate", grp, True, {"center": "mass"}),
+           CVSpec("d", "distance", (grp[:12], grp[-12:]), True, {})]
+    biases = [BiasSpec("h", "harmonic", ("g", "gm", "d"), {"kappa": [50.0, 50.0, 50.0], "at": [2.0, 2.0, 5.0]})]
+    legs = _legs(cvs, biases, make, None, BOX)
+    frames = [whole + rng.normal(0, 0.01, (n, 3)) + rng.integers(-2, 3, (n, 3)) @ BOX for _ in range(6)]
+    s_np = _compare(legs, frames, ["g", "gm", "d"], legs[("torch", "double")][0], BOX, tag="chain wider than half a box")
+    pa = legs[("torch", "double")][0]
+    raw = evaluate(pa.cvs, whole, None, masses, use_pbc=False)
+    com = lambda g: (masses[list(g)][:, None] * whole[list(g)]).sum(0) / masses[list(g)].sum()
+    raw["d"] = float(np.linalg.norm(mic(com(grp[-12:]) - com(grp[:12]), BOX)))   # between points: minimum image (§1)
+    ref0 = evaluate(pa.cvs, whole + rng.integers(-2, 3, (n, 3)) @ BOX, BOX, masses)
+    old = frames[0][0] + mic(frames[0] - frames[0][0], BOX)
+    old_rg = np.sqrt(((old - old.mean(0)) ** 2).sum(1).mean())
+    print(f"  span {span:.2f} nm (half box {half:.2f}); Rg {s_np[0, 0]:.4f} (old first-atom rule {old_rg:.4f})")
+    for c in ("g", "gm", "d"):
+        assert abs(ref0[c] - raw[c]) <= 1e-9 * max(1, abs(raw[c])), c
+    assert abs(old_rg - s_np[0, 0]) > 0.1

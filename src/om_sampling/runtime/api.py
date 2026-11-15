@@ -11,6 +11,9 @@
 Config keys (T6): the `run:` block accepts exactly platform, precision, cuda_graphs, mode (strict | async),
 segment_steps, checkpoint_every, steps, temperature_K, friction_per_ps, timestep_ps, seed, minimize, trajectory,
 async_checkpoint (default true: checkpoint files written by a background thread, docs/design_async_checkpoint.md),
+hydration_neighbor_list / steinhardt_neighbor_list (default false; MOLINK only, refused with force_backend torch; the
+MOLINK modules take those CVs' pairs from molink's neighbor lists - same numbers as all pairs, so they are recorded in
+run.json but not part of the run identity; needs molink's np- build; docs/design_api_neighbor_list.md, user N1 = (a)),
 force_backend (torch | molink, default torch; molink = the MOLINK leg, docs/design_molink_leg.md: static biases, metad /
 opes_metad tables and eabf (M1, M2a, M2b), CVs of the M1 kinds only; needs OM_ES_MOLINK_BUILD; recorded in run.json and, when molink, in the identity's platform section);
 unknown keys fail closed. run.trajectory {every_steps, atoms, file} (2026-11-02): DCD frames of the boundary readout,
@@ -63,7 +66,8 @@ from ..spec.config import Config, config_from_dict, dump_config, load_config
 
 RUN_KEYS = ("platform", "precision", "cuda_graphs", "mode", "segment_steps", "checkpoint_every", "steps",
             "temperature_K", "friction_per_ps", "timestep_ps", "seed", "minimize", "trajectory", "force_backend",
-            "async_checkpoint")
+            "async_checkpoint", "hydration_neighbor_list", "steinhardt_neighbor_list")
+NEIGHBOR_KEYS = ("hydration_neighbor_list", "steinhardt_neighbor_list")   # docs/design_api_neighbor_list.md (molink only)
 FORCE_BACKENDS = ("torch", "molink")   # docs/design_molink_leg.md K1 (as proposed); molink needs OM_ES_MOLINK_BUILD
 MINIMIZE_DEFAULTS = {"tolerance": 10.0, "max_steps": 200}   # the values the ala2 examples always used
 SEED_VELOCITY_OFFSET = 1_000_000                            # T4: velocity seed = seed + offset + walker id
@@ -247,12 +251,21 @@ class Job:
                     "seed": int(opt("seed", seed, 20261025)), "minimize": _minimize_opts(run.get("minimize")),
                     "trajectory": run.get("trajectory"), "force_backend": run.get("force_backend", "torch"),
                     "async_checkpoint": None if run.get("async_checkpoint") is None else bool(run["async_checkpoint"])}
+        for k in NEIGHBOR_KEYS:                     # docs/design_api_neighbor_list.md N-a / N-b
+            v = run.get(k, False)
+            if not isinstance(v, bool):
+                raise ValueError(f"run.{k} must be true or false")
+            run_opts[k] = v
         missing = [k for k in ("segment_steps", "temperature_K", "friction_per_ps", "timestep_ps")
                    if run_opts[k] is None]
         if missing:
             raise ValueError(f"run: is missing {missing} (required by the api; T6)")
         if run_opts["force_backend"] not in FORCE_BACKENDS:
             raise ValueError(f"run.force_backend {run_opts['force_backend']!r}: one of {FORCE_BACKENDS}")
+        on = [k for k in NEIGHBOR_KEYS if run_opts[k]]
+        if on and run_opts["force_backend"] != "molink":
+            raise ValueError(f"run.{on[0]}: neighbor lists exist only on the MOLINK leg (force_backend: molink); "
+                             "the TorchForce leg evaluates every pair (docs/design_api_neighbor_list.md N-b)")
         if run_opts["mode"] not in ("strict", "async"):
             raise ValueError(f"run.mode {run_opts['mode']!r}: 'strict' or 'async'")
         if int(run_opts["segment_steps"]) < 1:
@@ -319,7 +332,8 @@ class Job:
         graphs = bool(ro["cuda_graphs"])
         if ro["force_backend"] == "molink":
             from .molink_force import PathAMolink
-            pa = PathAMolink.from_config(self.config, self.system, self.topology)
+            nl = {k: ro[k] for k in NEIGHBOR_KEYS}           # not part of the run identity (N1 = (a)): same numbers
+            pa = PathAMolink.from_config(self.config, self.system, self.topology, **nl)
         else:
             pa = PathABias.from_config(self.config, self.system, self.topology, cuda_graphs=graphs)
         table = [b for b in self.config.biases if b.kind in TABLE_KINDS]
@@ -329,7 +343,7 @@ class Job:
             spec = (table or ext)[0]
             if ro["force_backend"] == "molink":
                 from .molink_force import PathBEABFMolink, PathBMolink
-                metad = (PathBMolink if table else PathBEABFMolink)(pa, spec, self.system)
+                metad = (PathBMolink if table else PathBEABFMolink)(pa, spec, self.system, **nl)
             else:
                 metad = (PathBMetaD if table else PathBEABF)(pa, spec, self.system, cuda_graphs=graphs)
         integ = mm.LangevinMiddleIntegrator(ro["temperature_K"] * u.kelvin,
@@ -388,6 +402,8 @@ class Job:
                        "walkers": self.walkers, "precision": self.run_opts["precision"],
                        "checkpoint_every": self.run_opts["checkpoint_every"],
                        "minimize": self.run_opts["minimize"], "force_backend": self.run_opts["force_backend"],
+                       "hydration_neighbor_list": self.run_opts["hydration_neighbor_list"],
+                       "steinhardt_neighbor_list": self.run_opts["steinhardt_neighbor_list"],
                        "async_checkpoint": (True if self.run_opts["async_checkpoint"] is None
                                             else self.run_opts["async_checkpoint"])}}
         p = os.path.join(self.outdir, "run.json")

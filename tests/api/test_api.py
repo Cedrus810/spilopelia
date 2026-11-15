@@ -330,6 +330,19 @@ def test_wiring_fail_closed(tmp_path):
         Job.from_config(_cfg(_raw(minimize={"wat": 1})), system=sys3, positions=POS, outdir=str(tmp_path / "x8"))
 
 
+def test_neighbor_list_keys_fail_closed(tmp_path):
+    """docs/design_api_neighbor_list.md N-a / N-b: the two run: keys exist, take booleans only, and are refused on the
+    TorchForce leg (no neighbor lists there)."""
+    from om_sampling.runtime.api import Job
+    for k in ("hydration_neighbor_list", "steinhardt_neighbor_list"):
+        with pytest.raises(ValueError, match="neighbor lists exist only on the MOLINK leg"):
+            Job.from_config(_cfg(_raw(**{k: True})), system=_system(), positions=POS, outdir=str(tmp_path / k))
+        with pytest.raises(ValueError, match=f"run.{k} must be true or false"):
+            Job.from_config(_cfg(_raw(**{k: 1})), system=_system(), positions=POS, outdir=str(tmp_path / (k + "1")))
+    Job.from_config(_cfg(_raw(hydration_neighbor_list=False, steinhardt_neighbor_list=False)), system=_system(),
+                    positions=POS, outdir=str(tmp_path / "off"))        # false is accepted on the TorchForce leg
+
+
 # ---- V-T4: provenance contents against the live environment
 def test_run_json_and_identity_contents(base_run):
     import openmm as mm
@@ -352,6 +365,8 @@ def test_run_json_and_identity_contents(base_run):
     assert rec["code"] == {"om_sampling": om_sampling.__version__, "OM_ES_CODE_VERSION": None}
     assert rec["platform"] == {"name": "Reference", "properties": {}}
     assert rec["seeds"] == {"base": SEED, "integrator": SEED, "velocity": SEED + 1_000_000}
+    # docs/design_api_neighbor_list.md: recorded in run.json (default false), not part of the identity (N1 = (a))
+    assert rec["run"]["hydration_neighbor_list"] is False and rec["run"]["steinhardt_neighbor_list"] is False
     ident = json.load(open(os.path.join(base_run, "identity.json")))
     assert set(ident) == {"cvs", "biases", "run", "platform"}
     assert ident["cvs"]["d1"] == {"kind": "distance", "atoms": [0, 1], "pbc": False, "parameters": {},

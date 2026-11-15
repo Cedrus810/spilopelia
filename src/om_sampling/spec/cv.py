@@ -7,9 +7,11 @@ Conventions (fixed, tested):
     combine -> sum_i c_i * diff(x_i, p_i)^n_i (PLUMED COMBINE; diff wraps periodic arguments), non-periodic output.
   * a point is one atom or a group; a group is its mass-weighted center (PLUMED COM) or, with
     parameters["center"] == "geometric", its geometric center (PLUMED CENTER).
-  * pbc=True (PLUMED default): minimum image for vectors between points, and group atoms are unwrapped relative to the
-    group's first atom before averaging (PLUMED makes groups whole by chaining consecutive atoms; identical as long as
-    the group spans less than half a box). Has no effect when the System is not periodic.
+  * pbc=True (PLUMED default): minimum image for vectors between points, and group atoms are made whole before
+    averaging by PLUMED's chaining in the given order, X_i = X_{i-1} + mic(x_i - x_{i-1}) (user 2026-11-15 "A"; until
+    then relative to the group's first atom, which broke molecules spanning more than half a box). Correct whenever
+    consecutive atoms of the group are less than half a box apart (list atoms in molecule order). Has no effect when
+    the System is not periodic.
 """
 from __future__ import annotations
 
@@ -21,10 +23,14 @@ GEOMETRIC_KINDS = {"distance": 2, "angle": 3, "torsion": 4}
 PAIR_KINDS = ("coordination", "contacts")
 RMSD_KINDS = ("rmsd", "pathmsd")
 SS_KINDS = ("alpharmsd", "antibetarmsd")
-KINDS = tuple(GEOMETRIC_KINDS) + PAIR_KINDS + RMSD_KINDS + SS_KINDS + ("gyrate", "position", "hydration", "combine")
+STEINHARDT_KINDS = ("q4", "q6", "local_q4", "local_q6")
+LOCAL_Q_KINDS = ("local_q4", "local_q6")
+KINDS = (tuple(GEOMETRIC_KINDS) + PAIR_KINDS + RMSD_KINDS + SS_KINDS + ("gyrate", "position", "hydration", "combine")
+         + STEINHARDT_KINDS)
 DEFAULT_UNITS = {"distance": "nm", "angle": "rad", "torsion": "rad", "combine": "",
                  "coordination": "", "contacts": "", "rmsd": "nm", "pathmsd": "",
-                 "gyrate": "nm", "position": "nm", "alpharmsd": "", "antibetarmsd": "", "hydration": ""}
+                 "gyrate": "nm", "position": "nm", "alpharmsd": "", "antibetarmsd": "", "hydration": "",
+                 "q4": "", "q6": "", "local_q4": "", "local_q6": ""}
 RMSD_TYPES = ("optimal", "simple")
 SS_TYPES = ("drmsd", "optimal", "simple")
 POSITION_COMPONENTS = ("x", "y", "z")
@@ -76,6 +82,14 @@ class CVSpec:
             N = sum_i [1 - prod_j (1 - S(r_ij))], S = 1 for r <= r_on, 0 for r >= r_off, quintic smoothstep in r^2
             between: each solvent atom counts at most once (-> the hard count of solvent atoms within (r_on+r_off)/2
             of any solute atom as r_off - r_on -> 0). Dimensionless.
+        q4 / q6 -> Steinhardt order parameter (contract §1.5, docs/design_steinhardt.md): atoms = (centres,) or
+            (centres, neighbours) (PLUMED SPECIES / SPECIESA + SPECIESB; self pairs never count); switch = the pair-CV
+            switch with "r0", even "nn" (default 6) and a required "cutoff_start" < "cutoff" (nm). Value = the
+            coordination-weighted mean sum_i |q~_l(i)| / sum_i n_i (user decision S1 = (b), 2026-11-13).
+        local_q4 / local_q6 -> PLUMED LOCAL_Q (docs/design_steinhardt.md §6): q~(i) as for q4 / q6 (same atoms and
+            switch keys); LOCAL pairs = centre pairs i != j with a second §1.1 switch "local_r0", even "local_nn"
+            (default 6), required "local_cutoff_start" < "local_cutoff" (nm). Value = sum_{i!=j} s'_ij Re<q~(i), q~(j)>
+            / sum_{i!=j} s'_ij |q~(i)| |q~(j)| (user decision S2 = (c), 2026-11-14), 0 if every weight is 0.
     """
     name: str
     kind: str
@@ -122,6 +136,9 @@ class CVSpec:
         elif self.kind == "hydration":
             self._init_hydration()
             return
+        elif self.kind in STEINHARDT_KINDS:
+            self._init_steinhardt()
+            return
         elif self.kind in ("gyrate", "position"):
             default_center = "geometric" if self.kind == "gyrate" else "mass"   # PLUMED GYRATION: unit weights
             if p.get("center", default_center) not in CENTERS:
@@ -162,6 +179,46 @@ class CVSpec:
         if not (math.isfinite(on) and math.isfinite(off) and 0 <= on < off):
             raise ValueError(f"CV {self.name}: need finite 0 <= r_on < r_off (nm)")
         p.update(r_on=on, r_off=off)
+
+    def _init_steinhardt(self):
+        """One or two atom groups and the §1.1 switch with a required cutoff (contract §1.5); local_q*: also the
+        LOCAL switch local_r0 / local_nn / local_cutoff_start / local_cutoff (docs/design_steinhardt.md §6)."""
+        p = self.parameters
+        allowed = {"r0", "nn", "cutoff_start", "cutoff"}
+        if self.kind in LOCAL_Q_KINDS:
+            allowed |= {"local_" + k for k in ("r0", "nn", "cutoff_start", "cutoff")}
+        if set(p) - allowed:
+            raise ValueError(f"CV {self.name}: unknown parameters {sorted(set(p) - allowed)}")
+        if isinstance(self.atoms, str) or len(self.atoms) not in (1, 2):
+            raise ValueError(f"CV {self.name}: {self.kind} needs atoms = (centres,) or (centres, neighbours)")
+        if "r0" not in p or not math.isfinite(float(p["r0"])) or float(p["r0"]) <= 0:
+            raise ValueError(f"CV {self.name}: r0 must be finite and > 0 (nm)")
+        p["r0"] = float(p["r0"])
+        nn = p.get("nn", 6)
+        if isinstance(nn, bool) or not isinstance(nn, int) or nn < 2 or nn % 2:
+            raise ValueError(f"CV {self.name}: nn must be a positive even integer >= 2")
+        p["nn"] = nn
+        if "cutoff" not in p or "cutoff_start" not in p:
+            raise ValueError(f"CV {self.name}: {self.kind} needs cutoff_start and cutoff (nm): the switch must reach 0 "
+                             "smoothly (contract §1.5)")
+        start, end = float(p["cutoff_start"]), float(p["cutoff"])
+        if not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end):
+            raise ValueError(f"CV {self.name}: need finite 0 <= cutoff_start < cutoff (nm)")
+        p.update(cutoff_start=start, cutoff=end)
+        if self.kind in LOCAL_Q_KINDS:
+            if "local_r0" not in p or not math.isfinite(float(p["local_r0"])) or float(p["local_r0"]) <= 0:
+                raise ValueError(f"CV {self.name}: local_r0 must be finite and > 0 (nm)")
+            p["local_r0"] = float(p["local_r0"])
+            nn = p.get("local_nn", 6)
+            if isinstance(nn, bool) or not isinstance(nn, int) or nn < 2 or nn % 2:
+                raise ValueError(f"CV {self.name}: local_nn must be a positive even integer >= 2")
+            p["local_nn"] = nn
+            if "local_cutoff" not in p or "local_cutoff_start" not in p:
+                raise ValueError(f"CV {self.name}: {self.kind} needs local_cutoff_start and local_cutoff (nm)")
+            start, end = float(p["local_cutoff_start"]), float(p["local_cutoff"])
+            if not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end):
+                raise ValueError(f"CV {self.name}: need finite 0 <= local_cutoff_start < local_cutoff (nm)")
+            p.update(local_cutoff_start=start, local_cutoff=end)
 
     def _init_pairs(self):
         """Static complete pairs; see docs/physics_contract.md for the switch and cutoff semantics."""

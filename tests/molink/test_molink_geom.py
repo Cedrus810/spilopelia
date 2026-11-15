@@ -142,16 +142,15 @@ def test_set_parameter_next_evaluation():
 
 def test_refusals():
     """A kind without a module is refused by name, never computed by TorchForce (gyrate until 0.4.1, hydration until
-    0.5.0, combine and group points until 0.6.0; pathmsd is still without one)."""
-    from om_sampling.cv.path import path_cv
-    from om_sampling.runtime.molink_force import PathAMolink
-    from om_sampling.spec import BiasSpec
-    rng = np.random.default_rng(3)
-    frames = [rng.normal(0, 0.3, (3, 3)).tolist() for _ in range(3)]
-    cvs = list(path_cv("p", [0, 1, 2], lam=50.0, frames=frames, pbc=False))
-    biases = [BiasSpec("h", "harmonic", ("ps",), {"kappa": [10.0], "at": [2.0]})]
-    with pytest.raises(ValueError, match="kind 'pathmsd' has no MOLINK module"):
-        PathAMolink(cvs, biases, _system(False), None, readout_device="cpu")
+    0.5.0, combine and group points until 0.6.0, pathmsd until 0.8.0). Since 0.8.0 every CVSpec kind has a module (the
+    secondary-structure types optimal / simple are refused in test_molink_secondary), so the branch is exercised with a
+    made-up kind handed to the assembler directly."""
+    from types import SimpleNamespace
+    from om_sampling.runtime.molink_force import _cv_entries
+    fake = SimpleNamespace(name="x", kind="made_up", atoms=(0, 1), parameters={}, pbc=False)
+    cfg = {"cv_kind": [], "cv_atoms": [], "cv_pbc": []}
+    with pytest.raises(ValueError, match="kind 'made_up' has no MOLINK module"):
+        _cv_entries(cfg, ["x"], {"x": fake}, False)
 
 
 def test_runner_resume_bitwise():
