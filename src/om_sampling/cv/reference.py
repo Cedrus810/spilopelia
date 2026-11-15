@@ -18,8 +18,8 @@ def point(entry, positions, box, masses, center: str, pbc: bool) -> np.ndarray:
         return positions[entry].astype(np.float64)
     idx = list(entry)
     x = positions[idx].astype(np.float64)
-    if pbc:
-        x = x[0] + mic(x - x[0], box)
+    if pbc:                             # contract §1 (user 2026-11-15 "A"): PLUMED's chaining in the given order
+        x = make_whole(x, box)
     w = np.ones(len(idx)) if center == "geometric" else np.array([masses[i] for i in idx], dtype=np.float64)
     return (w[:, None] * x).sum(0) / w.sum()
 
@@ -68,6 +68,70 @@ def path_sz(x, frames, align, displace, lam: float) -> tuple:
     d = np.array([msd(x, f, a, w, "optimal") for f, a, w in zip(frames, align, displace)])
     e = np.exp(-lam * (d - d.min()))
     return float((np.arange(1, len(d) + 1) * e).sum() / e.sum()), float(-np.log(e.sum()) / lam + d.min())
+
+
+def pair_switch(r2, r0: float, nn: int, start: float, end: float):
+    """Contract §1.1 switch on squared distances: 1 / (1 + (r/r0)^nn) times the quintic taper (start < end)."""
+    r2 = np.asarray(r2, dtype=np.float64)
+    sw = 1.0 / (1.0 + (r2 / r0 ** 2) ** (nn // 2))
+    t = np.clip((r2 - start ** 2) / (end ** 2 - start ** 2), 0.0, 1.0)
+    return sw * (1.0 - t) ** 3 * (1.0 + 3.0 * t + 6.0 * t * t)
+
+
+def steinhardt_vectors(cv, positions, box, pbc: bool):
+    """Per centre atom: (q~(i) as a complex (2l+1)-vector, m = -l..l; n_i) of a q4 / q6 / local_q* CV (contract §1.5).
+    Independent of the module / TorchScript route: scipy.special.sph_harm_y (Condon-Shortley phase, orthonormal)."""
+    from scipy.special import sph_harm_y
+    groups = cv.atoms
+    A, B = list(groups[0]), list(groups[-1])
+    p = cv.parameters
+    l = int(cv.kind[-1])
+    qs, ns = [], []
+    for i in A:
+        js = [j for j in B if j != i]
+        d = positions[js].astype(np.float64) - positions[i].astype(np.float64)
+        if pbc:
+            d = mic(d, box)
+        r2 = (d * d).sum(1)
+        sig = pair_switch(r2, p["r0"], p["nn"], p["cutoff_start"], p["cutoff"])
+        keep = sig > 0
+        d, sig = d[keep], sig[keep]
+        r = np.sqrt((d * d).sum(1))
+        theta = np.arccos(np.clip(d[:, 2] / r, -1.0, 1.0))
+        phi = np.arctan2(d[:, 1], d[:, 0])
+        qs.append(np.array([(sig * sph_harm_y(l, m, theta, phi)).sum() for m in range(-l, l + 1)]))
+        ns.append(float(sig.sum()))
+    return np.array(qs).reshape(len(A), 2 * l + 1), np.array(ns)
+
+
+def steinhardt_atoms(cv, positions, box, pbc: bool):
+    """Per centre atom: (|q~(i)|, n_i) of a q4 / q6 CV (contract §1.5)."""
+    qs, ns = steinhardt_vectors(cv, positions, box, pbc)
+    return np.sqrt((np.abs(qs) ** 2).sum(1)), ns
+
+
+def local_q_value(cv, positions, box, pbc: bool) -> float:
+    """local_q4 / local_q6 (docs/design_steinhardt.md §6, user decision S2 = (c)): sum_{i!=j} s'_ij Re<q~(i), q~(j)> /
+    sum_{i!=j} s'_ij |q~(i)| |q~(j)| over centre pairs (by atom index), s' = the LOCAL switch; 0 if every weight is 0."""
+    qs, _ = steinhardt_vectors(cv, positions, box, pbc)
+    norms = np.sqrt((np.abs(qs) ** 2).sum(1))
+    A = list(cv.atoms[0])
+    p = cv.parameters
+    x = positions[A].astype(np.float64)
+    d = x[None, :, :] - x[:, None, :]                     # d[a, b] = x_b - x_a, ordered pairs a != b
+    if pbc:
+        d = mic(d, box)
+    s = pair_switch((d * d).sum(-1), p["local_r0"], p["local_nn"], p["local_cutoff_start"], p["local_cutoff"])
+    np.fill_diagonal(s, 0.0)
+    num = float((s * np.real(qs.conj() @ qs.T)).sum())
+    den = float((s * np.outer(norms, norms)).sum())
+    return num / den if den > 0 else 0.0
+
+
+def steinhardt_value(cv, positions, box, pbc: bool) -> float:
+    """Q = sum_i |q~(i)| / sum_i n_i (user decision S1 = (b)); 0 if every centre is isolated."""
+    norms, ns = steinhardt_atoms(cv, positions, box, pbc)
+    return float(norms.sum() / ns.sum()) if ns.sum() > 0 else 0.0
 
 
 def rational_switch(r, r0: float, d0: float, nn: int, mm: int):
@@ -159,6 +223,11 @@ def evaluate(cvs, positions, box, masses, use_pbc: bool = True) -> dict:
         if cv.kind in ("alpharmsd", "antibetarmsd"):
             out[cv.name] = secondary_value(cv, positions, box, pbc)
             continue
+        if cv.kind in ("q4", "q6"):
+            out[cv.name] = steinhardt_value(cv, positions, box, pbc)
+        if cv.kind in ("local_q4", "local_q6"):
+            out[cv.name] = local_q_value(cv, positions, box, pbc)
+            continue
         if cv.kind == "hydration":
             solvent, solute = cv.atoms
             on2, off2 = cv.parameters["r_on"] ** 2, cv.parameters["r_off"] ** 2
@@ -174,8 +243,8 @@ def evaluate(cvs, positions, box, masses, use_pbc: bool = True) -> dict:
             continue
         if cv.kind == "gyrate":
             x = positions[list(cv.atoms)].astype(np.float64)
-            if pbc:
-                x = x[0] + mic(x - x[0], box)
+            if pbc:                     # contract §1: chaining (PLUMED GYRATION makeWhole)
+                x = make_whole(x, box)
             w = np.ones(len(x)) if cv.parameters.get("center", "geometric") == "geometric" \
                 else np.array([masses[i] for i in cv.atoms], dtype=np.float64)
             d = x - (w[:, None] * x).sum(0) / w.sum()
