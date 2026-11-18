@@ -37,6 +37,26 @@ decisions P1-P4 2026-10-19). Parameters (PLUMED keyword in lower case):
   as metad (periodic CVs need [-pi, pi]; non-periodic: clamp, a readout outside the grid stops the run; no mixing).
 Not supported (P2): NLIST, EXCLUDED_REGION, EXTRA_BIAS, CALC_WORK, EXPLORE, several walkers.
 
+opes_expanded (path B, PLUMED OPES_EXPANDED with one ECV_UMBRELLAS_LINE; semantics in sidecar/methods/opes_expanded.py,
+design docs/design_opes_expanded.md, EX1-EX6 drafted by Claude with the user's authorisation 2026-11-18). Parameters:
+sigma, cv_min / cv_max [per CV], spacing, add_p0, barrier, observation_steps, pace, temperature, grid_min / grid_max /
+grid_bin [per CV] (the table; table rules as metad: periodic [-pi, pi], clamp, a readout outside the grid stops).
+
+ves (path B, PLUMED VES_LINEAR_EXPANSION + OPT_AVERAGED_SGD; semantics in sidecar/methods/ves.py, design
+docs/design_ves.md, V1-V6 drafted by Claude with the user's authorisation 2026-11-18). Per CV: basis (legendre |
+fourier), order, basis_min / basis_max, grid_bin; pace, temperature, stepsize, target (uniform | welltempered with
+biasfactor > 1 and targetdist_stride). V = sum a_i f_i(s) committed as a path B table on the basis interval; a CV
+outside the interval keeps the boundary value with zero force and does not stop the run (as PLUMED VES).
+
+pbmetad (path B, PLUMED PBMETAD = parallel-bias MetaD; semantics in sidecar/methods/pbmetad.py, runtime PathBPBMetaD,
+design docs/design_pbmetad.md, user decisions PB1-PB5 2026-11-18). One one-dimensional MetaD bias per CV, combined by
+V = -kT ln[(1/N) sum_i exp(-V_i/kT)]. Parameters: sigma, grid_min, grid_max, grid_bin [per CV]; height (kJ/mol, one
+scalar shared by all CVs: one round deposits height in total, split by the softmax); pace (= segment_steps *
+update_stride); temperature (K, required: kT enters the combination even without biasfactor); biasfactor (optional,
+>= 1: well-tempered with each CV's own V_i). Any number of CVs (PB5), each its own 1-D table, so periodic and
+non-periodic CVs may be mixed (N3 does not apply); a periodic CV needs the grid [-pi, pi]. Not supported (PB1-PB3):
+ADAPTIVE, TAU, SELECTOR, PF families, INTERVAL, grid-less mode, several walkers.
+
 eabf (Phase 4, design §7.3 ②-a: subsampled extended-variable ABF + CZAR; semantics in sidecar/methods/eabf.py,
 runtime PathBEABF, proposal docs/design_abf.md, user decisions A1-A6 2026-10-20; two CVs: docs/design_abf_2d.md, B1-B6
 2026-11-03, per-CV lists as in _init_eabf_2d). One or two CVs. Parameters (PLUMED DRR
@@ -56,18 +76,29 @@ from .cv import NAME_RE
 STATIC_KINDS = ("harmonic", "upper_wall", "lower_wall")   # path A: one TorchForce, global parameters
 METAD_KINDS = ("metad",)                                   # path B: CustomCVForce + table, state in the Sidecar
 OPES_KINDS = ("opes_metad",)                               # path B as metad; state (kernels) in the Sidecar
-TABLE_KINDS = METAD_KINDS + OPES_KINDS                     # biases committed as a path B table
+OPES_EXPLORE_KINDS = ("opes_explore",)                     # path B as opes; estimates the target itself (docs/design_opes_explore.md)
+PBMETAD_KINDS = ("pbmetad",)                               # path B: N one-dimensional tables + log-sum-exp
+OPES_EXPANDED_KINDS = ("opes_expanded",)                   # path B: umbrella-line OPES_EXPANDED (docs/design_opes_expanded.md)
+VES_KINDS = ("ves",)                                       # path B: V = sum a_i f_i(s) tabulated (docs/design_ves.md)
+TABLE_KINDS = METAD_KINDS + OPES_KINDS + OPES_EXPLORE_KINDS + PBMETAD_KINDS + VES_KINDS + OPES_EXPANDED_KINDS  # biases committed as a path B table
 EABF_KINDS = ("eabf",)                                     # path B with an extended variable (PathBEABF)
 BIAS_KINDS = STATIC_KINDS + TABLE_KINDS + EABF_KINDS
 METAD_PER_CV = ("sigma", "grid_min", "grid_max", "grid_bin")
 METAD_SCALARS = ("height", "pace", "biasfactor", "temperature")
 METAD_OPTIONAL = ("interval",)
+PBMETAD_SCALARS = ("height", "pace", "temperature", "biasfactor")
+OPES_EXPANDED_PER_CV = ("cv_min", "cv_max", "grid_min", "grid_max", "grid_bin")
+OPES_EXPANDED_SCALARS = ("sigma", "pace", "temperature", "spacing", "add_p0", "barrier", "observation_steps")
+VES_PER_CV = ("basis", "order", "basis_min", "basis_max", "grid_bin")
+VES_SCALARS = ("pace", "temperature", "stepsize", "target", "biasfactor", "targetdist_stride")
 OPES_PER_CV = ("sigma", "grid_min", "grid_max", "grid_bin")
 OPES_REQUIRED = ("barrier", "pace", "temperature")
 OPES_OPTIONAL = ("biasfactor", "epsilon", "kernel_cutoff", "compression_threshold", "sigma_min")
 OPES_FLAGS = ("fixed_sigma", "no_zed", "recursive_merge_off")
 OPES_UNSUPPORTED = ("adaptive_sigma_stride", "nlist", "nlist_parameters", "nlist_pace_reset", "excluded_region",
                     "extra_bias", "calc_work", "explore", "walkers_mpi")
+OPES_EXPLORE_UNSUPPORTED = ("adaptive_sigma_stride", "nlist", "nlist_parameters", "nlist_pace_reset",
+                            "excluded_region", "extra_bias", "calc_work", "walkers_mpi", "fixed_sigma")
 GLOBAL_PARAMETERS = ("kappa", "at")
 WALL_CONSTANTS = {"exp": 2.0, "eps": 1.0, "offset": 0.0}
 
@@ -95,6 +126,18 @@ class BiasSpec:
             return
         if self.kind in OPES_KINDS:
             self._init_opes(n)
+            return
+        if self.kind in OPES_EXPLORE_KINDS:
+            self._init_opes_explore(n)
+            return
+        if self.kind in PBMETAD_KINDS:
+            self._init_pbmetad(n)
+            return
+        if self.kind in VES_KINDS:
+            self._init_ves(n)
+            return
+        if self.kind in OPES_EXPANDED_KINDS:
+            self._init_opes_expanded(n)
             return
         if self.kind in EABF_KINDS:
             self._init_eabf(n)
@@ -184,6 +227,153 @@ class BiasSpec:
             out["interval"] = (lo, hi)
         object.__setattr__(self, "parameters", out)
 
+    def _init_opes_expanded(self, n: int) -> None:
+        """OPES_EXPANDED + ECV_UMBRELLAS_LINE (docs/design_opes_expanded.md, EX1-EX6 + §7): sigma (one for all CVs and
+        umbrellas, CV units), cv_min / cv_max (the umbrella line), spacing (default 1, units of sigma), add_p0, barrier
+        (initial-guess clamp only, default none = inf), observation_steps (default 100, in PACE), pace, temperature,
+        grid_min / grid_max / grid_bin (the path B table; PLUMED has no grid)."""
+        p = dict(self.parameters)
+        if self.update_schedule:
+            raise ValueError(f"bias {self.name}: opes_expanded takes no update_schedule")
+        unknown = set(p) - set(OPES_EXPANDED_PER_CV) - set(OPES_EXPANDED_SCALARS)
+        if unknown:
+            raise ValueError(f"bias {self.name}: unknown opes_expanded parameters {sorted(unknown)} (not supported: "
+                             "multithermal / multibaric / linear / custom ECVs, lower_half_only, umbrella files, "
+                             "walkers; docs/design_opes_expanded.md §6)")
+        missing = [k for k in OPES_EXPANDED_PER_CV + ("sigma", "pace", "temperature") if k not in p]
+        if missing:
+            raise ValueError(f"bias {self.name}: opes_expanded needs {missing}")
+        if not 1 <= n <= 3:
+            raise ValueError(f"bias {self.name}: opes_expanded tables have 1-3 dimensions (Continuous{{1,2,3}}DFunction)")
+        out = {}
+        for k in OPES_EXPANDED_PER_CV:
+            v = p[k]
+            v = [v] * n if isinstance(v, (int, float, str)) else list(v)
+            if len(v) != n:
+                raise ValueError(f"bias {self.name}: {k} has {len(v)} values for {n} cvs")
+            if k == "grid_bin":
+                if any(float(x) != int(float(x)) or int(float(x)) < 1 for x in v):
+                    raise ValueError(f"bias {self.name}: grid_bin must be integers >= 1, got {v}")
+                out[k] = tuple(int(float(x)) for x in v)
+            else:
+                out[k] = tuple(_number(x) for x in v)
+        if any(hi <= lo for lo, hi in zip(out["grid_min"], out["grid_max"])):
+            raise ValueError(f"bias {self.name}: grid_max > grid_min required")
+        out["sigma"] = float(p["sigma"])
+        out["pace"] = int(p["pace"])
+        out["temperature"] = float(p["temperature"])
+        out["spacing"] = float(p.get("spacing", 1.0))
+        out["add_p0"] = bool(p.get("add_p0", False))
+        out["barrier"] = None if p.get("barrier") is None else float(p["barrier"])
+        out["observation_steps"] = int(p.get("observation_steps", 100))
+        if out["sigma"] <= 0 or out["pace"] < 1 or out["temperature"] <= 0 or out["spacing"] <= 0:
+            raise ValueError(f"bias {self.name}: sigma, pace, temperature and spacing must be > 0")
+        if out["observation_steps"] < 1 or (out["barrier"] is not None and out["barrier"] <= 0):
+            raise ValueError(f"bias {self.name}: observation_steps >= 1 and barrier > 0 required")
+        object.__setattr__(self, "parameters", out)
+
+    def _init_ves(self, n: int) -> None:
+        """VES_LINEAR_EXPANSION + OPT_AVERAGED_SGD (docs/design_ves.md, V1-V6 + §7): per-CV basis (legendre for a
+        non-periodic CV, fourier for a periodic one, checked at the runtime against the CV), order, basis interval and
+        grid_bin (= PLUMED GRID_BINS, also the path B table grid); pace, temperature, stepsize, target (uniform |
+        welltempered; welltempered needs biasfactor > 1 and targetdist_stride >= 1, in coefficient iterations).
+        The basis interval is stored as grid_min / grid_max too (the table host reads those)."""
+        p = dict(self.parameters)
+        if self.update_schedule:
+            raise ValueError(f"bias {self.name}: ves takes no update_schedule")
+        derived = {k: p.pop(k) for k in ("grid_min", "grid_max") if k in p}   # to_dict round trip of the copies below
+        unknown = set(p) - set(VES_PER_CV) - set(VES_SCALARS)
+        if unknown:
+            raise ValueError(f"bias {self.name}: unknown ves parameters {sorted(unknown)} (not supported: scaled "
+                             "basis, full_hessian, bias_cutoff, mask, exp_decaying_aver, other BF_/TD_/OPT_; "
+                             "docs/design_ves.md §6)")
+        missing = [k for k in VES_PER_CV + ("pace", "temperature", "stepsize") if k not in p]
+        if missing:
+            raise ValueError(f"bias {self.name}: ves needs {missing}")
+        if not 1 <= n <= 3:
+            raise ValueError(f"bias {self.name}: ves tables have 1-3 dimensions (Continuous{{1,2,3}}DFunction)")
+        out = {}
+        for k in VES_PER_CV:
+            v = p[k]
+            v = [v] * n if isinstance(v, (int, float, str)) else list(v)
+            if len(v) != n:
+                raise ValueError(f"bias {self.name}: {k} has {len(v)} values for {n} cvs")
+            if k == "basis":
+                if any(x not in ("legendre", "fourier") for x in v):
+                    raise ValueError(f"bias {self.name}: basis must be legendre or fourier, got {v}")
+                out[k] = tuple(v)
+            elif k in ("order", "grid_bin"):
+                if any(float(x) != int(float(x)) or int(float(x)) < 1 for x in v):
+                    raise ValueError(f"bias {self.name}: {k} must be integers >= 1, got {v}")
+                out[k] = tuple(int(float(x)) for x in v)
+            else:
+                out[k] = tuple(_number(x) for x in v)
+        if any(hi <= lo for lo, hi in zip(out["basis_min"], out["basis_max"])):
+            raise ValueError(f"bias {self.name}: basis_max > basis_min required")
+        for k, src in (("grid_min", "basis_min"), ("grid_max", "basis_max")):
+            if k in derived:
+                v = derived[k]
+                v = [v] * n if isinstance(v, (int, float, str)) else list(v)
+                if tuple(_number(x) for x in v) != out[src]:
+                    raise ValueError(f"bias {self.name}: ves takes no separate {k}; the table grid is the basis "
+                                     f"interval ({src})")
+        out["grid_min"], out["grid_max"] = out["basis_min"], out["basis_max"]
+        out["pace"] = int(p["pace"])
+        out["temperature"] = float(p["temperature"])
+        out["stepsize"] = float(p["stepsize"])
+        out["target"] = str(p.get("target", "uniform"))
+        if out["pace"] < 1 or out["temperature"] <= 0 or out["stepsize"] <= 0:
+            raise ValueError(f"bias {self.name}: pace, temperature and stepsize must be > 0")
+        if out["target"] == "uniform":
+            if p.get("biasfactor") is not None or p.get("targetdist_stride") is not None:
+                raise ValueError(f"bias {self.name}: biasfactor / targetdist_stride belong to target welltempered")
+        elif out["target"] == "welltempered":
+            if p.get("biasfactor") is None or float(p["biasfactor"]) <= 1.0:
+                raise ValueError(f"bias {self.name}: target welltempered needs biasfactor > 1")
+            if p.get("targetdist_stride") is None or int(p["targetdist_stride"]) < 1:
+                raise ValueError(f"bias {self.name}: target welltempered needs targetdist_stride >= 1 (coefficient "
+                                 "iterations between target updates; PLUMED TARGETDIST_STRIDE)")
+            out["biasfactor"] = float(p["biasfactor"])
+            out["targetdist_stride"] = int(p["targetdist_stride"])
+        else:
+            raise ValueError(f"bias {self.name}: target must be uniform or welltempered, got {out['target']!r}")
+        object.__setattr__(self, "parameters", out)
+
+    def _init_pbmetad(self, n: int) -> None:
+        """PBMETAD (docs/design_pbmetad.md §2.3): per-CV sigma / grid, one shared height, kT always required."""
+        p = dict(self.parameters)
+        if self.update_schedule:
+            raise ValueError(f"bias {self.name}: pbmetad takes no update_schedule")
+        unknown = set(p) - set(METAD_PER_CV) - set(PBMETAD_SCALARS)
+        if unknown:
+            raise ValueError(f"bias {self.name}: unknown pbmetad parameters {sorted(unknown)} (not supported: adaptive "
+                             "sigma, tau, selector, pf families, interval; decisions PB1-PB3, 2026-11-18)")
+        missing = [k for k in METAD_PER_CV + ("height", "pace", "temperature") if k not in p]
+        if missing:
+            raise ValueError(f"bias {self.name}: pbmetad needs {missing} (temperature: kT enters the log-sum-exp "
+                             "combination even without biasfactor)")
+        out = {}
+        for k in METAD_PER_CV:
+            v = p[k]
+            v = [v] * n if isinstance(v, (int, float, str)) else list(v)
+            if len(v) != n:
+                raise ValueError(f"bias {self.name}: {k} has {len(v)} values for {n} cvs")
+            if k == "grid_bin" and any(float(x) != int(float(x)) for x in v):
+                raise ValueError(f"bias {self.name}: grid_bin must be integers, got {v}")
+            out[k] = tuple(int(float(x)) for x in v) if k == "grid_bin" else tuple(_number(x) for x in v)
+        out["height"] = float(p["height"])
+        out["pace"] = int(p["pace"])
+        out["temperature"] = float(p["temperature"])
+        if p.get("biasfactor") is not None:
+            out["biasfactor"] = float(p["biasfactor"])
+            if out["biasfactor"] < 1.0:
+                raise ValueError(f"bias {self.name}: biasfactor must be >= 1")
+        if any(s <= 0 for s in out["sigma"]) or out["height"] <= 0 or out["pace"] < 1 or out["temperature"] <= 0:
+            raise ValueError(f"bias {self.name}: sigma, height, pace and temperature must be > 0")
+        if any(b < 1 for b in out["grid_bin"]) or any(hi <= lo for lo, hi in zip(out["grid_min"], out["grid_max"])):
+            raise ValueError(f"bias {self.name}: grid_bin >= 1 and grid_max > grid_min required")
+        object.__setattr__(self, "parameters", out)
+
     def _init_opes(self, n: int) -> None:
         p = dict(self.parameters)
         if self.update_schedule:
@@ -245,6 +435,77 @@ class BiasSpec:
             opes_constants(out)
         except ValueError as e:
             raise ValueError(f"bias {self.name}: {e}") from None
+        object.__setattr__(self, "parameters", out)
+
+    def _init_opes_explore(self, n: int) -> None:
+        """OPES_METAD_EXPLORE (docs/design_opes_explore.md, decisions OE1-OE5 2026-11-18): fixed SIGMA only (OE3; the
+        stored sigma is the user value, the method scales it by sqrt(gamma) as PLUMED :426-430 does); BIASFACTOR must
+        be finite and > 1 (inf is refused, :402); no ADAPTIVE / NLIST / EXCLUDED_REGION / EXTRA_BIAS / CALC_WORK."""
+        p = dict(self.parameters)
+        if self.update_schedule:
+            raise ValueError(f"bias {self.name}: opes_explore takes no update_schedule")
+        bad = set(p) & set(OPES_EXPLORE_UNSUPPORTED)
+        if bad:
+            raise ValueError(f"bias {self.name}: opes_explore options {sorted(bad)} are not supported (user decisions "
+                             "OE1-OE3, 2026-11-18, docs/design_opes_explore.md)")
+        unknown = set(p) - set(OPES_PER_CV) - set(OPES_REQUIRED) - set(OPES_OPTIONAL) - {"no_zed", "recursive_merge_off"}
+        if unknown:
+            raise ValueError(f"bias {self.name}: unknown opes_explore parameters {sorted(unknown)}")
+        missing = [k for k in OPES_PER_CV + OPES_REQUIRED if k not in p]
+        if missing:
+            raise ValueError(f"bias {self.name}: opes_explore needs {missing}")
+        sig = p["sigma"]
+        sig = [sig] if isinstance(sig, (int, float, str)) else list(sig)
+        if any(isinstance(s, str) and s.strip().lower() == "adaptive" for s in sig):
+            raise ValueError(f"bias {self.name}: SIGMA=ADAPTIVE is not supported (decision OE3, 2026-11-18): "
+                             "opes_explore runs with fixed SIGMA only")
+        out = {}
+        for k in OPES_PER_CV:
+            v = p[k]
+            v = [v] * n if isinstance(v, (int, float, str)) else list(v)
+            if len(v) != n:
+                raise ValueError(f"bias {self.name}: {k} has {len(v)} values for {n} cvs")
+            if k == "grid_bin" and any(float(x) != int(float(x)) for x in v):
+                raise ValueError(f"bias {self.name}: grid_bin must be integers, got {v}")
+            out[k] = tuple(int(float(x)) for x in v) if k == "grid_bin" else tuple(_number(x) for x in v)
+        out["barrier"] = float(p["barrier"])
+        out["pace"] = int(p["pace"])
+        out["temperature"] = float(p["temperature"])
+        if p.get("biasfactor") is not None:
+            bf = p["biasfactor"]
+            if isinstance(bf, str) and bf.strip().lower() == "inf":
+                raise ValueError(f"bias {self.name}: BIASFACTOR=inf is not compatible with EXPLORE mode (as PLUMED)")
+            out["biasfactor"] = float(bf)
+        for k in ("epsilon", "kernel_cutoff", "compression_threshold"):
+            if p.get(k) is not None:
+                out[k] = float(p[k])
+        for k in ("no_zed", "recursive_merge_off"):
+            if p.get(k) is not None:
+                if not isinstance(p[k], bool):
+                    raise ValueError(f"bias {self.name}: {k} must be true or false, got {p[k]!r}")
+                if p[k]:
+                    out[k] = True
+        if any(s <= 0 for s in out["sigma"]) or out["pace"] < 1 or out["barrier"] < 0 or out["temperature"] <= 0:
+            raise ValueError(f"bias {self.name}: sigma, pace, temperature must be > 0 and barrier >= 0")
+        if p.get("sigma_min") is not None:
+            v = p["sigma_min"]
+            v = [v] * n if isinstance(v, (int, float, str)) else list(v)
+            if len(v) != n:
+                raise ValueError(f"bias {self.name}: sigma_min has {len(v)} values for {n} cvs")
+            out["sigma_min"] = tuple(_number(x) for x in v)
+        if any(b < 1 for b in out["grid_bin"]) or any(hi <= lo for lo, hi in zip(out["grid_min"], out["grid_max"])):
+            raise ValueError(f"bias {self.name}: grid_bin >= 1 and grid_max > grid_min required")
+        if not 1 <= n <= 3:
+            raise ValueError(f"bias {self.name}: opes_explore tables have 1-3 dimensions (Continuous{{1,2,3}}DFunction)")
+        from ..sidecar.methods.opes_explore import opes_explore_constants
+        try:
+            c = opes_explore_constants(out)
+        except ValueError as e:
+            raise ValueError(f"bias {self.name}: {e}") from None
+        if "sigma_min" in out and any(m > s * math.sqrt(c["biasfactor"])
+                                      for m, s in zip(out["sigma_min"], out["sigma"])):
+            raise ValueError(f"bias {self.name}: sigma_min must not exceed sigma * sqrt(gamma) (PLUMED checks it "
+                             "against the scaled sigma0)")
         object.__setattr__(self, "parameters", out)
 
     def _init_eabf(self, n: int) -> None:

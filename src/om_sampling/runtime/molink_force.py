@@ -10,8 +10,9 @@ samples, string metric are the same as on the TorchForce leg). Runners need no c
 PathBEABFMolink (M2b) is eABF (1 or 2 CVs) on the same module: PathBEABF's system edits, its CustomCVForce swapped for
 a MOLINKForce (springs + lambda table + lambda walls).
 
-PathBMolink (M2, decision K2 (a), user 2026-11-05 "走 a") is the path B table bias (metad / opes_metad) on the same
-module: the CVs and one 1-3D table whose spline coefficients are computed on the host by OpenMM's own SplineFitter
+PathBMolink (M2, decision K2 (a), user 2026-11-05 "走 a") is the path B single-table bias (metad / opes_metad; since
+2026-11-18 also opes_explore / ves / opes_expanded, whose MD side is the same table; pbmetad has no MOLINK combiner) on
+the same module: the CVs and one 1-3D table whose spline coefficients are computed on the host by OpenMM's own SplineFitter
 (backends/molink/ost_spline_host.cpp), so the bias equals PathBMetaD's CustomCVForce table to rounding
 (experiments/2026-11-05_molink_m2_spline/RESULTS.md). Commits go through MOLINKForce.setTableValues +
 updateParametersInContext at segment boundaries, exactly where PathBMetaD commits (lag 1 unchanged).
@@ -59,9 +60,7 @@ import sys
 import numpy as np
 import openmm as mm
 
-from .openmm_torchforce import PathABias, PathBEABF, PathBMetaD
-from ..sidecar.methods.metad import PlumedGrid
-from ..spec.bias import TABLE_KINDS
+from .openmm_torchforce import PathABias, PathBEABF, PathBMetaD, PathBPBMetaD
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 CV_KINDS = {"distance": 0, "angle": 1, "torsion": 2}
@@ -575,44 +574,23 @@ def _table_array(coeffs) -> np.ndarray:
 
 
 class PathBMolink(PathBMetaD):
-    """Path B table bias (metad / opes_metad) on a MOLINKForce: same attributes, checks (periodic grids [-pi, pi], no
-    mixed periodicity, non-periodic clamp limits incl. the 8-ulp pull, interval) and check_inside as PathBMetaD (whose
-    constructor is not run: it would build the CustomCVForce); the table is the module's, its coefficients come from
-    spline_coefficients. `values` are the node values as for PathBMetaD."""
+    """Path B single-table bias (metad / opes_metad / opes_explore / ves / opes_expanded) on a MOLINKForce: attributes,
+    checks (periodic grids [-pi, pi], no mixed periodicity, VES bases), clamp limits (incl. the 8-ulp pull, interval),
+    Sidecar method, stop rule (VES does not stop outside) and check_inside are PathBMetaD's (_init_table_spec /
+    _clamp_limits; its constructor is not run: it would build the CustomCVForce); the table is the module's, its
+    coefficients come from spline_coefficients. `values` are the node values as for PathBMetaD."""
 
     backend = "molink"
 
     def __init__(self, pa: PathABias, spec, system: mm.System, *, force_group: int | None = None,
                  hydration_neighbor_list: bool = False, steinhardt_neighbor_list: bool = False, **ignored):
-        if spec.kind not in TABLE_KINDS:
-            raise ValueError(f"{spec.name}: not a path B table bias ({TABLE_KINDS})")
-        self.method = {"metad": "metad", "opes_metad": "opes"}[spec.kind]
-        byname = {c.name: c for c in pa.cvs}
-        self.spec, self.name, self.cv_names = spec, spec.name, list(spec.cvs)
-        self.cv_index = [pa.cv_names.index(cv) for cv in self.cv_names]
+        if spec.kind == "pbmetad":
+            raise ValueError(f"{spec.name}: pbmetad uses PathBPBMolink (N one-dimensional families), not PathBMolink")
+        # Sidecar method, VES stop rule and basis checks, periodicity checks, grid, table name: PathBMetaD's own code
+        byname = self._init_table_spec(pa, spec)
         p = spec.parameters
-        self.periodic = [byname[cv].period > 0 for cv in self.cv_names]
-        if any(self.periodic) and not all(self.periodic):
-            raise ValueError(f"metad {spec.name}: CVs {self.cv_names} mix periodic and non-periodic; an OpenMM table "
-                             "has one periodic flag for all its axes (user decision N3, 2026-10-19: not supported)")
-        for i, cv in enumerate(self.cv_names):
-            if self.periodic[i] and (abs(p["grid_min"][i] + np.pi) > 1e-12 or abs(p["grid_max"][i] - np.pi) > 1e-12):
-                raise ValueError(f"metad {spec.name}: periodic CV {cv} needs grid [-pi, pi] (as PLUMED)")
-        if p.get("interval") is not None and self.periodic[0]:
-            raise ValueError(f"metad {spec.name}: interval cannot be used with a periodic CV (as PLUMED)")
-        self.grid = PlumedGrid(p["grid_min"], p["grid_max"], p["grid_bin"], self.periodic)
-        self.grid_shape = self.grid.table_shape()
-        self.values = [0.0] * int(np.prod(self.grid_shape))
-        self.table_name = f"{'metad' if spec.kind == 'metad' else 'opes'}_{self.name}"
-        lo_hi = []
-        for i, cv in enumerate(self.cv_names):   # PathBMetaD's clamp limits, same arithmetic
-            gmin, gmax = float(p["grid_min"][i]), float(p["grid_max"][i])
-            if self.periodic[i]:
-                lo_hi.append((gmin, gmax))
-                continue
-            lo, hi = p["interval"] if p.get("interval") is not None else (gmin, gmax)
-            m = 8 * math.ulp(max(abs(gmin), abs(gmax)))
-            lo_hi.append((max(float(lo), gmin + m), min(float(hi), gmax - m)))
+        lo_hi = [(float(p["grid_min"][i]), float(p["grid_max"][i])) if self.periodic[i] else self._clamp_limits(i)
+                 for i in range(len(self.cv_names))]
         cfg = {k: [] for k in ("cv_kind", "cv_atoms", "cv_pbc")}
         _cv_entries(cfg, self.cv_names, byname, pa.use_pbc, pa.masses, hydration_neighbor_list, steinhardt_neighbor_list)
         finish_config(cfg)
@@ -649,6 +627,64 @@ class PathBMolink(PathBMetaD):
 
     def cv_values(self, context: mm.Context) -> np.ndarray:
         raise NotImplementedError("PathBMolink has no CustomCVForce readout; use the PathABias readout (§5.5)")
+
+
+class PathBPBMolink(PathBPBMetaD):
+    """PBMetaD on a MOLINKForce (docs/design_pbmetad_molink.md, user decisions PM1-PM4 2026-11-18 "可以"; module
+    0.8.7): the module's pb_* families evaluate PathBPBMetaD's bmin-shifted log-sum-exp natively. Checks, family grids,
+    sizes / offsets, kT and check_inside are PathBPBMetaD's (_init_pb_spec; its constructor is not run: it would build
+    the CustomCVForce). PM1: one runtime table "bias" holding the families' OpenMM 1D spline tables back to back
+    ([y, y''] each, coefficients from spline_coefficients with the family's own periodic flag); PM2: at most 64
+    families (the module's CV limit, refused by the module at create). `values` = the concatenated node values, as
+    for PathBPBMetaD; set_values recomputes only the families that changed and uploads once."""
+
+    backend = "molink"
+
+    def __init__(self, pa: PathABias, spec, system: mm.System, *, force_group: int | None = None,
+                 hydration_neighbor_list: bool = False, steinhardt_neighbor_list: bool = False, **ignored):
+        byname = self._init_pb_spec(pa, spec)
+        n = len(self.cv_names)
+        cfg = {k: [] for k in ("cv_kind", "cv_atoms", "cv_pbc")}
+        _cv_entries(cfg, self.cv_names, byname, pa.use_pbc, pa.masses, hydration_neighbor_list, steinhardt_neighbor_list)
+        finish_config(cfg)
+        lists = cfg.pop("_hyd_lists", [])
+        lo_hi = [self._limits(i) if self.periodic[i] else self._clamp_limits(i) for i in range(n)]
+        cfg.update({"pb_cv": list(range(n)), "pb_n": [int(k) for k in self.sizes],
+                    "pb_min": [self._limits(i)[0] for i in range(n)], "pb_max": [self._limits(i)[1] for i in range(n)],
+                    "pb_periodic": [1 if per else 0 for per in self.periodic],
+                    "pb_lo": [lh[0] for lh in lo_hi], "pb_hi": [lh[1] for lh in lo_hi], "pb_kbt": [float(self.kbt)]})
+        self.module_config = cfg
+        self._coeffs = [self._family_coefficients(self.values, i) for i in range(n)]
+        f = molinkforce().MOLINKForce("abi.module")
+        f.setModuleLibrary(module_library("ost_geom_bias"))
+        f.setModuleConfig(json.dumps(cfg))
+        self.table_index = f.addTable("bias", [int(sum(len(c) for c in self._coeffs))])
+        f.setTableValues(self.table_index, _table_array(np.concatenate(self._coeffs)))
+        _attach_lists(f, lists)
+        if force_group is not None:
+            f.setForceGroup(force_group)
+        self.cvforce = self.force = f
+        self.force_index = system.addForce(f)
+
+    def _family_coefficients(self, values, i: int) -> np.ndarray:
+        return spline_coefficients(self._family(values, i), (self.sizes[i],), list(self._limits(i)), self.periodic[i])
+
+    def set_values(self, context: mm.Context, values) -> None:
+        """Commit the concatenated family tables (only between step() calls): changed families' coefficients, one
+        upload."""
+        if len(values) != len(self.values):
+            raise ValueError(f"pbmetad {self.name}: table has {len(values)} values, expected {len(self.values)} "
+                             f"(families {self.sizes})")
+        vals = [float(v) for v in values]
+        for i in range(len(self.cv_names)):
+            if self._family(vals, i) != self._family(self.values, i):
+                self._coeffs[i] = self._family_coefficients(vals, i)
+        self.force.setTableValues(self.table_index, _table_array(np.concatenate(self._coeffs)))
+        self.force.updateParametersInContext(context)
+        self.values = vals
+
+    def cv_values(self, context: mm.Context) -> np.ndarray:
+        raise NotImplementedError("PathBPBMolink has no CustomCVForce readout; use the PathABias readout (§5.5)")
 
 
 class PathBEABFMolink(PathBEABF):

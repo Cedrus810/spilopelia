@@ -39,7 +39,7 @@ from openmmtorch import TorchForce
 
 from ..backends.torch import BiasModel, BiasSet, CVSet
 from ..cv.selection import resolve
-from ..sidecar.methods.metad import CVOutsideGridError, PlumedGrid
+from ..sidecar.methods.metad import KB_PLUMED, CVOutsideGridError, PlumedGrid
 from ..sidecar.process import SidecarProcess
 from ..spec.bias import STATIC_KINDS, TABLE_KINDS
 from ..spec.config import Config, dump_config
@@ -224,9 +224,51 @@ class PathBMetaD:
 
     def __init__(self, pa: PathABias, spec, system: mm.System, *, cuda_graphs: bool = True,
                  force_group: int | None = None):
+        byname = self._init_table_spec(pa, spec)
+        args = []
+        for i, cv in enumerate(self.cv_names):
+            if self.periodic[i]:
+                args.append("cv_" + cv)
+            else:
+                lo, hi = self._clamp_limits(i)
+                args.append(f"min(max(cv_{cv}, {lo!r}), {hi!r})")
+        self.cvforce = mm.CustomCVForce(f"{self.table_name}({', '.join(args)})")
+        self.cv_forces = []
+        for cv in self.cv_names:
+            f = _cv_torchforce(pa, byname, cv, cuda_graphs)
+            self.cvforce.addCollectiveVariable("cv_" + cv, f)
+            self.cv_forces.append(f)
+        self.table = self._make_table(self.values)
+        self.cvforce.addTabulatedFunction(self.table_name, self.table)
+        if force_group is not None:
+            self.cvforce.setForceGroup(force_group)
+        self.force_index = system.addForce(self.cvforce)
+
+    def _clamp_limits(self, i: int):
+        """[lo, hi] of the clamp of non-periodic CV i: the interval if given, else the grid range, pulled 8 ulp inside
+        at a table end. OpenMM evaluates a non-periodic table up to its last spline node min + (n-1)*(max-min)/(n-1),
+        which rounding can put below max (grid [-0.8, -0.3], 20 bins: -0.30000000000000004); the Reference/CPU
+        SplineFitter throws for an argument between that node and max, which aborts the process (2026-10-19,
+        experiments/2026-10-19_nonperiodic_tables). The node formula is off by at most ~3 ulp of the range's
+        magnitude."""
+        p = self.spec.parameters
+        lo, hi = p["interval"] if p.get("interval") is not None else (p["grid_min"][i], p["grid_max"][i])
+        gmin, gmax = float(p["grid_min"][i]), float(p["grid_max"][i])
+        m = 8 * math.ulp(max(abs(gmin), abs(gmax)))
+        return max(float(lo), gmin + m), min(float(hi), gmax - m)
+
+    def _init_table_spec(self, pa: PathABias, spec) -> dict:
+        """Everything of a single-table bias that does not depend on the force backend (shared with the MOLINK leg's
+        PathBMolink): Sidecar method, stop rule, checks, grid geometry, zero table, table name. Returns {name: CV}."""
         if spec.kind not in TABLE_KINDS:
             raise ValueError(f"{spec.name}: not a path B table bias ({TABLE_KINDS})")
-        self.method = {"metad": "metad", "opes_metad": "opes"}[spec.kind]  # the Sidecar method that fills the table
+        if spec.kind == "pbmetad":
+            raise ValueError(f"{spec.name}: pbmetad uses PathBPBMetaD (N one-dimensional tables), not PathBMetaD")
+        self.method = {"metad": "metad", "opes_metad": "opes", "opes_explore": "opes_explore",
+                       "ves": "ves", "opes_expanded": "opes_expanded"}[spec.kind]  # the Sidecar method that fills the table
+        # VES (docs/design_ves.md §7.2): outside the basis interval PLUMED keeps running (boundary value, no force), so
+        # a readout outside the table grid does not stop the run; the table clamp gives the same 1-D behaviour
+        self.stop_outside = spec.kind != "ves"
         byname = {c.name: c for c in pa.cvs}
         self.spec, self.name, self.cv_names = spec, spec.name, list(spec.cvs)
         self.cv_index = [pa.cv_names.index(cv) for cv in self.cv_names]  # positions in the §5.5 readout
@@ -240,37 +282,20 @@ class PathBMetaD:
                 raise ValueError(f"metad {spec.name}: periodic CV {cv} needs grid [-pi, pi] (as PLUMED)")
         if p.get("interval") is not None and self.periodic[0]:
             raise ValueError(f"metad {spec.name}: interval cannot be used with a periodic CV (as PLUMED)")
+        if spec.kind == "ves":
+            for i, cv in enumerate(self.cv_names):   # VesLinearExpansion.cpp:359-365 (periodic CV needs periodic BF)
+                if self.periodic[i] and p["basis"][i] != "fourier":
+                    raise ValueError(f"ves {spec.name}: periodic CV {cv} needs basis fourier (as PLUMED)")
+                if not self.periodic[i] and p["basis"][i] != "legendre":
+                    raise ValueError(f"ves {spec.name}: non-periodic CV {cv} takes basis legendre in this version "
+                                     "(docs/design_ves.md V2)")
         self.grid = PlumedGrid(p["grid_min"], p["grid_max"], p["grid_bin"], self.periodic)  # geometry only
         self.grid_shape = self.grid.table_shape()
         self.values = [0.0] * int(np.prod(self.grid_shape))
         # prefixed names: CV / bias names must not collide with OpenMM expression built-ins (min, step, delta, ...)
-        self.table_name = f"{'metad' if spec.kind == 'metad' else 'opes'}_{self.name}"
-        args = []
-        for i, cv in enumerate(self.cv_names):
-            if self.periodic[i]:
-                args.append("cv_" + cv)
-            else:
-                lo, hi = p["interval"] if p.get("interval") is not None else (p["grid_min"][i], p["grid_max"][i])
-                # OpenMM evaluates a non-periodic table up to its last spline node min + (n-1)*(max-min)/(n-1),
-                # which rounding can put below max (grid [-0.8, -0.3], 20 bins: -0.30000000000000004); the
-                # Reference/CPU SplineFitter throws for an argument between that node and max, which aborts the
-                # process (2026-10-19, experiments/2026-10-19_nonperiodic_tables). The node formula is off by at
-                # most ~3 ulp of the range's magnitude, so a clamp limit at a table end is pulled 8 ulp inside.
-                gmin, gmax = float(p["grid_min"][i]), float(p["grid_max"][i])
-                m = 8 * math.ulp(max(abs(gmin), abs(gmax)))
-                lo, hi = max(float(lo), gmin + m), min(float(hi), gmax - m)
-                args.append(f"min(max(cv_{cv}, {lo!r}), {hi!r})")
-        self.cvforce = mm.CustomCVForce(f"{self.table_name}({', '.join(args)})")
-        self.cv_forces = []
-        for cv in self.cv_names:
-            f = _cv_torchforce(pa, byname, cv, cuda_graphs)
-            self.cvforce.addCollectiveVariable("cv_" + cv, f)
-            self.cv_forces.append(f)
-        self.table = self._make_table(self.values)
-        self.cvforce.addTabulatedFunction(self.table_name, self.table)
-        if force_group is not None:
-            self.cvforce.setForceGroup(force_group)
-        self.force_index = system.addForce(self.cvforce)
+        prefix = {"opes_explore": "opesexplore", "opes_expanded": "opesexp"}.get(spec.kind, self.method)
+        self.table_name = f"{prefix}_{self.name}"  # metad_ / opes_ / opesexplore_ / ves_ / opesexp_<bias>
+        return byname
 
     def _limits(self):
         p = self.spec.parameters
@@ -311,6 +336,8 @@ class PathBMetaD:
         """The §5.5 readout `s` (all CVs of the PathABias) must lie on the MetaD grid, with the Sidecar's and PLUMED's
         test (Grid::getIndices after applyPeriodicity; a non-periodic axis accepts [min, max + dx)). Otherwise
         CVOutsideGridError: PLUMED stops there too (user decision N1, 2026-10-19)."""
+        if not self.stop_outside:
+            return
         x = [self.grid.bring_back(k, float(s[i])) for k, i in enumerate(self.cv_index)]
         try:
             self.grid.cell(x)
@@ -318,6 +345,127 @@ class PathBMetaD:
             raise CVOutsideGridError(f"metad {self.name} at step {step}: {e} (CVs {self.cv_names} = "
                                      f"{[float(s[i]) for i in self.cv_index]}); widen the grid or add walls inside "
                                      f"it, then resume from the last checkpoint") from None
+
+
+def _clamped_arg(cv: str, gmin: float, gmax: float) -> str:
+    """Non-periodic table argument clamped to the grid, 8 ulp inside each end (see PathBMetaD: OpenMM's last spline
+    node can round below max and its SplineFitter aborts for an argument in between)."""
+    m = 8 * math.ulp(max(abs(gmin), abs(gmax)))
+    return f"min(max(cv_{cv}, {gmin + m!r}), {gmax - m!r})"
+
+
+class PathBPBMetaD:
+    """Path B for PBMetaD (kind pbmetad, Sidecar method "pbmetad"; docs/design_pbmetad.md §2.1, decisions PB1-PB5):
+    one TorchForce per CV and one Continuous1DFunction per CV (family) in a CustomCVForce whose energy is PLUMED
+    PBMetaD::calculate's bias with its bmin shift (:1228-1252):
+
+        B = min(t_0, t_1, ...);  E = sum_i exp((B - t_i)/kT);  V = B - kT log(E/N),   t_i = table_i(cv_i)
+
+    The shift cancels exactly: V = -kT ln[(1/N) sum_i exp(-V_i/kT)] whichever branch min takes, and dV/dV_j is the
+    softmax weight, so the force on CV i is -softmax_i * dV_i/ds_i (PLUMED :1240) with the table spline derivative.
+    Each family has its own periodic flag (periodic CVs need the grid [-pi, pi]; non-periodic ones are clamped to their
+    grid and a readout outside it stops the run, as PathBMetaD), so periodic and non-periodic CVs can be mixed.
+    The committed table is the N family tables concatenated in CV order (the Sidecar's prepare); `values` holds it.
+    Not covered (§3.6 of the design): V_i/kT > ~745 for every family at once underflows E (not reached by WT biases).
+    """
+
+    method = "pbmetad"
+
+    def __init__(self, pa: PathABias, spec, system: mm.System, *, cuda_graphs: bool = True,
+                 force_group: int | None = None):
+        byname = self._init_pb_spec(pa, spec)
+        p = spec.parameters
+        n = len(self.cv_names)
+        self.table_names = [f"pb_{self.name}_{i}" for i in range(n)]
+        terms = []
+        for i, cv in enumerate(self.cv_names):
+            arg = "cv_" + cv if self.periodic[i] else _clamped_arg(cv, float(p["grid_min"][i]), float(p["grid_max"][i]))
+            terms.append(f"{self.table_names[i]}({arg})")
+        tdef = "; ".join(f"pbt{i} = {t}" for i, t in enumerate(terms))
+        bmin = "pbt0"
+        for i in range(1, n):
+            bmin = f"min({bmin}, pbt{i})"
+        ene = " + ".join(f"exp((pbB - pbt{i})/{self.kbt!r})" for i in range(n))
+        self.expression = f"pbB - {self.kbt!r}*log(pbE/{n}); pbE = {ene}; pbB = {bmin}; {tdef}"
+        self.cvforce = mm.CustomCVForce(self.expression)
+        self.cv_forces = []
+        for cv in self.cv_names:
+            f = _cv_torchforce(pa, byname, cv, cuda_graphs)
+            self.cvforce.addCollectiveVariable("cv_" + cv, f)
+            self.cv_forces.append(f)
+        self.tables = []
+        for i in range(n):
+            t = mm.Continuous1DFunction(self._family(self.values, i), *self._limits(i), self.periodic[i])
+            self.cvforce.addTabulatedFunction(self.table_names[i], t)
+            self.tables.append(t)
+        if force_group is not None:
+            self.cvforce.setForceGroup(force_group)
+        self.force_index = system.addForce(self.cvforce)
+
+    def _init_pb_spec(self, pa: PathABias, spec) -> dict:
+        """Everything that does not depend on the force backend (shared with the MOLINK leg's PathBPBMolink,
+        docs/design_pbmetad_molink.md §3): checks, family grids, sizes / offsets of the concatenated table, kT.
+        Returns {name: CV}."""
+        if spec.kind != "pbmetad":
+            raise ValueError(f"{spec.name}: PathBPBMetaD takes a bias of kind pbmetad, got {spec.kind!r}")
+        byname = {c.name: c for c in pa.cvs}
+        self.spec, self.name, self.cv_names = spec, spec.name, list(spec.cvs)
+        self.cv_index = [pa.cv_names.index(cv) for cv in self.cv_names]  # positions in the §5.5 readout
+        p = spec.parameters
+        self.periodic = [byname[cv].period > 0 for cv in self.cv_names]
+        for i, cv in enumerate(self.cv_names):
+            if self.periodic[i] and (abs(p["grid_min"][i] + np.pi) > 1e-12 or abs(p["grid_max"][i] - np.pi) > 1e-12):
+                raise ValueError(f"pbmetad {spec.name}: periodic CV {cv} needs grid [-pi, pi] (as PLUMED)")
+        self.grids = [PlumedGrid([p["grid_min"][i]], [p["grid_max"][i]], [p["grid_bin"][i]], [self.periodic[i]])
+                      for i in range(len(self.cv_names))]                          # geometry only
+        self.sizes = [g.table_shape()[0] for g in self.grids]
+        self.offsets = [int(x) for x in np.cumsum([0] + self.sizes[:-1])]
+        self.values = [0.0] * sum(self.sizes)
+        self.kbt = KB_PLUMED * float(p["temperature"])
+        return byname
+
+    def _clamp_limits(self, i: int):
+        """Clamp limits of non-periodic family i: its grid, 8 ulp inside each end (= _clamped_arg)."""
+        gmin, gmax = self._limits(i)
+        m = 8 * math.ulp(max(abs(gmin), abs(gmax)))
+        return gmin + m, gmax - m
+
+    def _limits(self, i: int):
+        p = self.spec.parameters
+        return float(p["grid_min"][i]), float(p["grid_max"][i])
+
+    def _family(self, values, i: int) -> list:
+        return [float(v) for v in values[self.offsets[i]:self.offsets[i] + self.sizes[i]]]
+
+    def set_values(self, context: mm.Context, values) -> None:
+        """Commit the concatenated family tables (only between step() calls): every table that changed, then one
+        updateParametersInContext."""
+        if len(values) != len(self.values):
+            raise ValueError(f"pbmetad {self.name}: table has {len(values)} values, expected {len(self.values)} "
+                             f"(families {self.sizes})")
+        vals = [float(v) for v in values]
+        for i, t in enumerate(self.tables):
+            new = self._family(vals, i)
+            if new != self._family(self.values, i):
+                t.setFunctionParameters(new, *self._limits(i))
+        self.cvforce.updateParametersInContext(context)
+        self.values = vals
+
+    def cv_values(self, context: mm.Context) -> np.ndarray:
+        """§5.5 path B readout (the CustomCVForce's own CV values, in the platform precision)."""
+        return np.array(self.cvforce.getCollectiveVariableValues(context))
+
+    def check_inside(self, s, step: int) -> None:
+        """Every family's CV must lie on its grid (Grid::getIndices after applyPeriodicity; non-periodic [min, max + dx)),
+        else CVOutsideGridError, as PathBMetaD (user decision N1)."""
+        for k, i in enumerate(self.cv_index):
+            g = self.grids[k]
+            try:
+                g.cell([g.bring_back(0, float(s[i]))])
+            except CVOutsideGridError as e:
+                raise CVOutsideGridError(f"pbmetad {self.name} at step {step}: {e} (CV {self.cv_names[k]} = "
+                                         f"{float(s[i])}); widen its grid or add walls inside it, then resume from the "
+                                         f"last checkpoint") from None
 
 
 # forces that need an entry for every particle of the System; eabf's dummy particles can be added only to these
@@ -1098,7 +1246,7 @@ class SidecarRunner(SegmentRunner):
             if mode != "strict":
                 raise ValueError("sidecar method 'string' runs in strict mode only (every iteration waits for all images)")
             self.metric_source = bias
-        if self.method_name in ("metad", "opes", "eabf") and metad is None:
+        if self.method_name in ("metad", "opes", "opes_explore", "pbmetad", "ves", "opes_expanded", "eabf") and metad is None:
             raise ValueError(f"sidecar method {self.method_name!r} needs the PathBMetaD force: "
                              "SidecarRunner(..., metad=PathBMetaD(...))")
         if metad is not None:
