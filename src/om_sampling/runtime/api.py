@@ -15,13 +15,17 @@ hydration_neighbor_list / steinhardt_neighbor_list (default false; MOLINK only, 
 MOLINK modules take those CVs' pairs from molink's neighbor lists - same numbers as all pairs, so they are recorded in
 run.json but not part of the run identity; needs molink's np- build; docs/design_api_neighbor_list.md, user N1 = (a)),
 force_backend (torch | molink, default torch; molink = the MOLINK leg, docs/design_molink_leg.md: static biases, metad /
-opes_metad tables and eabf (M1, M2a, M2b), CVs of the M1 kinds only; needs OM_ES_MOLINK_BUILD; recorded in run.json and, when molink, in the identity's platform section);
+opes_metad / opes_explore / ves / opes_expanded tables, pbmetad (module 0.8.7) and eabf (M1, M2a, M2b), CVs of the module's kinds; needs OM_ES_MOLINK_BUILD; recorded in run.json and, when molink, in the identity's platform section);
 unknown keys fail closed. run.trajectory {every_steps, atoms, file} (2026-11-02): DCD frames of the boundary readout,
 see SegmentRunner (not part of the run identity; a resume cuts the file back to the checkpoint). Explicit from_config arguments override the run: block. `system:` (a registered loader, T3) and
 `sidecar:` (method / update_stride / walkers / max_lag_checkpoints, exactly as validated; walkers also via the
 walkers= argument) are read too; every other top-level block stays in Config.extra for the caller.
 
-Wiring by bias kind (T1): metad / opes_metad -> PathBMetaD + SidecarRunner (sidecar methods metad / opes), eabf ->
+Wiring by bias kind (T1): metad / opes_metad -> PathBMetaD + SidecarRunner (sidecar methods metad / opes), pbmetad ->
+PathBPBMetaD + SidecarRunner (method pbmetad, docs/design_pbmetad.md), opes_explore -> PathBMetaD
+(method opes_explore, docs/design_opes_explore.md), ves -> PathBMetaD (method ves, docs/design_ves.md), opes_expanded ->
+PathBMetaD (method opes_expanded); with force_backend molink the hosts are PathBMolink (single tables) and PathBPBMolink
+(pbmetad, docs/design_pbmetad_molink.md) on the same Sidecar methods; eabf ->
 PathBEABF + SidecarRunner (method eabf); static biases -> the path A TorchForce (plus the Sidecar's schedule method
 if a `sidecar:` block is present, as in the sidecar_restart example); no biases -> CV-readout-only SegmentRunner.
 At most one table/extended bias per run, and combinations that were never validated together (e.g. metad + eabf),
@@ -316,7 +320,8 @@ class Job:
         sidecar = dict(cfg.extra.get("sidecar", {}) or {})
         if (table or ext) and not sidecar:
             kind = (table or ext)[0].kind
-            method = {"metad": "metad", "opes_metad": "opes", "eabf": "eabf"}[kind]
+            method = {"metad": "metad", "opes_metad": "opes", "opes_explore": "opes_explore", "pbmetad": "pbmetad", "ves": "ves",
+                      "opes_expanded": "opes_expanded", "eabf": "eabf"}[kind]
             raise ValueError(f"bias {(table or ext)[0].name} ({kind}) needs a sidecar: block with method: {method} "
                              "(the table/extended state lives in the Sidecar process)")
         if not cfg.biases and sidecar:
@@ -342,10 +347,13 @@ class Job:
         if table or ext:
             spec = (table or ext)[0]
             if ro["force_backend"] == "molink":
-                from .molink_force import PathBEABFMolink, PathBMolink
-                metad = (PathBMolink if table else PathBEABFMolink)(pa, spec, self.system, **nl)
+                from .molink_force import PathBEABFMolink, PathBMolink, PathBPBMolink
+                cls = PathBPBMolink if spec.kind == "pbmetad" else (PathBMolink if table else PathBEABFMolink)
+                metad = cls(pa, spec, self.system, **nl)
             else:
-                metad = (PathBMetaD if table else PathBEABF)(pa, spec, self.system, cuda_graphs=graphs)
+                from .openmm_torchforce import PathBPBMetaD
+                metad = PathBPBMetaD(pa, spec, self.system, cuda_graphs=graphs) if spec.kind == "pbmetad" else \
+                    (PathBMetaD if table else PathBEABF)(pa, spec, self.system, cuda_graphs=graphs)
         integ = mm.LangevinMiddleIntegrator(ro["temperature_K"] * u.kelvin,
                                             ro["friction_per_ps"] / u.picosecond,
                                             ro["timestep_ps"] * u.picoseconds)

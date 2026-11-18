@@ -100,9 +100,12 @@ class PlumedGrid:
                                          f"{self.max_domain[i]}]")
         return idx
 
-    def add_hill(self, center, sigma, height, interval=None) -> None:
+    def add_hill(self, center, sigma, height, interval=None, stretch=None) -> None:
         """MetaD::addGaussian on a grid: value and derivatives of the kernel at every grid point of its support.
-        interval (lo, hi): PLUMED INTERVAL on a one-dimensional non-periodic grid (module docstring)."""
+        interval (lo, hi): PLUMED INTERVAL on a one-dimensional non-periodic grid (module docstring).
+        stretch (A, B): the kernel is A*h*exp(-dp2) + B*h inside the cutoff; default MetaD's (STRETCH_A, STRETCH_B).
+        PBMetaD passes (1.0, 0.0): PLUMED 2.10 PBMetaD.cpp keeps stretchA = 1, stretchB = 0 (:306-307, never set)."""
+        sa, sb = (STRETCH_A, STRETCH_B) if stretch is None else stretch
         c = self.cell(center)
         inv = [1.0 / s for s in sigma]
         per_axis = []
@@ -133,10 +136,10 @@ class PlumedGrid:
         dp2 = dp2 * 0.5
         inside = dp2 < DP2CUTOFF
         bias = height * np.exp(-dp2)
-        der = [np.where(inside, 0.0 - bias * mesh_dp[i] * inv[i] * STRETCH_A, 0.0) for i in range(self.d)]
+        der = [np.where(inside, 0.0 - bias * mesh_dp[i] * inv[i] * sa, 0.0) for i in range(self.d)]
         if outside is not None:
             der[0] = np.where(outside, 0.0, der[0])
-        bias = np.where(inside, STRETCH_A * bias + height * STRETCH_B, 0.0)
+        bias = np.where(inside, sa * bias + height * sb, 0.0)
         flat = mesh_k[self.d - 1]
         for i in range(self.d - 1, 0, -1):
             flat = flat * self.nbin[i - 1] + mesh_k[i - 1]

@@ -275,6 +275,202 @@ def metad_replay(workdir: str, steps, times, cv, cv_names, periods, bias, stride
     return {"hills": hills[:, :2 + 2 * len(cv_names)], "bias": col[:, -1], "dbias": der, "colvar": col}
 
 
+def pbmetad_replay(workdir: str, steps, times, cv, cv_names, periods, bias, stride: int, timestep_ps: float,
+                   plumed_root: str = PLUMED_ROOT) -> dict:
+    """Feed a CV time series to PLUMED PBMETAD (same SIGMA / HEIGHT / PACE / BIASFACTOR / TEMP / GRID_*, one 1-D bias
+    per CV) with `plumed driver --noatoms` (docs/design_pbmetad.md PB-V1). Samples at steps 0, stride, 2 stride, ...
+    Returns {"hills": [per family: (n, 4) rows time, centre, sigma, height as deposited], "bias": V_pb(s_k) per sample
+    (PBMetaD::calculate before the hills of step k), "dbias": dV_pb/ds_j at s_k (DUMPDERIVATIVES)}.
+    PBMetaD::writeGaussian scales well-tempered heights by gamma / (gamma - 1) in the HILLS files; this undoes it."""
+    os.makedirs(workdir, exist_ok=True)
+    steps = list(steps)
+    if steps != [k * stride for k in range(len(steps))]:
+        raise ValueError(f"samples must be at 0, {stride}, 2*{stride}, ...; got {steps[:4]}...")
+    p = bias.parameters
+    with open(os.path.join(workdir, "cv.dat"), "w") as fh:
+        fh.write("#! FIELDS time " + " ".join(cv_names) + "\n")
+        for n, per in zip(cv_names, periods):
+            if per > 0:
+                fh.write(f"#! SET min_{n} -pi\n#! SET max_{n} pi\n")
+        for t, row in zip(times, cv):
+            fh.write(f"{t:.17g} " + " ".join(f"{v:.17g}" for v in row) + "\n")
+    fmt = lambda xs: ",".join(repr(float(x)) for x in xs)
+    files = [f"HILLS.{i}" for i in range(len(cv_names))]
+    lines = [f"{n}: READ FILE=cv.dat VALUES={n} IGNORE_TIME IGNORE_FORCES" for n in cv_names]
+    line = (f"{bias.name}: PBMETAD ARG={','.join(cv_names)} SIGMA={fmt(p['sigma'])} HEIGHT={p['height']!r} "
+            f"PACE={p['pace']} TEMP={p['temperature']!r} FILE={','.join(files)} FMT=%25.17g "
+            f"GRID_MIN={','.join(_plumed_bound(x) for x in p['grid_min'])} "
+            f"GRID_MAX={','.join(_plumed_bound(x) for x in p['grid_max'])} "
+            f"GRID_BIN={','.join(str(b) for b in p['grid_bin'])}")
+    if p.get("biasfactor") is not None:
+        line += f" BIASFACTOR={p['biasfactor']!r}"
+    lines.append(line)
+    lines.append(f"PRINT ARG={','.join(cv_names)},{bias.name}.bias FILE=COLVAR FMT=%25.17g")
+    lines.append(f"DUMPDERIVATIVES ARG={bias.name}.bias FILE=DERIV FMT=%25.17g")
+    with open(os.path.join(workdir, "plumed.dat"), "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    for f in ["COLVAR", "DERIV"] + files:
+        if os.path.exists(os.path.join(workdir, f)):
+            os.remove(os.path.join(workdir, f))
+    env = dict(os.environ, LD_LIBRARY_PATH=os.path.join(plumed_root, "lib")
+        + (os.pathsep + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else ""))
+    cmd = [os.path.join(plumed_root, "bin", "plumed"), "driver", "--noatoms", "--plumed", "plumed.dat",
+           "--trajectory-stride", str(stride), "--timestep", repr(float(timestep_ps))]
+    r = subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, text=True)
+    with open(os.path.join(workdir, "driver.log"), "w") as fh:
+        fh.write(r.stdout + r.stderr)
+    if r.returncode != 0:
+        raise RuntimeError(f"plumed driver rc={r.returncode}, see {workdir}/driver.log")
+    hills = []
+    for f in files:
+        h = np.atleast_2d(np.loadtxt(os.path.join(workdir, f), comments="#"))[:, :4].copy()
+        if p.get("biasfactor") is not None and p["biasfactor"] > 1.0:
+            g = p["biasfactor"]
+            h[:, 3] *= (g - 1.0) / g
+        hills.append(h)
+    col = np.atleast_2d(np.loadtxt(os.path.join(workdir, "COLVAR"), comments="#"))
+    der = np.atleast_2d(np.loadtxt(os.path.join(workdir, "DERIV"), comments="#"))[:, 2].reshape(len(col), len(cv_names))
+    return {"hills": hills, "bias": col[:, -1], "dbias": der, "colvar": col}
+
+
+def _ves_blocks(path: str, ncols_tail: int) -> list:
+    """PLUMED VES coefficient-style files: one block per iteration ('#! SET iteration n' ... rows). Returns
+    [(iteration, array of the value columns)], the value columns being the ncols_tail columns before the trailing
+    'index' column."""
+    out, it, rows = [], None, []
+    for line in open(path):
+        if line.startswith("#! SET iteration"):
+            if it is not None:
+                out.append((it, np.array(rows)))
+            it, rows = int(line.split()[-1]), []
+        elif line.startswith("#") or not line.strip():
+            continue
+        else:
+            v = line.split()
+            rows.append([float(x) for x in v[-1 - ncols_tail:-1]])
+    if it is not None:
+        out.append((it, np.array(rows)))
+    return out
+
+
+def ves_replay(workdir: str, steps, times, cv, cv_names, periods, bias, stride: int, timestep_ps: float,
+               plumed_root: str = PLUMED_ROOT) -> dict:
+    """Feed a CV time series to PLUMED VES_LINEAR_EXPANSION + OPT_AVERAGED_SGD (BF_LEGENDRE / BF_FOURIER, TD_UNIFORM /
+    TD_WELLTEMPERED; same ORDER / interval / GRID_BINS / TEMP / STRIDE = pace / STEPSIZE) with `plumed driver
+    --noatoms` (docs/design_ves.md VE-V1). Samples at steps 0, stride, 2 stride, ...: PLUMED accumulates one sample per
+    frame, as our Sidecar does per segment boundary.
+    Returns {"coeffs": [(iteration, (nc, 2) [coeffs, aux])], "gradient": [(it, (nc, 1))], "hessian": [(it, (nc, 1))],
+    "td_aver": [(it, (nc, 1))], "bias": V(s_k) per sample (before the iteration of step k), "dbias": dV/ds (DUMPDERIVATIVES)}."""
+    os.makedirs(workdir, exist_ok=True)
+    steps = list(steps)
+    if steps != [k * stride for k in range(len(steps))]:
+        raise ValueError(f"samples must be at 0, {stride}, 2*{stride}, ...; got {steps[:4]}...")
+    p = bias.parameters
+    with open(os.path.join(workdir, "cv.dat"), "w") as fh:
+        fh.write("#! FIELDS time " + " ".join(cv_names) + "\n")
+        for n, per in zip(cv_names, periods):
+            if per > 0:
+                fh.write(f"#! SET min_{n} -pi\n#! SET max_{n} pi\n")
+        for t, row in zip(times, cv):
+            fh.write(f"{t:.17g} " + " ".join(f"{v:.17g}" for v in row) + "\n")
+    lines = [f"{n}: READ FILE=cv.dat VALUES={n} IGNORE_TIME IGNORE_FORCES" for n in cv_names]
+    bfs = []
+    for k, n in enumerate(cv_names):
+        kind = {"legendre": "BF_LEGENDRE", "fourier": "BF_FOURIER"}[p["basis"][k]]
+        lines.append(f"bf{k}: {kind} ORDER={p['order'][k]} MINIMUM={_plumed_bound(p['basis_min'][k])} "
+                     f"MAXIMUM={_plumed_bound(p['basis_max'][k])}")
+        bfs.append(f"bf{k}")
+    td = ""
+    if p["target"] == "welltempered":
+        lines.append(f"td: TD_WELLTEMPERED BIASFACTOR={p['biasfactor']!r}")
+        td = " TARGET_DISTRIBUTION=td"
+    lines.append(f"{bias.name}: VES_LINEAR_EXPANSION ARG={','.join(cv_names)} BASIS_FUNCTIONS={','.join(bfs)} "
+                 f"TEMP={p['temperature']!r} GRID_BINS={','.join(str(b) for b in p['grid_bin'])}" + td)
+    fmt = "%25.17g"
+    opt = (f"opt: OPT_AVERAGED_SGD BIAS={bias.name} STRIDE={p['pace']} STEPSIZE={p['stepsize']!r} "
+           f"COEFFS_FILE=coeffs.data COEFFS_OUTPUT=1 COEFFS_FMT={fmt} GRADIENT_FILE=gradient.data GRADIENT_OUTPUT=1 "
+           f"GRADIENT_FMT={fmt} HESSIAN_FILE=hessian.data HESSIAN_OUTPUT=1 HESSIAN_FMT={fmt} "
+           f"TARGETDIST_AVERAGES_FILE=tdaver.data TARGETDIST_AVERAGES_OUTPUT=1 TARGETDIST_AVERAGES_FMT={fmt}")
+    if p["target"] == "welltempered":
+        opt += f" TARGETDIST_STRIDE={p['targetdist_stride']}"
+    lines.append(opt)
+    lines.append(f"PRINT ARG={','.join(cv_names)},{bias.name}.bias FILE=COLVAR FMT={fmt}")
+    lines.append(f"DUMPDERIVATIVES ARG={bias.name}.bias FILE=DERIV FMT={fmt}")
+    with open(os.path.join(workdir, "plumed.dat"), "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    for f in ("COLVAR", "DERIV", "coeffs.data", "gradient.data", "hessian.data", "tdaver.data"):
+        if os.path.exists(os.path.join(workdir, f)):
+            os.remove(os.path.join(workdir, f))
+    env = dict(os.environ, LD_LIBRARY_PATH=os.path.join(plumed_root, "lib")
+        + (os.pathsep + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else ""))
+    cmd = [os.path.join(plumed_root, "bin", "plumed"), "driver", "--noatoms", "--plumed", "plumed.dat",
+           "--trajectory-stride", str(stride), "--timestep", repr(float(timestep_ps))]
+    r = subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, text=True)
+    with open(os.path.join(workdir, "driver.log"), "w") as fh:
+        fh.write(r.stdout + r.stderr)
+    if r.returncode != 0:
+        raise RuntimeError(f"plumed driver rc={r.returncode}, see {workdir}/driver.log")
+    col = np.atleast_2d(np.loadtxt(os.path.join(workdir, "COLVAR"), comments="#"))
+    der = np.atleast_2d(np.loadtxt(os.path.join(workdir, "DERIV"), comments="#"))[:, 2].reshape(len(col), len(cv_names))
+    j = lambda f, n: _ves_blocks(os.path.join(workdir, f), n)
+    return {"coeffs": j("coeffs.data", 2), "gradient": j("gradient.data", 1), "hessian": j("hessian.data", 1),
+            "td_aver": j("tdaver.data", 1), "bias": col[:, -1], "dbias": der}
+
+
+def opes_expanded_replay(workdir: str, steps, times, cv, cv_names, periods, bias, stride: int, timestep_ps: float,
+                         plumed_root: str = PLUMED_ROOT) -> dict:
+    """Feed a CV time series to PLUMED ECV_UMBRELLAS_LINE + OPES_EXPANDED (same SIGMA / CV_MIN / CV_MAX / SPACING /
+    BARRIER / ADD_P0 / TEMP / PACE / OBSERVATION_STEPS; PRINT_STRIDE 1) with `plumed driver --noatoms`
+    (docs/design_opes_expanded.md EX-V1). Samples at steps 0, stride, 2 stride, ...
+    Returns {"deltafs": (n, 2 + N) rows [time, rct, DeltaF_k...] from the init on, "names": DeltaF field names,
+    "bias": V(s_k) per sample (before the update of step k), "dbias": dV/ds_j (DUMPDERIVATIVES on the ECV
+    components, which are identity copies of the CVs)}."""
+    os.makedirs(workdir, exist_ok=True)
+    steps = list(steps)
+    if steps != [k * stride for k in range(len(steps))]:
+        raise ValueError(f"samples must be at 0, {stride}, 2*{stride}, ...; got {steps[:4]}...")
+    p = bias.parameters
+    with open(os.path.join(workdir, "cv.dat"), "w") as fh:
+        fh.write("#! FIELDS time " + " ".join(cv_names) + "\n")
+        for n, per in zip(cv_names, periods):
+            if per > 0:
+                fh.write(f"#! SET min_{n} -pi\n#! SET max_{n} pi\n")
+        for t, row in zip(times, cv):
+            fh.write(f"{t:.17g} " + " ".join(f"{v:.17g}" for v in row) + "\n")
+    fmt = lambda xs: ",".join(_plumed_bound(x) for x in xs)
+    lines = [f"{n}: READ FILE=cv.dat VALUES={n} IGNORE_TIME IGNORE_FORCES" for n in cv_names]
+    ecv = (f"ecv: ECV_UMBRELLAS_LINE ARG={','.join(cv_names)} TEMP={p['temperature']!r} CV_MIN={fmt(p['cv_min'])} "
+           f"CV_MAX={fmt(p['cv_max'])} SIGMA={p['sigma']!r} SPACING={p['spacing']!r}")
+    if p.get("barrier") is not None:
+        ecv += f" BARRIER={p['barrier']!r}"
+    if p.get("add_p0"):
+        ecv += " ADD_P0"
+    lines.append(ecv)
+    lines.append(f"{bias.name}: OPES_EXPANDED ARG=ecv.* PACE={p['pace']} OBSERVATION_STEPS={p['observation_steps']} "
+                 f"PRINT_STRIDE=1 FILE=DELTAFS FMT=%25.17g")
+    lines.append(f"PRINT ARG={','.join(cv_names)},{bias.name}.bias FILE=COLVAR FMT=%25.17g")
+    lines.append(f"DUMPDERIVATIVES ARG={bias.name}.bias FILE=DERIV FMT=%25.17g")
+    with open(os.path.join(workdir, "plumed.dat"), "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    for f in ("COLVAR", "DERIV", "DELTAFS"):
+        if os.path.exists(os.path.join(workdir, f)):
+            os.remove(os.path.join(workdir, f))
+    env = dict(os.environ, LD_LIBRARY_PATH=os.path.join(plumed_root, "lib")
+        + (os.pathsep + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else ""))
+    cmd = [os.path.join(plumed_root, "bin", "plumed"), "driver", "--noatoms", "--plumed", "plumed.dat",
+           "--trajectory-stride", str(stride), "--timestep", repr(float(timestep_ps))]
+    r = subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, text=True)
+    with open(os.path.join(workdir, "driver.log"), "w") as fh:
+        fh.write(r.stdout + r.stderr)
+    if r.returncode != 0:
+        raise RuntimeError(f"plumed driver rc={r.returncode}, see {workdir}/driver.log")
+    names = open(os.path.join(workdir, "DELTAFS")).readline().split()[2:]
+    dfs = np.atleast_2d(np.loadtxt(os.path.join(workdir, "DELTAFS"), comments="#"))
+    col = np.atleast_2d(np.loadtxt(os.path.join(workdir, "COLVAR"), comments="#"))
+    der = np.atleast_2d(np.loadtxt(os.path.join(workdir, "DERIV"), comments="#"))[:, 2].reshape(len(col), len(cv_names))
+    return {"deltafs": dfs, "names": names, "bias": col[:, -1], "dbias": der}
+
+
 def metad_replay_multi(workdir: str, steps, times, cvs_per_walker, cv_names, periods, bias, stride: int,
                        timestep_ps: float, plumed_root: str = PLUMED_ROOT) -> dict:
     """Multiple walkers: `mpirun -np N plumed driver --multi N --noatoms` with METAD ... WALKERS_MPI (PLUMED's shared-
@@ -334,10 +530,12 @@ OPES_FLAGS = (("fixed_sigma", "FIXED_SIGMA"), ("no_zed", "NO_ZED"), ("recursive_
 
 
 def opes_replay(workdir: str, steps, times, cv, cv_names, periods, bias, stride: int, timestep_ps: float,
-                plumed_root: str = PLUMED_ROOT) -> dict:
+                plumed_root: str = PLUMED_ROOT, explore: bool = False) -> dict:
     """Feed a CV time series to PLUMED OPES_METAD (same parameters, fixed SIGMA) with `plumed driver --noatoms`
     (docs/design_opes.md O-V1). The grid parameters of the bias are ours (path B table) and are not passed: PLUMED's
-    OPES sums the kernels directly.
+    OPES sums the kernels directly. explore=True drives OPES_METAD_EXPLORE instead (docs/design_opes_explore.md
+    OE-V1): same KERNELS/STATE format, unweighted kernels (height = prod(sigma0/sigma) with the user SIGMA scaled by
+    sqrt(gamma) inside PLUMED), KDEnorm = counter.
 
     steps / times / cv as in metad_replay. Returns
       "kernels": (n - 1, 1 + 2 d + 2) KERNELS rows [time, centres..., sigmas..., height, logweight] as deposited;
@@ -360,10 +558,15 @@ def opes_replay(workdir: str, steps, times, cv, cv_names, periods, bias, stride:
         for t, row in zip(times, cv):
             fh.write(f"{t:.17g} " + " ".join(f"{v:.17g}" for v in row) + "\n")
     fmt = lambda xs: ",".join(repr(float(x)) for x in xs)
+    action = "OPES_METAD_EXPLORE" if explore else "OPES_METAD"
     lines = [f"{n}: READ FILE=cv.dat VALUES={n} IGNORE_TIME IGNORE_FORCES" for n in cv_names]
-    line = (f"{bias.name}: OPES_METAD ARG={','.join(cv_names)} PACE={p['pace']} BARRIER={p['barrier']!r} "
+    line = (f"{bias.name}: {action} ARG={','.join(cv_names)} PACE={p['pace']} BARRIER={p['barrier']!r} "
             f"TEMP={p['temperature']!r} SIGMA={fmt(p['sigma'])} FILE=KERNELS FMT=%25.17g "
             f"STATE_WFILE=STATE STATE_WSTRIDE={steps[-1]}")
+    if explore:
+        # our opes_explore is fixed-sigma by definition (OE3); PLUMED's EXPLORE without FIXED_SIGMA rescales sigma
+        # by (counter (d+2)/4)^(-1/(4+d)) at every PACE (:1081-1089), which is a different algorithm
+        line += " FIXED_SIGMA"
     if p.get("biasfactor") is not None:
         line += f" BIASFACTOR={'inf' if p['biasfactor'] == 'inf' else repr(float(p['biasfactor']))}"
     for key, kw in (("epsilon", "EPSILON"), ("kernel_cutoff", "KERNEL_CUTOFF"),
