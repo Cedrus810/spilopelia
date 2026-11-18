@@ -396,8 +396,100 @@ differentiates the shifted kernel as −d/σ·(shifted value); the gap kT(1−1/
 well, 80 bins: table dV/dx − exact ≤ 6.8 kJ/mol/nm where q > 1e3 ε (max |dV/dx| 215), ≤ 45 where q < 10 ε; PLUMED's
 force − exact ≤ 0.58 and ≤ 60 there. **FES effect (O-V4, 2026-10-20, `experiments/2026-10-20_opes_fes/RESULTS.md`):** on the double well (8 kT, 32 × 8 ns) the reweighted FES equals the exact F within statistical error (RMSE 0.028 kJ/mol, rms z 0.81), and reweighting with the table instead of the direct sum changes it by ≤ 0.016 kJ/mol (half its SE): not visible at FES level there.
 
-**Limits.** One walker (no `on_round`); no ADAPTIVE σ, NLIST, EXCLUDED_REGION, EXTRA_BIAS, CALC_WORK, EXPLORE (P1/P2).
+**Limits.** One walker (no `on_round`); no ADAPTIVE σ, NLIST, EXCLUDED_REGION, EXTRA_BIAS, CALC_WORK (P1/P2); EXPLORE is its own kind since 2026-11-18 (§5.1c).
 The Sidecar rebuilds the whole table at every deposition (Z and KDEnorm change V everywhere). Since 2026-11-02 each kernel is evaluated only in its cutoff box (O(kernels × box) instead of O(nodes × kernels)), summed per node in kernel order, so the table is still a deterministic function of the kernel list; it differs from the previous full sum by ≤ 3.6e-15 kJ/mol (`experiments/2026-11-02_perf_sidecar/RESULTS.md`).
+
+### 5.1c OPES_METAD_EXPLORE on path B (2026-11-18; `sidecar/methods/opes_explore.py`, method `opes_explore`; design `docs/design_opes_explore.md`, decisions OE1–OE5)
+
+`kind: opes_explore` = PLUMED OPES_METAD_EXPLORE (`OPESmetad.cpp`, `mode::explore`) with FIXED_SIGMA (OE3). Same
+kernel list / compression / Zed / table machinery as §5.1 (`OPESExploreMethod` subclasses `OPESMethod`); the
+differences from OPES_METAD, all ported from the source:
+
+| Item | OPES_EXPLORE | PLUMED |
+|---|---|---|
+| Estimated distribution | the target p_WT ∝ P^(1/γ) itself, from **unweighted** kernels: height = Π(σ0/σ) (= 1 with fixed σ); the log weight is still computed and logged but not used | :1012–1017, :1042–1045, :1100–1108 |
+| KDE normalisation | counter (number of deposited kernels), not sum_weights | :720, :812, :1043 |
+| Bias | V = (γ − 1)·kT·log(p/Z + ε); prefactor γ − 1; BIASFACTOR = inf refused | :399–405, :966–976 |
+| σ | the user's SIGMA × √γ is σ0 (the target is wider) | :426–430 |
+| ε, cutoff, sum_weights₀ | ε = exp(−BARRIER/((γ−1)kT)); KERNEL_CUTOFF = √(2·BARRIER/kT) (no prefactor); sum_weights₀ = ε^(γ−1) | :437, :441, :446–450 |
+| No EXTRA_BIAS | as PLUMED | :515–521 |
+
+Timing (D1, first boundary of a fresh run deposits nothing), table rules (periodic [−π, π], clamp, outside-grid stop,
+no mixing, 1–3 dimensions), and the stated differences of §5.1 (PLUMED's force ≠ −dV/ds; derivative jump at the
+kernel cutoff smoothed by the table) apply unchanged. PLUMED's EXPLORE **without** FIXED_SIGMA rescales σ with the
+counter at every PACE (:1081–1089) — a different algorithm; our replay always passes FIXED_SIGMA. Table name
+`opesexplore_<bias>`. Force backends: TorchForce (PathBMetaD, OE4) and, since 2026-11-18, MOLINK (PathBMolink: the same
+table in the module, the same spec code `_init_table_spec`; crash-resume bitwise, final table vs TorchForce within 3× its
+mixed-vs-double noise, `experiments/2026-11-18_molink_new_tables`).
+
+Evidence: OE-V1 (`tests/opes_explore/test_opes_explore_replay.py`, `plumed driver --noatoms` OPES_METAD_EXPLORE; 6
+cases incl. compression / recursive merge / non-periodic): centres, σ, heights identical, other quantities ≤ 8.9e-15
+(recorded by the implementing session on yayoi with `plumed_all`; re-run 2026-11-18 on 181 with `plumed4dev`:
+`tests/opes_explore` 14 passed); OE-V2/V3 (Reference): table = direct sum at the nodes, strict == local lag-1 bitwise,
+crash-resume bitwise, outside-grid stop; ala2 CUDA smoke via api.Job incl. resume (`experiments/2026-11-18_opes_explore`).
+Not done: OE-V4 (exploration speed vs reweighted-FES error, long run).
+
+### 5.1d VES_LINEAR_EXPANSION on path B (2026-11-18; `sidecar/methods/ves.py`, method `ves`; design `docs/design_ves.md`, V1–V6 + §7)
+
+`kind: ves` = PLUMED VES_LINEAR_EXPANSION (BF_LEGENDRE for non-periodic CVs, BF_FOURIER for periodic ones, unscaled)
++ OPT_AVERAGED_SGD (diagonal Hessian) + TD_UNIFORM or TD_WELLTEMPERED. 1–3 CVs. The MD sees V = Σ ā_i f_i(s) as a path B
+table (`ves_<bias>`, PathBMetaD host) on the basis interval with `grid_bin` bins (= PLUMED GRID_BINS).
+
+| Item | Contract (= PLUMED 2.10.1 `src/ves`) | Evidence |
+|---|---|---|
+| Basis | t = (s − mean)·(intrinsic range / range), clamped outside [min, max] (then derivatives 0); periodic s first through `applyPeriodicity` (as every PLUMED argument; moves s by ≤ 9e-14) | VE-V1 bitwise (Legendre), ≤ 1e-13 (Fourier WT) |
+| Samples | one per segment boundary (incl. the initial sample of a fresh run, as PLUMED's step 0); only samples with every CV inside the interval enter the running means of f and f² | VE-V1; VE-V3 (outside run) |
+| Iteration (every update boundary but the initial one) | g = ⟨f⟩_p − ⟨f⟩_π; H = β(⟨f²⟩ − ⟨f⟩²); no samples → no update (cleared g / H) but the iteration count advances; aux −= μ(g + H(aux − ā)); ā += (aux − ā)/(n + 1); means reset | VE-V1: a, aux, g, H per iteration bitwise (Legendre) |
+| Target | uniform: ⟨f⟩_p = analytic uniform integrals (1, 0, …); welltempered: every `targetdist_stride` iterations F = −V(ā) + kT·logp_prev (min 0), logp = βF/γ, p = e^(−logp) normalised with trapezoid weights (periodic all dx, non-periodic half ends), ⟨f_0⟩_p = 1; starts uniform | VE-V1 incl. 2D |
+| MD | table nodes = analytic V (≤ 6e-14); interior spline error O(h⁴) (ratio 17.8 for 2× bins); outside the interval: boundary value, zero force, **no stop** (unlike §5 N1) | VE-V2 |
+| Runs | strict == local lag-1 reference bitwise; crash + resume bitwise; outside-interval run completes, samples dropped | VE-V3 (`tests/ves`); ala2 CUDA smoke via api.Job |
+
+**Stated differences.** ⟨f⟩_π is a boundary-subsampled estimator (PLUMED averages every step): update_stride samples
+per iteration (the first one +1); with 2+ CVs, PLUMED zeroes the force on every CV when one is outside the interval,
+our clamped table keeps the force on the inside ones; a resumed run does not skip its first boundary (PLUMED's RESTART
+would). **Limits.** One walker; TorchForce and (since 2026-11-18) MOLINK legs, the MOLINK host keeps the no-stop rule
+(`experiments/2026-11-18_molink_new_tables`); no FULL_HESSIAN, BIAS_CUTOFF, MASK,
+EXP_DECAYING_AVER, OPTIMIZATION_THRESHOLD, SCALED, other BF_/TD_/OPT_, COEFFS files. Evidence:
+`experiments/2026-11-18_ves/RESULTS.md`.
+
+### 5.1e OPES_EXPANDED (umbrella line) on path B (2026-11-18; `sidecar/methods/opes_expanded.py`, method `opes_expanded`; design `docs/design_opes_expanded.md`, EX1–EX6 + §7)
+
+`kind: opes_expanded` = PLUMED OPES_EXPANDED with one ECV_UMBRELLAS_LINE embedded (the CVs and umbrella parameters are
+given directly; PLUMED's ARG would be the ECV components). 1–3 CVs. Table `opesexp_<bias>` on a user grid (PathBMetaD
+host); table rules as §5 (periodic [−π, π], clamp, a readout outside the grid stops the run, no mixing).
+
+| Item | Contract (= PLUMED 2.10.1 `OPESexpanded.cpp`, `ECVumbrellasLine.cpp`) | Evidence |
+|---|---|---|
+| States | n = 1 + round(L/(σ·SPACING)) centres on the line CV_MIN → CV_MAX (midpoint if 1); all-periodic full-period lines drop the duplicate last centre; ADD_P0 prepends Δu = 0; Δu_k = Σ_j ½(difference(c_jk, s_j)/σ)² (periodic s through applyPeriodicity) | EX-V1 (incl. 18 + P0 periodic) |
+| Bias | V = −kT(diffMax + log(Σ e^{diff−diffMax}/N)), diff_k = −Δu_k + ΔF_k/kT; no bias (all-zero table) before the initialisation | EX-V1 bitwise; EX-V2 nodes ≤ 3e-13 |
+| Observation | first step skipped (except OBSERVATION_STEPS = 1); observations at update boundaries; at the n-th: init (first point clamped at BARRIER/kT, then the running log-mean-exp, PLUMED's branches), counter = 1, no update that step | EX-V1 incl. obs = 1 |
+| Update | every later update boundary: updateDeltaF with V(s) of the current ΔF (D1: the new table acts from b + 1) | EX-V1; EX-V3 strict == lag-1 bitwise, lag-0 diverges at init + 1 segment |
+| Restart | ΔF, counter, rct and the pending observations in the Sidecar state (D3); crash inside the observation phase or after the init + resume bitwise | EX-V3 |
+
+Unchanged (all-zero) tables are not committed and do not bump the version (SidecarRunner `_set_target`). **Limits.** One
+walker; TorchForce and (since 2026-11-18) MOLINK legs (`experiments/2026-11-18_molink_new_tables`); no MULTITHERMAL / MULTIBARIC (need an energy channel, design §3.4),
+LINEAR / CUSTOM / UMBRELLAS_FILE ECVs, LOWER_HALF_ONLY, WALKERS_MPI, DELTAFS / STATE files. Evidence:
+`experiments/2026-11-18_opes_expanded/RESULTS.md`.
+
+### 5.1b PBMetaD on path B (2026-11-18; `sidecar/methods/pbmetad.py`, method `pbmetad`, `PathBPBMetaD`; design `docs/design_pbmetad.md`, decisions PB1–PB5)
+
+`kind: pbmetad` = PLUMED PBMETAD (`src/bias/PBMetaD.cpp`) with GRID_*, fixed SIGMA per CV, one shared HEIGHT, optional
+BIASFACTOR; TEMP is required (kT enters the combination). Canonical state = the hills of every family (CV) in
+deposition order, held by the Sidecar (D3); the grids are derived (re-adding the hills reproduces them bit for bit).
+
+| Item | Contract (= PLUMED 2.10.1) | Evidence |
+|---|---|---|
+| Families | one 1-D bias per CV (no PF), each its own PLUMED grid / Hermite spline; periodic CVs need [−π, π]; periodic and non-periodic CVs may be mixed; any N | PB-V1 |
+| Kernel | h·e^(−dp²) for dp² = ½(Δ/σ)² < 6.25, 0 beyond — **no stretch** (PBMetaD.cpp keeps stretchA = 1, stretchB = 0, :306–307; METAD stretches). Support ceil(√12.5·σ/dx) | PB-V1; negative control: MetaD's stretched kernel moves heights 1.6e-3 relative |
+| Deposition | every update boundary except a fresh run's first (D1 timing as §5); V_i at s_i read before any hill of the round; height_i = h₀·softmax_i(−V_i/kT) (bmin-shifted, PLUMED's order), WT: × e^(−V_i/(kT(γ−1))) with the family's own V_i; one hill per family, centre via applyPeriodicity | PB-V1: centres identical, heights ≤ 3.7e-15 relative vs `plumed driver`, 5 cases (2 periodic / 2 non-periodic / 4 mixed, WT and not) |
+| V_pb and force | V_pb = bmin − kT ln(Σ e^((bmin−V_i)/kT)/N); dV_pb/ds_i = softmax_i·dV_i/ds_i | PB-V1: V_pb ≤ 7e-15 kJ/mol, dV/ds ≤ 5e-13 |
+| MD force | CustomCVForce with N `Continuous1DFunction`s and the same bmin-shifted expression (exact, not an approximation); non-periodic arguments clamped to the grid (8 ulp inside), a readout outside a family's grid stops the run (`CVOutsideGridError`, N1); commit = concatenated family tables, changed tables updated, one `updateParametersInContext` | PB-V2 (Reference): E ≤ 7e-15 kJ/mol, F ≤ 1.4e-8 kJ/mol/nm vs scipy splines + log-sum-exp; ~800 kT tables stay finite (unshifted: inf) |
+| Runs | strict == local lag-1 reference bitwise; MD crash with a pending commit + resume bitwise; outside-grid clean stop | PB-V3 (`tests/pbmetad`); ala2 CUDA smoke via api.Job incl. resume |
+
+**Limits.** One walker (PB4); no ADAPTIVE, TAU, SELECTOR, PF, INTERVAL, grid-less mode (PB1–PB3); TorchForce leg, and since 2026-11-18 the MOLINK
+leg (`PathBPBMolink`, module 0.8.7 `pb_*` families: the same bmin-shifted sum with the softmax force written directly,
+N <= 64; `docs/design_pbmetad_molink.md`, `experiments/2026-11-18_pbmetad_molink/RESULTS.md`). The table interpolation differences of §5 apply per
+family. E underflows only if every V_i/kT > ~745 (§3.6 of the design). Evidence: `experiments/2026-11-18_pbmetad/RESULTS.md`.
 
 ### 5.2 Subsampled eABF + CZAR on path B (Phase 4, 2026-10-20; `sidecar/methods/eabf.py`, `PathBEABF`, method `eabf`; design `docs/design_abf.md`, decisions A1–A6)
 
@@ -505,7 +597,7 @@ bias: the Sidecar's hills.
   (distance / angle / torsion / position with single-atom points; harmonic / upper_wall / lower_wall), same global
   parameter names and order, same float64 §5.5 readout. Coordinates reach the module as float32 (MOLINK ABI), also on a
   double Context. Unsupported kinds are refused, never silently computed by TorchForce. Path B (2026-11-05, M2): metad / opes_metad tables
-  (`PathBMolink`) and eabf (`PathBEABFMolink`) run on the same module; the table's spline coefficients are OpenMM's own
+  (`PathBMolink`; since 2026-11-18 also opes_explore / ves / opes_expanded, same spec code as PathBMetaD; pbmetad on `PathBPBMolink`, module 0.8.7) and eabf (`PathBEABFMolink`) run on the same module; the table's spline coefficients are OpenMM's own
   SplineFitter coefficients computed on the host (decision K2 (a)), so the bias equals PathBMetaD / PathBEABF to rounding
   (`experiments/2026-11-05_molink_m2/RESULTS.md`).
   M3 (module 0.3.0, 2026-11-07): coordination / contacts (§1.1, same pair list `cv.pairs.pair_indices`, same switch and
