@@ -1,0 +1,61 @@
+{
+ "biases": {
+  "oe": {
+   "cvs": [
+    "phi"
+   ],
+   "kind": "opes_expanded",
+   "parameters": {
+    "add_p0": true,
+    "barrier": null,
+    "cv_max": [
+     3.141592653589793
+    ],
+    "cv_min": [
+     -3.141592653589793
+    ],
+    "grid_bin": [
+     100
+    ],
+    "grid_max": [
+     3.141592653589793
+    ],
+    "grid_min": [
+     -3.141592653589793
+    ],
+    "observation_steps": 10,
+    "pace": 500,
+    "sigma": 0.3,
+    "spacing": 1.0,
+    "temperature": 300.0
+   },
+   "update_schedule": []
+  }
+ },
+ "cvs": {
+  "phi": {
+   "atoms": [
+    4,
+    6,
+    8,
+    14
+   ],
+   "kind": "torsion",
+   "parameters": {},
+   "pbc": true,
+   "units": "rad"
+  }
+ },
+ "platform": {
+  "force_backend": "molink",
+  "name": "CUDA",
+  "precision": "mixed"
+ },
+ "run": {
+  "mode": "strict",
+  "runner": "sidecar",
+  "segment_steps": 500,
+  "update_stride": 1,
+  "walkers": 1
+ }
+}

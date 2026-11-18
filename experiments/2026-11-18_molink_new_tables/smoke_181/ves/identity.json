@@ -1,0 +1,66 @@
+{
+ "biases": {
+  "v": {
+   "cvs": [
+    "phi"
+   ],
+   "kind": "ves",
+   "parameters": {
+    "basis": [
+     "fourier"
+    ],
+    "basis_max": [
+     3.141592653589793
+    ],
+    "basis_min": [
+     -3.141592653589793
+    ],
+    "biasfactor": 5.0,
+    "grid_bin": [
+     100
+    ],
+    "grid_max": [
+     3.141592653589793
+    ],
+    "grid_min": [
+     -3.141592653589793
+    ],
+    "order": [
+     6
+    ],
+    "pace": 500,
+    "stepsize": 1.0,
+    "target": "welltempered",
+    "targetdist_stride": 5,
+    "temperature": 300.0
+   },
+   "update_schedule": []
+  }
+ },
+ "cvs": {
+  "phi": {
+   "atoms": [
+    4,
+    6,
+    8,
+    14
+   ],
+   "kind": "torsion",
+   "parameters": {},
+   "pbc": true,
+   "units": "rad"
+  }
+ },
+ "platform": {
+  "force_backend": "molink",
+  "name": "CUDA",
+  "precision": "mixed"
+ },
+ "run": {
+  "mode": "strict",
+  "runner": "sidecar",
+  "segment_steps": 50,
+  "update_stride": 10,
+  "walkers": 1
+ }
+}

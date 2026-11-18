@@ -219,6 +219,15 @@
  * msd_whole 2 (against the first atom, 0.4.1-0.8.5 gyrate) is still accepted but no longer sent: it breaks a whole
  * molecule whose atoms lie more than half a box from the first atom (DHFR whole-protein gyrate / COM distances vs
  * PLUMED, experiments/2026-11-14_molink_group_timing/RESULTS.md).
+ *
+ * 0.8.7 (docs/design_pbmetad_molink.md, user decisions PM1-PM4 2026-11-18 "可以"): the PBMetaD combiner. Optional keys,
+ * exclusive with table_*: pb_cv (one CV per family), pb_n (nodes, >= 3), pb_min, pb_max, pb_periodic (one flag per
+ * family), pb_lo, pb_hi (clamp limits of non-periodic families), pb_kbt (one value, kJ/mol). The `tables` buffer holds
+ * the families' 1D spline tables back to back (PM1: one runtime table), family q at pb_off[q] = sum_{r<q} 2 n_r as
+ * [y_0..y_{n-1}, y''_0..y''_{n-1}] (the 1D layout above). geomBiasKernel: V_q = table_q(arg_q) (argument as the
+ * single table: periodic wrap / non-periodic clamp with zero table force outside), B = min_q V_q (in family order),
+ * E = sum_q exp((B - V_q)/kT), V = B - kT log(E/N), dE/ds_q = exp((B - V_q)/kT)/E * dV_q/ds_q (PLUMED PBMetaD.cpp
+ * :1228-1252, the bmin-shifted sum of PathBPBMetaD's CustomCVForce). N <= kMaxCV (PM2).
  */
 #include "molink/abi.h"
 
@@ -271,7 +280,12 @@ struct GeomParams {                   // passed by value (CUDA >= 12.1 allows 32
     double* grp_f;                    // device, 3 per group: -dE/dP
     int comb_cv[kMaxTerms], comb_arg[kMaxTerms];
     double comb_coef[kMaxTerms], comb_off[kMaxTerms], comb_pow[kMaxTerms], comb_period[kMaxTerms];
+    // 0.8.7: PBMetaD families (one 1D table each, packed in `table`), exclusive with table_dim > 0
+    int n_pb;
+    int pb_cv[kMaxCV], pb_n[kMaxCV], pb_periodic[kMaxCV], pb_off[kMaxCV];
+    double pb_min[kMaxCV], pb_max[kMaxCV], pb_lo[kMaxCV], pb_hi[kMaxCV], pb_kbt;
 };
+static_assert(sizeof(GeomParams) <= 32764, "GeomParams is a kernel parameter: at most 32764 bytes (CUDA >= 12.1)");
 
 struct GroupParams {                  // group points (0.6.0), passed by value to groupKernel / groupForceKernel
     int n_grp, n_rows;
@@ -1981,6 +1995,38 @@ __global__ void geomBiasKernel(const float* __restrict__ pos, const GeomParams p
         e += f;
         for (int a = 0; a < p.table_dim; a++) dEds[p.table_cv[a]] += df[a] * dtds[a];
     }
+    if (p.n_pb > 0) {                                     // 0.8.7: PBMetaD combiner (docs/design_pbmetad_molink.md §1)
+        double v[kMaxCV], dv[kMaxCV];
+        for (int q = 0; q < p.n_pb; q++) {
+            const double mn = p.pb_min[q], mx = p.pb_max[q], sv = s[p.pb_cv[q]];
+            double t, dtds = 1.0;
+            if (p.pb_periodic[q]) {
+                const double P = mx - mn;
+                t = mn + ((sv - mn) - floor((sv - mn) / P) * P);
+            } else {
+                t = sv < p.pb_lo[q] ? p.pb_lo[q] : (sv > p.pb_hi[q] ? p.pb_hi[q] : sv);
+                dtds = (sv > p.pb_lo[q] && sv < p.pb_hi[q]) ? 1.0 : 0.0;
+            }
+            const int n = p.pb_n[q];
+            const double hh = (mx - mn) / (n - 1);
+            int i = (int) floor((t - mn) / hh);
+            i = i < 0 ? 0 : (i > n - 2 ? n - 2 : i);
+            const double b = (t - (mn + i * hh)) / hh, a = 1.0 - b;
+            const double* y = p.table + p.pb_off[q];
+            const double* y2 = y + n;
+            v[q] = a * y[i] + b * y[i + 1] + ((a * a * a - a) * y2[i] + (b * b * b - b) * y2[i + 1]) * hh * hh / 6.0;
+            dv[q] = ((y[i + 1] - y[i]) / hh + (-(3 * a * a - 1) * y2[i] + (3 * b * b - 1) * y2[i + 1]) * hh / 6.0) * dtds;
+        }
+        double B = v[0];
+        for (int q = 1; q < p.n_pb; q++) B = v[q] < B ? v[q] : B;
+        double E = 0.0;
+        for (int q = 0; q < p.n_pb; q++) {
+            v[q] = exp((B - v[q]) / p.pb_kbt);           // v now holds the unnormalised weights
+            E += v[q];
+        }
+        e += B - p.pb_kbt * log(E / p.n_pb);
+        for (int q = 0; q < p.n_pb; q++) dEds[p.pb_cv[q]] += v[q] / E * dv[q];
+    }
     for (int r = 0; r < p.n_comb; r++)                    // COMBINE: chain rule to the arguments
         dEds[p.comb_arg[r]] += dEds[p.comb_cv[r]] * p.comb_coef[r] * p.comb_pow[r] * pow(cd[r], p.comb_pow[r] - 1.0);
     if (p.pair_dEds != nullptr)
@@ -3174,23 +3220,31 @@ std::string parse_create(const std::string& json, GeomModule* s) {
     }
     std::vector<double> kind, atoms, pbc, tcv, tkind, texp, teps, toff, tper, tk, ta, cgrp;
     std::vector<double> sa, sb, sk, sper, tbcv, tbmin, tbmax, tbn, tbper, tblo, tbhi;
+    std::vector<double> pbcv, pbn, pbmin, pbmax, pbper, pblo, pbhi, pbkbt;   // 0.8.7 PBMetaD families
     const char* keys[] = {"cv_kind", "cv_atoms", "cv_pbc", "term_cv", "term_kind", "term_exp", "term_eps",
                           "term_offset", "term_period", "term_kappa", "term_at", "spring_a", "spring_b",
                           "spring_kappa", "spring_period", "table_cv", "table_min", "table_max", "table_n",
-                          "table_periodic", "table_lo", "table_hi"};
+                          "table_periodic", "table_lo", "table_hi", "pb_cv", "pb_n", "pb_min", "pb_max",
+                          "pb_periodic", "pb_lo", "pb_hi", "pb_kbt"};
     std::vector<double>* lists[] = {&kind, &atoms, &pbc, &tcv, &tkind, &texp, &teps, &toff, &tper, &tk, &ta,
-                                    &sa, &sb, &sk, &sper, &tbcv, &tbmin, &tbmax, &tbn, &tbper, &tblo, &tbhi};
-    for (int i = 0; i < 22; i++) {
+                                    &sa, &sb, &sk, &sper, &tbcv, &tbmin, &tbmax, &tbn, &tbper, &tblo, &tbhi,
+                                    &pbcv, &pbn, &pbmin, &pbmax, &pbper, &pblo, &pbhi, &pbkbt};
+    static_assert(sizeof(keys) / sizeof(keys[0]) == sizeof(lists) / sizeof(lists[0]), "keys / lists");
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         std::string pr = i < 3 ? number_list(config, keys[i], *lists[i]) : optional_list(config, keys[i], *lists[i]);
         if (!pr.empty()) return pr;
     }
     const int n_cv = static_cast<int>(kind.size()), n_t = static_cast<int>(tcv.size());
     const int n_s = static_cast<int>(sa.size()), n_tb = static_cast<int>(tbcv.size());
+    const int n_pb = static_cast<int>(pbcv.size());
     if (n_cv < 1 || n_cv > kMaxCV) return "1.." + std::to_string(kMaxCV) + " CVs, got " + std::to_string(n_cv);
     if (n_t > kMaxTerms) return "at most " + std::to_string(kMaxTerms) + " terms, got " + std::to_string(n_t);
     if (n_s > kMaxSprings) return "at most " + std::to_string(kMaxSprings) + " springs, got " + std::to_string(n_s);
     if (n_tb > 3) return "a table has 1-3 axes, got " + std::to_string(n_tb);
-    if (n_t + n_s + n_tb == 0) return "nothing to compute: no term, spring or table";
+    if (n_pb > kMaxCV)
+        return "at most " + std::to_string(kMaxCV) + " PBMetaD families (pb_cv), got " + std::to_string(n_pb);
+    if (n_pb > 0 && n_tb > 0) return "pb_* (PBMetaD families) and table_* cannot be used together in one module";
+    if (n_t + n_s + n_tb + n_pb == 0) return "nothing to compute: no term, spring, table or PBMetaD family";
     if (static_cast<int>(atoms.size()) != 4 * n_cv || static_cast<int>(pbc.size()) != n_cv)
         return "cv_atoms must hold 4 entries per CV and cv_pbc one per CV";
     for (auto* l : {&tkind, &texp, &teps, &toff, &tper, &tk, &ta})
@@ -3345,6 +3399,36 @@ std::string parse_create(const std::string& json, GeomModule* s) {
         }
         s->table_len = n_tb == 1 ? 2 * static_cast<size_t>(P.table_n[0]) : (n_tb == 2 ? 16 * cells : 64 * cells);
     }
+    P.n_pb = n_pb;                                        // 0.8.7: PBMetaD families (docs/design_pbmetad_molink.md §2)
+    if (n_pb > 0) {
+        for (auto* l : {&pbn, &pbmin, &pbmax, &pbper, &pblo, &pbhi})
+            if (static_cast<int>(l->size()) != n_pb) return "every pb_* list (except pb_kbt) must hold one entry per family";
+        if (pbkbt.size() != 1 || !(pbkbt[0] > 0)) return "pb_kbt must hold one value > 0 (kT in kJ/mol)";
+        P.pb_kbt = pbkbt[0];
+        size_t off = 0;
+        for (int q = 0; q < n_pb; q++) {
+            const std::string fam = "PBMetaD family " + std::to_string(q) + ": ";
+            const int c = static_cast<int>(pbcv[q]), n = static_cast<int>(pbn[q]);
+            if (pbcv[q] != c || c < 0 || c >= n_cv) return fam + "pb_cv out of range";
+            for (int r = 0; r < q; r++)
+                if (P.pb_cv[r] == c) return fam + "pb_cv repeats CV " + std::to_string(c) + " (one family per CV)";
+            if (pbn[q] != n || n < 3) return fam + "pb_n must be an integer >= 3";
+            if (!(pbmax[q] > pbmin[q])) return fam + "pb_max must exceed pb_min";
+            const int per = pbper[q] != 0 ? 1 : 0;
+            if (!per && !(pblo[q] >= pbmin[q] && pbhi[q] <= pbmax[q] && pbhi[q] > pblo[q]))
+                return fam + "need pb_min <= pb_lo < pb_hi <= pb_max";
+            P.pb_cv[q] = c;
+            P.pb_n[q] = n;
+            P.pb_periodic[q] = per;
+            P.pb_min[q] = pbmin[q];
+            P.pb_max[q] = pbmax[q];
+            P.pb_lo[q] = pblo[q];
+            P.pb_hi[q] = pbhi[q];
+            P.pb_off[q] = static_cast<int>(off);
+            off += 2 * static_cast<size_t>(n);
+        }
+        s->table_len = off;
+    }
     P.use_box = s->any_pbc ? 1 : 0;
     // 0.7.0: the runtime's neighbor lists ("neighbor_lists": [{"name", "n_a", "n_b", "d_max"}, ...], top level)
     p = find_key(top, "neighbor_lists");
@@ -3415,12 +3499,12 @@ molink_status molink_module_create(const molink_manifest_desc* desc, molink_modu
         delete s;
         return MOLINK_ERR_INVALID_ARG;
     }
-    s->describe_json = "{\"name\":\"ost_geom_bias\",\"version\":\"0.8.6\",\"variant\":\"native_cuda\",\"abi\":\"0.1\","
+    s->describe_json = "{\"name\":\"ost_geom_bias\",\"version\":\"0.8.7\",\"variant\":\"native_cuda\",\"abi\":\"0.1\","
                        "\"n_atoms\":" + std::to_string(s->n_atoms) + ",\"n_cv\":" + std::to_string(s->p.n_cv) +
                        ",\"n_terms\":" + std::to_string(s->p.n_terms) + ",\"n_globals\":" +
                        std::to_string(s->global_names.size()) + ",\"pbc\":" + (s->any_pbc ? "true" : "false") + ",\"n_springs\":" +
                        std::to_string(s->p.n_springs) + ",\"table_dim\":" + std::to_string(s->p.table_dim) +
-                       ",\"table_len\":" + std::to_string(s->table_len) + ",\"n_pair_cv\":" +
+                       ",\"n_pb\":" + std::to_string(s->p.n_pb) + ",\"table_len\":" + std::to_string(s->table_len) + ",\"n_pair_cv\":" +
                        std::to_string(s->q.n_pcv) + ",\"n_pairs\":" + std::to_string(s->q.n_pairs) + ",\"n_rmsd\":" +
                        std::to_string(s->q.fent0) + ",\"n_path\":" + std::to_string(s->q.n_path) + ",\"n_path_frames\":" +
                        std::to_string(s->q.n_fent) + ",\"n_steinhardt\":" + std::to_string(s->q.n_st) + ",\"n_hydration\":" + std::to_string(s->q.n_hyd) +

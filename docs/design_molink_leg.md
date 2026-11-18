@@ -56,7 +56,7 @@ A1 hydration、A2 groups / COMBINE、A3 PATHMSD 均已实现。A5 由 MOLINK 提
 |---|---|---|
 | M1 | 基本几何、静态 harmonic/walls、schedule、`run.force_backend` | TorchForce 仍为默认，无静默 fallback |
 | M1b / A2 | COM / CENTER、组点几何、非嵌套 COMBINE | 0.6.0 起；每模块最多 128 组；单独性能与扩展 runner 组合按交付范围补齐 |
-| M2 | 1–3D 样条表，MetaD / OPES 组装器，eABF 1D / 2D | K2=(a) 已采用；已有 MetaD / eABF 对拍和部分恢复，MOLINK 多 walker / 独立 OPES runner 待补 |
+| M2 | 1–3D 样条表，MetaD / OPES 组装器，eABF 1D / 2D；**2026-11-18 起同一张表也承载 OPES_EXPLORE / VES / OPES_EXPANDED**（PathBMolink 与 PathBMetaD 共用 `_init_table_spec`）；**PBMetaD：模块 0.8.7 原生组合器 + `PathBPBMolink`（`docs/design_pbmetad_molink.md`，11-18 16:25 换进 `build/molink/`，默认路径 `tests/molink` 171 passed）** | K2=(a) 已采用；已有 MetaD / eABF 对拍和部分恢复；三种新方法：DoubleWell2D strict 崩溃续跑逐位 + 终表对拍 + ala2 api.Job 冒烟（`experiments/2026-11-18_molink_new_tables/RESULTS.md`）；MOLINK 多 walker / 5090 计时待补 |
 | M3 | coordination / contacts、alpha / antibeta DRMSD、RMSD OPTIMAL / SIMPLE、PATHMSD s/z | 已有 5090 计时；secondary OPTIMAL / SIMPLE 2026-11-13 完成（0.8.1），5090 已测 |
 | M3+ / A1 | gyrate、hydration、精确乘积梯度及可选 neighbour 模式 | gyrate 单独计时待补；hydration 每 CV 溶质 ≤256，邻居模式默认关 |
 | M4 / E1 | `api.Job` 后端选择、identity、已有性能账本 | 邻居模式尚未暴露为 `run:` 配置；当前测试／构建和发布证据待统一整理 |

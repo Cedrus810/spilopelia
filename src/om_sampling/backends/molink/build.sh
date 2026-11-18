@@ -5,7 +5,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../../.." && pwd)
-OUT=$ROOT/build/molink
+OUT=${OM_ES_MOLINK_BUILD_OUT:-$ROOT/build/molink}   # OM_ES_MOLINK_BUILD_OUT: build elsewhere (e.g. an experiment dir) before swapping
 E=/home/ruigengji/miniforge3/envs/openmm_dev
 ABI=${MOLINK_SDK_INCLUDE:-/home/ruigengji/molink/sdk/include}
 mkdir -p "$OUT"
