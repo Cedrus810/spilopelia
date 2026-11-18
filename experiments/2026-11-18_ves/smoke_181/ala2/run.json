@@ -1,0 +1,88 @@
+{
+ "records": [
+  {
+   "event": "start",
+   "time": "2026-11-18 11:55:08",
+   "steps": 10000,
+   "versions": {
+    "python": "3.12.13",
+    "openmm": "8.5.2",
+    "torch": "2.12.0",
+    "numpy": "2.4.6",
+    "openmm_torch": "unknown"
+   },
+   "code": {
+    "om_sampling": "0.1.0",
+    "OM_ES_CODE_VERSION": null
+   },
+   "platform": {
+    "name": "CUDA",
+    "properties": {
+     "Precision": "mixed"
+    }
+   },
+   "seeds": {
+    "base": 20261118,
+    "integrator": 20261118,
+    "velocity": 21261118
+   },
+   "run": {
+    "segment_steps": 50,
+    "mode": "strict",
+    "walkers": 1,
+    "precision": "mixed",
+    "checkpoint_every": 40,
+    "minimize": {
+     "tolerance": 10.0,
+     "max_steps": 200
+    },
+    "force_backend": "torch",
+    "hydration_neighbor_list": false,
+    "steinhardt_neighbor_list": false,
+    "async_checkpoint": true
+   }
+  },
+  {
+   "event": "resume",
+   "time": "2026-11-18 11:55:18",
+   "steps": 12000,
+   "versions": {
+    "python": "3.12.13",
+    "openmm": "8.5.2",
+    "torch": "2.12.0",
+    "numpy": "2.4.6",
+    "openmm_torch": "unknown"
+   },
+   "code": {
+    "om_sampling": "0.1.0",
+    "OM_ES_CODE_VERSION": null
+   },
+   "platform": {
+    "name": "CUDA",
+    "properties": {
+     "Precision": "mixed"
+    }
+   },
+   "seeds": {
+    "base": 20261118,
+    "integrator": 20261118,
+    "velocity": 21261118
+   },
+   "run": {
+    "segment_steps": 50,
+    "mode": "strict",
+    "walkers": 1,
+    "precision": "mixed",
+    "checkpoint_every": 40,
+    "minimize": {
+     "tolerance": 10.0,
+     "max_steps": 200
+    },
+    "force_backend": "torch",
+    "hydration_neighbor_list": false,
+    "steinhardt_neighbor_list": false,
+    "async_checkpoint": true
+   }
+  }
+ ]
+}
