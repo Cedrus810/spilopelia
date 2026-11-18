@@ -1,0 +1,46 @@
+{
+ "base": {
+  "blocks": 50,
+  "ms_per_step_median": 0.5151034595444799,
+  "min": 0.5112643308006227,
+  "max": 0.524756867904216,
+  "ns_per_day_median": 335.46658792160275,
+  "whole_run_ms_per_step": 0.5152477843929082,
+  "overhead_vs_base_ms": 0.0,
+  "x_base": 1.0,
+  "x_molink": 0.7582322924494744
+ },
+ "molink": {
+  "blocks": 50,
+  "ms_per_step_median": 0.6793478260869565,
+  "min": 0.6464124111182935,
+  "max": 0.6997900629811057,
+  "ns_per_day_median": 254.36160000000004,
+  "whole_run_ms_per_step": 0.767447461605072,
+  "overhead_vs_base_ms": 0.16424436654247665,
+  "x_base": 1.3188570441513292,
+  "x_molink": 1.0
+ },
+ "torch": {
+  "blocks": 50,
+  "ms_per_step_median": 1.2779557933451575,
+  "min": 1.277139208173691,
+  "max": 1.2903225806451613,
+  "ns_per_day_median": 135.21594479233227,
+  "whole_run_ms_per_step": 1.372153067111969,
+  "overhead_vs_base_ms": 0.7628523338006776,
+  "x_base": 2.4809691522462085,
+  "x_molink": 1.881150927804072
+ },
+ "plumed": {
+  "blocks": 98,
+  "ms_per_step_median": 96.24901833520272,
+  "min": 95.52615098301321,
+  "max": 97.24522024095059,
+  "ns_per_day_median": 1.795342986233856,
+  "whole_run_ms_per_step": 96.2603700210126,
+  "overhead_vs_base_ms": 95.73391487565824,
+  "x_base": 186.85376025297592,
+  "x_molink": 141.6785549894184
+ }
+}
