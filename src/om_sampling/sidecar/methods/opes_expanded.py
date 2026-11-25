@@ -22,6 +22,7 @@ from __future__ import annotations
 import itertools
 import math
 
+from ._logs import HillsLog
 from .metad import KB_PLUMED, PlumedGrid
 
 
@@ -34,7 +35,7 @@ def _softplus_terms(d: float) -> float:
     return d + math.log1p(math.exp(-d)) if d > 0 else math.log1p(math.exp(d))
 
 
-class OPESExpandedMethod:
+class OPESExpandedMethod(HillsLog):
     """Sidecar method "opes_expanded" (sidecar.methods). One bias of kind "opes_expanded", one walker."""
 
     def __init__(self, config, options: dict):

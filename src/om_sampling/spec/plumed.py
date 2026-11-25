@@ -188,8 +188,8 @@ def parse_plumed(text: str):
                 cargs = args("ARG", required=True)
                 if take("PERIODIC", required=True) != "NO":
                     raise ValueError("COMBINE supports only PERIODIC=NO")
-                if not set(cargs) <= {c["name"] for c in cvs if c["kind"] != "combine"}:
-                    raise ValueError("COMBINE arguments must be previously declared geometric CVs")
+                if not set(cargs) <= {c["name"] for c in cvs}:      # nested COMBINE allowed (design_cvgraph.md S6)
+                    raise ValueError("COMBINE arguments must be previously declared CVs")
                 d = dict(name=label, kind="combine", args=cargs)
                 for key, dest in (("COEFFICIENTS", "coefficients"), ("PARAMETERS", "offsets"), ("POWERS", "powers")):
                     if key in values:

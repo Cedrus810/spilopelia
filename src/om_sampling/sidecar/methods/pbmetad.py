@@ -35,12 +35,13 @@ from __future__ import annotations
 
 import math
 
+from ._logs import HillsLog
 from .metad import KB_PLUMED, PlumedGrid
 
 NO_STRETCH = (1.0, 0.0)  # PBMetaD.cpp stretchA / stretchB (:306-307): PBMETAD does not stretch its kernel
 
 
-class PBMetaDMethod:
+class PBMetaDMethod(HillsLog):
     """Sidecar method "pbmetad" (sidecar.methods). One bias of kind "pbmetad", one walker (PB4).
 
     Deposition: one hill in every dimension at every update sample that is not the initial one (the MD flags update

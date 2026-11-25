@@ -99,7 +99,9 @@ def _launch(d, cd, crash_at=None):
         if crash_at is not None:
             a += ["--crash-at", str(crash_at)]
         return a + ["--integrator", "verlet"]   # see string_case.setup: a bitwise in-process reference needs no RNG
-    env = dict(os.environ, PYTHONPATH=os.path.join(HERE, "..", "..", "src"), OMP_NUM_THREADS="1")
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in (os.path.join(HERE, "..", "..", "src"),
+                                                         os.environ.get("PYTHONPATH")) if p),  # keeps molink (R5-1)
+               OMP_NUM_THREADS="1")
     return run_walkers(cfg, NW, d, argv, run_id="sw", env=env)
 
 
