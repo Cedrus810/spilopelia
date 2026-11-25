@@ -31,6 +31,7 @@ from __future__ import annotations
 import itertools
 import math
 
+from ._logs import HillsLog
 from .metad import KB_PLUMED, PlumedGrid
 
 PI = math.pi
@@ -117,7 +118,7 @@ def target_grid(bases, nbins):
     return pts, wts
 
 
-class VESMethod:
+class VESMethod(HillsLog):
     """Sidecar method "ves" (sidecar.methods). One bias of kind "ves", one walker."""
 
     def __init__(self, config, options: dict):

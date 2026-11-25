@@ -15,7 +15,9 @@ ALA2_DATA = os.environ.get("OM_ES_ALA2_DIR",
                            "/home/ruigengji/miniforge3/envs/openmm_dev/lib/python3.12/site-packages/openmmtools/"
                            "data/alanine-dipeptide-explicit")
 EPS64 = float(np.finfo(np.float64).eps)
-OUT = os.path.join(ROOT, "tests", "_out")  # scratch outputs of test runs (plumed driver files, restart dirs)
+# scratch outputs of test runs (plumed driver files, restart dirs); OM_ES_TEST_OUT overrides it so two runs of the same
+# tests (e.g. two windows / machines) do not share directories (2026-11-20, HANDOVER_2026-11-20 §4)
+OUT = os.environ.get("OM_ES_TEST_OUT") or os.path.join(ROOT, "tests", "_out")
 
 
 @pytest.fixture(scope="session")

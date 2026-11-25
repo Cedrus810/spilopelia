@@ -58,7 +58,8 @@ def _launch(ala2, name, sidecar=None, mode="strict", crash=None, fresh=True, cra
     cfg = config_from_dict(_cfg_dict(ala2, sidecar))
     p_cfg = os.path.join(out, "config.yaml")
     dump_config(cfg, p_cfg)
-    env = dict(os.environ, PYTHONPATH=os.path.join(HERE, "..", "..", "src"))
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in (os.path.join(HERE, "..", "..", "src"),
+                                                         os.environ.get("PYTHONPATH")) if p))  # keeps molink (R5-1)
 
     def argv(k, ep, resume):
         a = [sys.executable, os.path.join(HERE, "mw_walker.py"), "--config", p_cfg, "--outdir", os.path.join(out, f"w{k}"),

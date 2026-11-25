@@ -31,6 +31,9 @@ from __future__ import annotations
 import math
 
 import numpy as np
+from molink.runtime.interfaces import MethodError
+
+from ._logs import HillsLog
 
 KB_PLUMED = 0.0083144621                 # kJ/mol/K, PLUMED tools/Tools.h kBoltzmann
 DP2CUTOFF = 6.25                         # PLUMED tools/Tools.h dp2cutoff
@@ -39,8 +42,12 @@ STRETCH_B = -.00193418799744762399       # PLUMED dp2cutoffB = -exp(-dp2cutoff) 
 SUPPORT = math.sqrt(2.0 * DP2CUTOFF)
 
 
-class CVOutsideGridError(ValueError):
-    """A CV value outside the MetaD grid (PLUMED stops with "Looking for a value outside the grid")."""
+class CVOutsideGridError(MethodError, ValueError):
+    """A CV value outside the MetaD grid (PLUMED stops with "Looking for a value outside the grid").
+    MethodError with code CV_OUTSIDE_GRID (R5 / R2): the molink worker answers ERROR CV_OUTSIDE_GRID, so the MD stops
+    instead of relaunching the Sidecar (docs/protocol.md §3), as the openmm-ES worker did."""
+
+    code = "CV_OUTSIDE_GRID"
 
 
 def _pbc(x):
@@ -209,7 +216,7 @@ class PlumedGrid:
         return [n + 1 if p else n for n, p in zip(self.nbin, self.periodic)]
 
 
-class MetaDMethod:
+class MetaDMethod(HillsLog):
     """Sidecar method "metad" (sidecar.methods). One bias of kind "metad" in the config.
 
     Deposition: one hill at every update sample that is not the initial one (the MD flags update boundaries every

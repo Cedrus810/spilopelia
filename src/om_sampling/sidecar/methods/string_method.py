@@ -17,6 +17,8 @@ import math
 
 import numpy as np
 
+from ._logs import RecordsLog
+
 
 def wrap(d, periods):
     """Differences wrapped into [-P/2, P/2) for periodic CVs (period > 0), unchanged otherwise."""
@@ -108,7 +110,7 @@ __all__ = ["wrap", "unwrap_path", "arc_lengths", "reparametrize", "evolve", "ite
            "linear_string", "StringMethod"]
 
 
-class StringMethod:
+class StringMethod(RecordsLog):
     """Sidecar method "string": restrained string with mean forces and metric (decisions S1-S6), one image per walker
     of a shared Sidecar (sidecar/multi.py, strict rounds). Options (config `sidecar.string`):
       bias          name of the harmonic bias whose `at` are the image centres (its kappa is the restraint)
