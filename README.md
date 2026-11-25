@@ -7,7 +7,7 @@ simulation loop, behind two interchangeable backends:
 
 - a **PyTorch/TorchForce** backend (default path), and
 - an optional **native CUDA backend** — the C-ABI module `ost_geom_bias`
-  (source and `build/molink/` = **0.8.5**), executed through MOLINKForce.
+  (source and `build/molink/` = **0.8.15**), executed through MOLINKForce.
 
 Both backends share the same sampling runtime, bias-update timing, and
 checkpoint/recovery contracts. A ZeroMQ **sidecar** handles history-dependent bias
@@ -30,13 +30,16 @@ pigeon, but a faster bird. Python package: `om_sampling` (`src/om_sampling/`).
 | eABF + CZAR | 1-D and 2-D subsampled extended-system ABF with CZAR estimator |
 | Restrained string | image = walker, one shared sidecar |
 | Multi-walker | shared sidecar, MPI-style walkers over one transport |
+| PBMetaD | N 1-D tables; native log-sum-exp combiner on the MOLINK leg |
+| OPES_METAD_EXPLORE, VES_LINEAR_EXPANSION, OPES_EXPANDED (umbrella line) | first versions, single walker; long analytical sampling not yet run |
 
 Bias tables for path B are written as OpenMM `Continuous*` tables; checkpointing is
 asynchronous and backgrounded by default; resume identity uses `run_id`, sequence
 numbers and monotonic version counters (never content hashes).
 
-**Native CV families** (`ost_geom_bias` 0.8.5): distance / angle / torsion /
-position, group COM / CENTER, COMBINE, coordination / contacts, ALPHARMSD /
+**Native CV families** (`ost_geom_bias` 0.8.15): distance / angle / torsion /
+position, group COM / CENTER, COMBINE (nested; `trig` cos / sin embedding, `cvpath`
+CV-space path), coordination / contacts, ALPHARMSD /
 ANTIBETARMSD (DRMSD, OPTIMAL, SIMPLE), RMSD (OPTIMAL / SIMPLE, distinct weights),
 gyrate, hydration (optional OpenMM neighbour-list mode), PATHMSD (s and z,
 shared-frame), and Steinhardt order parameters q4 / q6 / local_q4 / local_q6
@@ -44,9 +47,10 @@ shared-frame), and Steinhardt order parameters q4 / q6 / local_q4 / local_q6
 CV × method × walker combination — see `docs/STATUS.md`.
 
 **Execution layer**: shared pair/MSD/group primitives, fixed-order force gather,
-PATHMSD frame reuse, neighbour-pair interface (hydration is the verified consumer).
-Native CUDA-Graph replay and a general CV-graph compiler remain unimplemented
-designs.
+PATHMSD frame reuse, neighbour-pair interface (hydration and Steinhardt list mode),
+one MOLINKForce per job with cross-CV pair sharing and a CV-plan report (CVGraph
+first version). Native CUDA-Graph replay and a general CV-graph compiler remain
+unimplemented designs.
 
 ## Representative performance (DHFR 23,558 atoms, CUDA mixed, RTX 5090)
 
@@ -90,12 +94,13 @@ Torch backend 77 passed; runtime regression 166 passed (11-07 record).
 |---|---|
 | Design baseline (v0.3; v0.2 superseded, kept as history) | [`OpenMM_ES_Plan_v0.3.md`](OpenMM_ES_Plan_v0.3.md) |
 | Current status, snapshot and evidence index | [`docs/STATUS.md`](docs/STATUS.md) |
+| TODO list: 1120 PTP1B, complex-CV benchmarks and CVGraph roadmap | [`TODOLIST.md`](TODOLIST.md) |
 | Physics contract: CV/bias semantics, hill timing, multi-walker | [`docs/physics_contract.md`](docs/physics_contract.md) |
 | MD ↔ sidecar protocol `esc.v2` | [`docs/protocol.md`](docs/protocol.md) |
 | Native (MOLINK) line design and roadmap | [`docs/design_molink_leg.md`](docs/design_molink_leg.md) |
 | GPU CV Atlas: candidate map (194 CVs, 12 primitives) | [`spilopelia_GPU_CV_Atlas_2026-11-10.md`](spilopelia_GPU_CV_Atlas_2026-11-10.md) |
 | Design notes per feature | `docs/design_*.md`, `docs/cv_*.md`, `docs/rmsd_path.md` |
-| Latest handovers (implementation / paper) | [`docs/HANDOVER_2026-11-14.md`](docs/HANDOVER_2026-11-14.md), [`docs/HANDOVER_2026-11-13.md`](docs/HANDOVER_2026-11-13.md) |
+| Latest handover | [`docs/HANDOVER_2026-11-22_pm.md`](docs/HANDOVER_2026-11-22_pm.md) (older ones in `docs/archive/handover/`) |
 | Manuscript framework and evidence map | [`paper/manuscript.md`](paper/manuscript.md), [`paper/author_notes.md`](paper/author_notes.md) |
 
 Phase evidence is kept per topic under `experiments/<date>_<topic>/RESULTS.md`.
@@ -103,11 +108,13 @@ Phase evidence is kept per topic under `experiments/<date>_<topic>/RESULTS.md`.
 ## Status
 
 The runtime and both backends are functional and regression-tested; the native
-module is at 0.8.5 with RMSD / PATHMSD passing direct comparisons against PLUMED.
-The manuscript framework is written (main text, SI, figures 1–3); the molecular
-application has **not been selected** yet, so no application-specific result is
-claimed. Next implementation items: the `api.Job` neighbour-list entry and the
-Steinhardt large-N performance hook.
+module is at 0.8.15. The manuscript framework (main text, SI, figures 1–4) was last
+synchronized on 2026-11-20 (module 0.8.7, SERT OPES). The candidate application is
+PTP1B: system, CV complexity ladder C1–C5 and a same-GPU benchmark against PLUMED and
+TorchForce are done (RTX 5090, ms/step: MOLINK 0.226–0.315 vs PLUMED 0.404–0.768 and
+TorchForce 0.648–1.409; OpenMM alone 0.209; `experiments/2026-11-22_bench_ptp1b_v2/`);
+OPES pilots for the closed/open free-energy difference are in progress, no ΔG is
+claimed yet. Current state: [`docs/STATUS.md`](docs/STATUS.md).
 
 ## License
 
