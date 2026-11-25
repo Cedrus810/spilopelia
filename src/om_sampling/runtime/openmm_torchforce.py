@@ -38,11 +38,12 @@ import torch
 from openmmtorch import TorchForce
 
 from ..backends.torch import BiasModel, BiasSet, CVSet
-from ..cv.selection import resolve
+from ..cv.selection import combine_closure, resolve
 from ..sidecar.methods.metad import KB_PLUMED, CVOutsideGridError, PlumedGrid
 from ..sidecar.process import SidecarProcess
 from ..spec.bias import STATIC_KINDS, TABLE_KINDS
 from ..spec.config import Config, dump_config
+from ..spec.cv import DERIVED_KINDS
 from ..transport import protocol as P
 from ..transport.zmq import default_endpoint
 from .sidecar_client import SidecarClient, SidecarError, SidecarStateConflict
@@ -194,7 +195,9 @@ class _OneCV(torch.nn.Module):
 def _cv_torchforce(pa: PathABias, byname: dict, cv: str, cuda_graphs: bool) -> TorchForce:
     """A TorchForce whose energy is the value of CV `cv` (a CustomCVForce collective variable, path B)."""
     spec_cv = byname[cv]
-    subset = [byname[a] for a in spec_cv.parameters["args"]] + [spec_cv] if spec_cv.kind == "combine" else [spec_cv]
+    # a combine needs every CV it depends on, transitively (nested combine, docs/design_cvgraph.md S6); last = itself
+    subset = ([byname[a] for a in combine_closure(cv, byname)] + [spec_cv]) if spec_cv.kind in DERIVED_KINDS \
+        else [spec_cv]
     mod = _OneCV(CVSet(subset, pa.masses, pa.use_pbc), len(subset) - 1)
     f = TorchForce(torch.jit.script(_wrapper_class(0, pa.use_pbc)(mod)))
     f.setUsesPeriodicBoundaryConditions(pa.use_pbc)
@@ -345,6 +348,37 @@ class PathBMetaD:
             raise CVOutsideGridError(f"metad {self.name} at step {step}: {e} (CVs {self.cv_names} = "
                                      f"{[float(s[i]) for i in self.cv_index]}); widen the grid or add walls inside "
                                      f"it, then resume from the last checkpoint") from None
+
+
+class PathBMulti:
+    """Composite (docs/design_multibias.md §2, Sidecar method "composite"): K single-table path B forces (PathBMetaD on
+    the TorchForce leg, PathBMolink on the MOLINK leg, one table each; M4: the CVs are evaluated once per component),
+    V_total = sum_k V_k. The runner sees K tables {component name: values}; check_inside checks every component."""
+
+    method = "composite"
+
+    def __init__(self, components):
+        self.components = list(components)
+        if not self.components:
+            raise ValueError("PathBMulti needs at least one component")
+        bad = [f"{c.name} ({c.method})" for c in self.components if c.method not in ("metad", "opes")]
+        if bad:
+            raise ValueError(f"composite components can be metad / opes_metad in this version, got {bad}")
+        self.names = [c.name for c in self.components]
+        if len(set(self.names)) != len(self.names):
+            raise ValueError(f"composite components need distinct bias names, got {self.names}")
+        self.name = "+".join(self.names)
+        self.specs = [c.spec for c in self.components]
+
+    def component(self, name: str):
+        for c in self.components:
+            if c.name == name:
+                return c
+        raise KeyError(f"no table {name!r} in this run (tables: {self.names})")
+
+    def check_inside(self, s, step: int) -> None:
+        for c in self.components:
+            c.check_inside(s, step)
 
 
 def _clamped_arg(cv: str, gmin: float, gmax: float) -> str:
@@ -698,33 +732,20 @@ class PathBEABF:
         """Decision A5: lambda or xi outside the grid does not stop the run (PLUMED: no samples, no bias there)."""
 
 
-def _trajectory_spec(spec, segment_steps: int, n_particles: int) -> dict | None:
-    """Validate run.trajectory: {every_steps, atoms, file}; None = no trajectory."""
-    if spec is None:
-        return None
-    spec = dict(spec)
-    unknown = sorted(set(spec) - {"every_steps", "atoms", "file"})
-    if unknown:
-        raise ValueError(f"trajectory: unknown keys {unknown}; allowed every_steps, atoms, file")
-    every = spec.get("every_steps")
-    if not isinstance(every, int) or isinstance(every, bool) or every < 1 or every % segment_steps:
-        raise ValueError(f"trajectory.every_steps {every!r}: a positive multiple of segment_steps ({segment_steps}); "
-                         "frames are written at segment boundaries")
-    atoms = spec.get("atoms")
-    if atoms is not None and atoms != "all":
-        atoms = [int(i) for i in atoms]
-        if not atoms or len(set(atoms)) != len(atoms) or min(atoms) < 0 or max(atoms) >= n_particles:
-            raise ValueError(f"trajectory.atoms: distinct particle indices in [0, {n_particles})")
-    else:
-        atoms = None
-    name = spec.get("file", "trajectory.dcd")
-    if os.path.basename(name) != name or not name.endswith(".dcd"):
-        raise ValueError(f"trajectory.file {name!r}: a file name ending in .dcd (written in the output directory)")
-    return {"every_steps": every, "atoms": atoms, "file": name}
+# ---- runners (R5 / R2, docs/plan_r5_runtime_switch.md; user 2026-11-20 "R2 做了"). The segment loop and the Sidecar
+# runner are molink.runtime.segment / sidecar_runner (extracted from this file on 2026-11-18, molink/runtime/EXTRACTION.md;
+# the old code is in git). They take the bias through four interfaces (molink/runtime/interfaces.py: Readout /
+# CommitTarget / Identity / LocalSchedule) and the method through a MethodSpec. The classes below keep the openmm-ES call
+# signatures (SegmentRunner(context, bias, n, outdir, ...), SidecarRunner(..., config=, metad=)) and build those objects
+# from PathABias (+ the table / extended force: PathBMetaD, PathBPBMetaD, PathBEABF, PathBMolink, ...). File formats,
+# identity.json and messages are unchanged (identity: the molink_merged_force platform field, added here on 11-20 after
+# the extraction snapshot, is kept by _ESIdentity._platform_identity).
+from molink.runtime import segment as _mseg  # noqa: E402
+from molink.runtime import sidecar_runner as _msr  # noqa: E402
+from molink.runtime.interfaces import MethodSpec  # noqa: E402
+from molink.runtime.segment import _named_diffs, _now, _trajectory_spec  # noqa: E402,F401  (old module-level helpers)
 
-
-def _now():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+TABLE_METHODS = ("metad", "opes", "opes_explore", "pbmetad", "ves", "opes_expanded", "eabf", "composite")  # need metad=
 
 
 def _cv_identity(cv) -> dict:
@@ -749,815 +770,161 @@ def _bias_identity(bias) -> dict:
             "update_schedule": d.get("update_schedule", [])}
 
 
-def _named_diffs(path: str, old, new, out: list) -> None:
-    """Field-by-field diff with named messages (identity.json has no hashes, project rule v0.3 §6.1):
-    'CV phi.atoms: [8, 10, 14, 16] != [8, 10, 14, 17]'. Dicts recurse with dotted paths."""
-    if isinstance(old, dict) and isinstance(new, dict):
-        for k in sorted(set(old) | set(new), key=str):
-            if k not in old:
-                out.append(f"{path}.{k}: new in this run ({new[k]!r})")
-            elif k not in new:
-                out.append(f"{path}.{k}: removed in this run (was {old[k]!r})")
-            else:
-                _named_diffs(f"{path}.{k}", old[k], new[k], out)
-        return
-    if isinstance(old, list) and isinstance(new, list) and len(old) != len(new):
-        out.append(f"{path}: {old!r} != {new!r}")
-        return
-    if old != new:
-        out.append(f"{path}: {old!r} != {new!r}")
+class _BiasReadout:
+    """Readout: the CVs of the path A force (PathABias / PathAMolink) read from a State. aux (eABF lambda) and metric
+    (string) are set on the runner directly, as before, so they are not exposed here."""
+
+    def __init__(self, bias):
+        self.bias = bias
+        self.cv_names = bias.cv_names
+        self.cv_units = [c.units for c in bias.cvs]
+
+    def values_from_state(self, st):
+        return self.bias.cv_values_from_state(st)
 
 
-class SegmentRunner:
-    """Runs integrator.step(n) segments. At every boundary b (v0.3 §5.3 strict):
-      1. reads the CVs (§5.5) and appends "step time_ps bias_version cv..." to colvar.dat, where bias_version is the
-         parameter version that governed steps (b - n, b];
-      2. applies scheduled parameter values for step b; if anything changed, commits it with setParameter and
-         increments the version (monotonic integer, no hashes, v0.3 §6.1); every version is appended to
-         bias_versions.jsonl with its step and full parameter set;
-      3. every `checkpoint_every` segments and at the end: Context checkpoint + state.json (atomic).
-    run(total_steps) is resumable: if outdir/state.json exists, the Context is restored from its checkpoint, colvar.dat
-    and bias_versions.jsonl are truncated to the checkpoint, and the run continues to total_steps. A fresh start also
-    writes identity.json (CV/bias/run/platform identity, decisions T7/T8, docs/design_v1_tool.md §3); every resume
-    verifies it field by field and refuses on any semantic change (_check_identity).
-    """
+class _BiasTarget:
+    """CommitTarget: global parameters of the path A force, plus the table of the path B force (metad=) if any."""
 
-    def __init__(self, context: mm.Context, bias: PathABias, segment_steps: int, outdir: str, *, run_id: str = "run",
-                 checkpoint_every: int = 10, config: Config | None = None, log=None, keep_checkpoints: int = 1,
-                 resume_from: int | None = None, allow_platform_change: bool = False,
-                 allow_legacy_resume: bool = False, trajectory: dict | None = None,
-                 async_checkpoint: bool | None = None):
-        """keep_checkpoints > 1: also keep state_<step>.json + checkpoint_<step>.chk of the last k checkpoints, and
-        resume_from=<step> resumes from one of them instead of the newest (several walkers: the launcher resumes every
-        walker from the newest checkpoint they all have).
-        allow_platform_change / allow_legacy_resume: resume policy of the run-identity check (_check_identity,
-        docs/design_v1_tool.md §3, decisions T8/T10).
-        trajectory: {every_steps, atoms (optional index list; default every particle), file (default
-        trajectory.dcd)}: a DCD frame of the positions read at every boundary whose offset from the start step is a
-        multiple of every_steps (a multiple of segment_steps), plus the start (contract §3, runtime/trajectory.py).
-        async_checkpoint (default True; user 2026-11-06 C1, docs/design_async_checkpoint.md): the Context checkpoint
-        and state.json are taken at the checkpoint boundary as now, but written to disk by a background thread while
-        the MD goes on; at most one write in flight, write errors raised at the next checkpoint / the end of run().
-        None = the default = True (user 2026-11-06: "后台写就行", also for several walkers)."""
-        if segment_steps < 1:
-            raise ValueError("segment_steps must be >= 1")
-        self.context, self.bias, self.n = context, bias, int(segment_steps)
-        self.integrator = context.getIntegrator()
-        self.outdir, self.run_id, self.checkpoint_every = outdir, run_id, int(checkpoint_every)
-        self.keep_checkpoints, self.resume_from = int(keep_checkpoints), resume_from
-        self.async_checkpoint = True if async_checkpoint is None else bool(async_checkpoint)
-        self._writer = None        # the background checkpoint writer (threading.Thread) in flight, if any
-        self._writer_error = None
-        self.allow_platform_change, self.allow_legacy_resume = bool(allow_platform_change), bool(allow_legacy_resume)
-        self.config = config
-        self.log = log or (lambda m: print(f"[{_now()}] {m}", flush=True))
-        os.makedirs(outdir, exist_ok=True)
-        self.p_state = os.path.join(outdir, "state.json")
-        self.p_colvar = os.path.join(outdir, "colvar.dat")
-        self.p_versions = os.path.join(outdir, "bias_versions.jsonl")
-        self.version = 0
-        self.start_step = None  # step of the fresh start; segment boundaries are start_step + k * n
-        self._files = {}
-        self.aux = None         # an object with aux_names / aux_from_state(State) (eabf: lambda), read with the CVs
-        self.last_aux = []
-        self.metric_source = None  # PathABias whose metric_from_state(State) is read with the CVs (string)
-        self.last_metric = None
-        self.last_state = None     # the State of the last readout (trajectory frames reuse its positions)
-        self.traj_spec, self.traj = _trajectory_spec(trajectory, self.n, context.getSystem().getNumParticles()), None
+    def __init__(self, bias, metad=None):
+        self.bias, self.metad = bias, metad
+        self.force_backend = getattr(bias, "backend", "torch")
 
-    # ---- files (kept open during run(): re-opening per row costs ~20 ms on NFS)
-    def _readout(self) -> tuple:
-        """CV values (float64) and time (ps) at the current boundary (v0.3 §5.5)."""
-        st = self.context.getState(getPositions=True)
-        self.last_state = st
-        self.last_aux = self.aux.aux_from_state(st) if self.aux is not None else []
-        self.last_metric = self.metric_source.metric_from_state(st) if self.metric_source is not None else None
-        return self.bias.cv_values_from_state(st), st.getTime().value_in_unit(u.picosecond)
+    @property
+    def tables(self) -> dict:
+        if self.metad is None:
+            return {}
+        comps = getattr(self.metad, "components", None)
+        if comps is not None:   # composite (PathBMulti): one table per component
+            return {c.name: c.values for c in comps}
+        return {self.metad.name: self.metad.values}
 
-    @staticmethod
-    def _format_row(step: int, t: float, version: int, s) -> str:
-        return f"{step:d} {t:.6f} {version:d} " + " ".join(f"{v:.12e}" for v in s) + "\n"
+    def parameters(self, context) -> dict:
+        return self.bias.parameters(context)
 
-    def _row(self, step: int, version: int) -> str:
-        s, t = self._readout()
-        return self._format_row(step, t, version, s)
+    def set_parameters(self, context, values: dict) -> None:
+        self.bias.set_parameters(context, values)
 
-    def _append(self, path: str, text: str) -> None:
-        fh = self._files.get(path)
-        if fh is None:
-            fh = self._files[path] = open(path, "a")
-        fh.write(text)
-        fh.flush()
-
-    def close(self) -> None:
-        try:  # an exception path: the write in flight still finishes (its files are tmp + rename); report, do not raise
-            self._join_writer()
-        except RuntimeError as e:
-            self.log(f"WARNING {e}")
-        for fh in self._files.values():
-            fh.close()
-        self._files = {}
-        if self.traj is not None:
-            self.traj.close()
-            self.traj = None
-
-    # ---- trajectory (run.trajectory)
-    def _traj_new(self, path: str) -> DCDTrajectory:
-        sp = self.traj_spec
-        periodic = self.context.getSystem().usesPeriodicBoundaryConditions()
-        return DCDTrajectory(path, len(sp["atoms"]) if sp["atoms"] is not None else
-                             self.context.getSystem().getNumParticles(), periodic, sp["every_steps"],
-                             self.integrator.getStepSize().value_in_unit(u.picosecond))
-
-    def _traj_start(self, step: int) -> None:
-        if self.traj_spec is None:
+    def set_table(self, context, name: str, values) -> None:
+        if self.metad is not None and getattr(self.metad, "components", None) is not None:
+            self.metad.component(name).set_values(context, values)
             return
-        self.traj = self._traj_new(os.path.join(self.outdir, self.traj_spec["file"]))
-        self.traj.start(step)
-        self._traj_frame(step)
+        if self.metad is None or name != self.metad.name:
+            raise KeyError(f"no table {name!r} in this run (tables: {sorted(self.tables)})")
+        self.metad.set_values(context, values)
 
-    def _traj_resume(self, step: int) -> None:
-        """Cut the file back to the frames at steps <= the checkpoint step, as colvar.dat. A file that is missing,
-        written with another layout (atoms, every_steps) or short of frames before the checkpoint: continue in a new
-        file <stem>_from<step>.dcd (no refusal)."""
-        if self.traj_spec is None:
-            return
-        path = os.path.join(self.outdir, self.traj_spec["file"])
-        every = self.traj_spec["every_steps"]
-        first = self.start_step + ((step - self.start_step) // every + 1) * every  # first frame after the checkpoint
-        self.traj = self._traj_new(path)
-        if self.traj.resume(step) and self.traj.next_step() == first:
-            return
-        stem, ext = os.path.splitext(path)
-        self.traj = self._traj_new(f"{stem}_from{step}{ext}")
-        self.traj.start(first)
-        self.log(f"trajectory: {path} missing or written with another layout; frames from step {first} go to "
-                 f"{self.traj.path}")
 
-    def _traj_frame(self, step: int) -> None:
-        """Frame of the last readout if step is on the trajectory grid (call right after _readout at a boundary)."""
-        if self.traj is None or (step - self.start_step) % self.traj_spec["every_steps"] != 0 \
-                or step < self.traj.next_step():
-            return
-        st = self.last_state
-        x = st.getPositions(asNumpy=True).value_in_unit(u.nanometer)
-        if self.traj_spec["atoms"] is not None:
-            x = x[self.traj_spec["atoms"]]
-        box = st.getPeriodicBoxVectors(asNumpy=True).value_in_unit(u.nanometer) if self.traj.periodic else None
-        self.traj.write(step, x, box)
+class _BiasIdentity:
+    """Identity: the cvs / biases sections of identity.json (T7), as _identity built them before R2."""
 
-    def _truncate(self, step: int, version: int) -> None:
-        if os.path.exists(self.p_colvar):
-            keep = [l for l in open(self.p_colvar) if l.startswith("#") or int(l.split()[0]) <= step]
-            open(self.p_colvar, "w").writelines(keep)
-        if os.path.exists(self.p_versions):
-            keep = [l for l in open(self.p_versions) if l.strip() and json.loads(l)["version"] <= version]
-            open(self.p_versions, "w").writelines(keep)
+    def __init__(self, bias, metad=None, frozen=None):
+        self.bias, self.metad = bias, metad
+        self.frozen = dict(frozen or {})   # composite: {component: frozen_after_step} (only when set: old ids unchanged)
 
-    def _checkpoint(self, step: int) -> None:
-        """Take the checkpoint at this boundary: the Context checkpoint bytes and state.json (serialised now, so later
-        changes of the pending buffer, table, ... cannot reach it); write them to disk in the background (async, the
-        default) or here. docs/design_async_checkpoint.md: one write in flight at most, same files and order as before
-        (tmp + rename, .chk before state.json, pruning last), a failed write is raised at the next join."""
-        self._join_writer()   # invariant 1, and a failure of the previous write stops the run here
-        name = f"checkpoint_{step}.chk"
-        data = self.context.createCheckpoint()
-        state = {"run_id": self.run_id, "step": step, "version": self.version, "segment_steps": self.n,
-                 "start_step": self.start_step,
-                 "parameters": self.bias.parameters(self.context), "cv_names": self.bias.cv_names, "checkpoint": name,
-                 "written": _now(), **self._extra_state()}
-        text = json.dumps(state)   # compact (user 2026-11-06 C2); readers use json.load
-        if not self.async_checkpoint:
-            self._write_checkpoint(step, name, data, text)
-            return
+    def identity_sections(self) -> dict:
+        biases = list(self.bias.biases)
+        if self.metad is not None:  # the table/extended bias (PathBMetaD, PathBEABF, ...) is part of the identity
+            comps = getattr(self.metad, "components", None)
+            biases += [c.spec for c in comps] if comps is not None else [self.metad.spec]
+        out = {b.name: _bias_identity(b) for b in biases}
+        for name, n in self.frozen.items():
+            out[name] = dict(out[name], frozen_after_step=n)
+        return {"cvs": {c.name: _cv_identity(c) for c in self.bias.cvs}, "biases": out}
 
-        def job():
-            try:
-                self._write_checkpoint(step, name, data, text)
-            except BaseException as e:  # noqa: BLE001 - kept and raised in the main thread (_join_writer)
-                self._writer_error = (step, e)
 
-        self._writer = threading.Thread(target=job, name=f"checkpoint-{step}", daemon=False)
-        self._writer.start()
+class _BiasSchedule:
+    """LocalSchedule: the update_schedule of the static biases (path A without a Sidecar)."""
 
-    def _join_writer(self) -> None:
-        """Wait for the checkpoint write in flight; raise if it failed (the previous checkpoint on disk is intact)."""
-        th, self._writer = self._writer, None
-        if th is not None:
-            th.join()
-        err, self._writer_error = self._writer_error, None
-        if err is not None:
-            raise RuntimeError(f"writing checkpoint {err[0]} in the background failed: {err[1]!r}; the previous "
-                               f"checkpoint in {self.outdir} is intact (resume from it)") from err[1]
+    def __init__(self, bias):
+        self.bias = bias
 
-    def _write_checkpoint(self, step: int, name: str, data: bytes, text: str) -> None:
-        """The disk half of _checkpoint (any thread): the order of the files is what resume relies on."""
-        with open(os.path.join(self.outdir, name + ".tmp"), "wb") as fh:
-            fh.write(data)
-        os.replace(os.path.join(self.outdir, name + ".tmp"), os.path.join(self.outdir, name))
-        with open(self.p_state + ".tmp", "w") as fh:
-            fh.write(text)
-        os.replace(self.p_state + ".tmp", self.p_state)
-        if self.keep_checkpoints > 1:
-            with open(os.path.join(self.outdir, f"state_{step}.json.tmp"), "w") as fh:
-                fh.write(text)
-            os.replace(os.path.join(self.outdir, f"state_{step}.json.tmp"), os.path.join(self.outdir, f"state_{step}.json"))
-        listing = set(os.listdir(self.outdir))
-        kept = sorted((int(f[11:-4]) for f in listing if f.startswith("checkpoint_") and f.endswith(".chk")
-                       and f[11:-4].isdigit()), reverse=True)
-        valid = [k for k in kept if k <= step]  # newer ones belong to a timeline abandoned by resume_from
-        for old in kept:  # checkpoints written by this runner, beyond the newest keep_checkpoints (always keep `step`)
-            if old != step and (old > step or valid.index(old) >= self.keep_checkpoints):
-                for f in (f"checkpoint_{old}.chk", f"state_{old}.json"):
-                    # membership in the listing instead of os.path.exists: a stat right after the removal cost
-                    # ~0.65 s on the project NFS (2026-11-05, experiments/2026-11-05_metad_profile/RESULTS.md)
-                    if f in listing:
-                        os.remove(os.path.join(self.outdir, f))
+    def values(self, step: int) -> dict:
+        return self.bias.scheduled_values(step)
 
-    def _extra_state(self) -> dict:
-        return {}
 
-    # ---- run identity (v1 tooling, docs/design_v1_tool.md §3, decisions T7/T8/T10)
-    def _identity_biases(self) -> list:
-        """The BiasSpecs the identity covers: the static biases here; SidecarRunner adds the table/extended one."""
-        return list(self.bias.biases)
+class _ESIdentity:
+    """Platform section additions of openmm-ES (after the 2026-11-18 extraction snapshot)."""
 
     def _platform_identity(self) -> dict:
-        plat = self.context.getPlatform()
-        try:
-            precision = plat.getPropertyValue(self.context, "Precision")
-        except Exception:  # Reference / CPU have no precision property
-            precision = None
-        out = {"name": plat.getName(), "precision": precision}
-        backend = getattr(self.bias, "backend", "torch")
-        if backend != "torch":   # MOLINK leg (docs/design_molink_leg.md): recorded only when not the default, so the
-            out["force_backend"] = backend   # identity.json of TorchForce runs is unchanged; a switch refuses like a platform change
+        out = super()._platform_identity()
+        if getattr(self.bias, "merged", False):   # CVGraph S1 (docs/design_cvgraph.md CG3): static terms in the table's
+            out["molink_merged_force"] = True     # module; only when merged, so older identities stay valid
         return out
 
-    def _identity(self) -> dict:
-        return {"cvs": {c.name: _cv_identity(c) for c in self.bias.cvs},
-                "biases": {b.name: _bias_identity(b) for b in self._identity_biases()},
-                "run": {"segment_steps": self.n, "update_stride": getattr(self, "update_stride", 1),
-                        "walkers": getattr(self, "n_walkers", 1),
-                        "runner": "sidecar" if isinstance(self, SidecarRunner) else "segment",
-                        "mode": getattr(self, "mode", None)},
-                "platform": self._platform_identity()}
 
-    def _write_identity(self) -> None:
-        p = os.path.join(self.outdir, "identity.json")
-        with open(p + ".tmp", "w") as fh:
-            json.dump(self._identity(), fh, indent=1, sort_keys=True)
-        os.replace(p + ".tmp", p)
+class SegmentRunner(_ESIdentity, _mseg.SegmentRunner):
+    """Segment loop (molink.runtime.segment.SegmentRunner; behaviour, files and resume policy unchanged) driven by a
+    path A force: SegmentRunner(context, bias, segment_steps, outdir, *, run_id, checkpoint_every, config, log,
+    keep_checkpoints, resume_from, allow_platform_change, allow_legacy_resume, trajectory, async_checkpoint).
+    Boundaries: colvar.dat row, the bias's update_schedule committed (bias_versions.jsonl), checkpoints + state.json
+    (async by default, docs/design_async_checkpoint.md), identity.json (docs/design_v1_tool.md §3)."""
 
-    def _check_identity(self) -> None:
-        """Resume policy (T7/T8/T10). A fresh run wrote identity.json next to state.json; a resume compares it field
-        by field against this run: any CV/bias identity field, the segment grid, mode or walker count changed ->
-        refuse with a named diff. A platform/precision change refuses by default; allow_platform_change=True lets it
-        through with a warning (the bitwise guarantees are gone then). An output without identity.json (written by
-        an older version) resumes only with allow_legacy_resume=True, unchecked, as before."""
-        p = os.path.join(self.outdir, "identity.json")
-        if not os.path.exists(p):
-            if not self.allow_legacy_resume:
-                raise ValueError(f"{p} does not exist: this output predates the run-identity check, so its CV/bias "
-                                 "semantics cannot be verified; to resume anyway (unchecked, as before) pass "
-                                 "allow_legacy_resume=True")
-            self.log("WARNING: resuming without an identity check (allow_legacy_resume=True): the output predates "
-                     "identity.json")
-            return
-        old = json.load(open(p))
-        new = self._identity()
-        diffs, platform_diffs = [], []
-        for section, label in (("cvs", "CV"), ("biases", "bias")):
-            o_sec = old.get(section, {})
-            for name in sorted(set(o_sec) | set(new[section])):
-                if name not in o_sec:
-                    diffs.append(f"{label} {name}: not in the recorded identity (new in this run)")
-                elif name not in new[section]:
-                    diffs.append(f"{label} {name}: no longer in this run")
-                else:
-                    _named_diffs(f"{label} {name}", o_sec[name], new[section][name], diffs)
-        _named_diffs("run", old.get("run", {}), new["run"], diffs)
-        if old.get("platform") is not None:
-            _named_diffs("platform", old["platform"], new["platform"], platform_diffs)
-        if platform_diffs:
-            if self.allow_platform_change:
-                self.log("WARNING: " + "; ".join(platform_diffs) + ": bitwise resume guarantees are gone for this "
-                         "continuation (allow_platform_change=True)")
-            else:
-                raise ValueError(f"{self.p_state}: refusing to resume, the platform/precision changed "
-                                 f"({'; '.join(platform_diffs)}); pass allow_platform_change=True to continue "
-                                 "without the bitwise guarantees")
-        if diffs:
-            raise ValueError(f"{self.p_state}: refusing to resume, the run identity changed:\n  "
-                             + "\n  ".join(diffs))
-
-    # ---- commits
-    def _commit_schedule(self, step: int) -> None:
-        values = self.bias.scheduled_values(step)
-        if not values:
-            return
-        current = self.bias.parameters(self.context)
-        changed = {g: v for g, v in values.items() if current[g] != v}
-        if changed:
-            self.bias.set_parameters(self.context, changed)
-            self.version += 1
-            rec = {"version": self.version, "step": step, "parameters": self.bias.parameters(self.context)}
-            self._append(self.p_versions, json.dumps(rec) + "\n")
-
-    def commit(self, values: dict) -> int:
-        """Manual commit between segments (e.g. from a driver script); returns the new version."""
-        self.bias.set_parameters(self.context, values)
-        self.version += 1
-        step = self.context.getStepCount()
-        with open(self.p_versions, "a") as fh:  # outside run(): no cached handle
-            fh.write(json.dumps({"version": self.version, "step": step,
-                                 "parameters": self.bias.parameters(self.context)}) + "\n")
-        return self.version
-
-    # ---- main loop
-    def _start(self) -> int:
-        if os.path.exists(self.p_state):
-            st = json.load(open(self.p_state))
-            if self.resume_from is not None and st["step"] != self.resume_from:
-                p = os.path.join(self.outdir, f"state_{self.resume_from}.json")
-                if not os.path.exists(p):
-                    raise FileNotFoundError(f"resume_from={self.resume_from}: {p} does not exist (newest is {st['step']})")
-                newest = st["step"]
-                st = json.load(open(p))
-                self.log(f"resuming from the older checkpoint {self.resume_from} (newest {newest}); the newer "
-                         "checkpoints belong to an abandoned timeline and are removed now")
-                for f in os.listdir(self.outdir):  # review P1-4: never leave them for a later crash to resume from
-                    for pre, suf in (("checkpoint_", ".chk"), ("state_", ".json")):
-                        if f.startswith(pre) and f.endswith(suf) and f[len(pre):-len(suf)].isdigit() \
-                                and int(f[len(pre):-len(suf)]) > self.resume_from:
-                            os.remove(os.path.join(self.outdir, f))
-                with open(self.p_state + ".tmp", "w") as fh:
-                    json.dump(st, fh)
-                os.replace(self.p_state + ".tmp", self.p_state)
-            return self._resume(st)
-        step = self._fresh(self.context.getStepCount())
-        self._write_identity()
-        return step
-
-    def _resume(self, st: dict) -> int:
-        self._check_identity()
-        if st["cv_names"] != self.bias.cv_names:
-            raise ValueError(f"{self.p_state}: CV columns {st['cv_names']} differ from this run's {self.bias.cv_names}")
-        with open(os.path.join(self.outdir, st["checkpoint"]), "rb") as fh:
-            self.context.loadCheckpoint(fh.read())
-        if self.context.getStepCount() != st["step"]:
-            raise RuntimeError(f"checkpoint step {self.context.getStepCount()} != state.json step {st['step']}")
-        current = self.bias.parameters(self.context)
-        diff = {g: v for g, v in st["parameters"].items() if current.get(g) != v}
-        if diff:  # checkpoints carry parameters; only touch them if they disagree
-            self.bias.set_parameters(self.context, diff)
-        self.version, self.run_id = st["version"], st["run_id"]
-        self.start_step = st.get("start_step", 0)
-        self._truncate(st["step"], st["version"])
-        self._traj_resume(st["step"])
-        self.log(f"resumed run {self.run_id} at step {st['step']} (bias version {self.version}) from {st['checkpoint']}")
-        return st["step"]
-
-    def _fresh(self, step: int) -> int:
-        self.start_step = step
-        if self.config is not None:
-            dump_config(self.config, os.path.join(self.outdir, "config.resolved.yaml"))
-        with open(self.p_colvar, "w") as fh:
-            fh.write("#! FIELDS step time_ps bias_version " + " ".join(self.bias.cv_names) + "\n")
-        sched = self.bias.scheduled_values(step)  # schedule value at the first step is part of version 0
-        if sched:
-            self.bias.set_parameters(self.context, sched)
-        self.version = 0
-        with open(self.p_versions, "w") as fh:
-            fh.write(json.dumps({"version": 0, "step": step, "parameters": self.bias.parameters(self.context)}) + "\n")
-        self._append(self.p_colvar, self._row(step, self.version))
-        self._traj_start(step)
-        self.log(f"start run {self.run_id} at step {step}, segment {self.n} steps, params {self.bias.parameters(self.context)}")
-        return step
-
-    def _boundary(self, step: int) -> None:
-        self._append(self.p_colvar, self._row(step, self.version))  # version that governed (step - n, step]
-        self._traj_frame(step)
-        self._commit_schedule(step)
-
-    def run(self, total_steps: int) -> None:
-        try:
-            self._run(total_steps)
-            self._join_writer()   # run() returns = the final checkpoint is on disk (as before)
-        finally:
-            self.close()
-
-    def _advance(self, n: int) -> None:
-        self.integrator.step(n)
-
-    def _run(self, total_steps: int) -> None:
-        step = self._start()
-        t0, s0, seg = time.time(), step, 0
-        while step < total_steps:
-            # segments stay on the grid start_step + k * n: a short last segment (total not on the grid) is completed
-            # by the next run() (review P1-1: otherwise later boundaries, e.g. MetaD's PACE, shift for good)
-            n = min(self.n - (step - self.start_step) % self.n, total_steps - step)
-            self._advance(n)
-            step += n
-            seg += 1
-            if self.context.getStepCount() != step:
-                raise RuntimeError(f"step count {self.context.getStepCount()} != expected {step}")
-            self._boundary(step)
-            if seg % self.checkpoint_every == 0 or step >= total_steps:
-                self._checkpoint(step)
-                rate = (step - s0) / max(time.time() - t0, 1e-9)
-                self.log(f"step {step}/{total_steps}  version {self.version}  {rate:.0f} steps/s")
-        if step == s0 and not os.path.exists(self.p_state):
-            self._checkpoint(step)
+    def __init__(self, context: mm.Context, bias, segment_steps: int, outdir: str, **kw):
+        self.bias, self.metad = bias, None
+        super().__init__(context, _BiasTarget(bias), _BiasReadout(bias), _BiasIdentity(bias), segment_steps, outdir,
+                         local_schedule=_BiasSchedule(bias), **kw)
 
 
-class SidecarRunner(SegmentRunner):
-    """SegmentRunner whose parameter updates come from a separate Sidecar process (Phase 2/3; docs/protocol.md,
-    docs/physics_contract.md §4, §5). The local `update_schedule` evaluation of SegmentRunner is not used: the Sidecar
-    method computes the targets (global parameters for path A, tables for path B MetaD).
+class SidecarRunner(_ESIdentity, _msr.SidecarRunner):
+    """molink.runtime.sidecar_runner.SidecarRunner (docs/protocol.md, docs/physics_contract.md §4, §5; lag 0 / 1,
+    strict / async, joint checkpoints, launch / relaunch) with the openmm-ES method wiring:
+      * metad= the path B force of a table / extended method (PathBMetaD, PathBPBMetaD, PathBEABF, the MOLINK legs):
+        lag 1 (D1), its table in CommitTarget.tables / state.json, check_inside at every boundary, pace == n *
+        update_stride, the bias spec in identity.json;
+      * string: strict only, the metric of the path A force read with the CVs;
+      * eABF: the extended force's lambda read with the CVs (aux).
+    The Sidecar's config.yaml is sidecar.process.WorkerConfig(config) (molink worker keys); config.resolved.yaml is
+    the config as given."""
 
-    At every boundary b the CV sample (step, time, version used, CVs, update flag) is sent to the Sidecar. Update
-    boundaries are the start of a fresh run and every update_stride-th segment boundary after it, counted in segments
-    (so a start step that is not a multiple of n, or a short last segment, changes nothing); the counter is
-    checkpointed.
-
-    Commit point (lag):
-      lag 0 (path A methods): the target computed from the sample at b is committed at b and governs (b, b + n].
-      lag 1 (MetaD, decision D1 = PLUMED): the force at R_b still uses the old table (PLUMED adds hill b after the
-              forces of step b), so the MD runs step(1) first and commits at b + 1; the hill of b governs from b + 1.
-              The Sidecar works during that step.
-      strict: at update boundaries the MD waits for RESULT(b) before the commit. Checkpoints wait for the Sidecar
-              checkpoint at b (joint checkpoint).
-      async:  the MD never waits at boundaries; it commits the newest RESULT received so far and records
-              produced_at_step. Checkpoints persist the pending messages instead of waiting, unless the Sidecar is
-              more than K = sidecar.max_lag_checkpoints checkpoints behind (backpressure, decision D4; default 1,
-              None = no bound). A Sidecar gone for good stops the run at the next checkpoint (SidecarError).
-    The start of a fresh run (READY + initial RESULT = version 0) and the end of the run (final Sidecar checkpoint)
-    are sync points in both modes. Every wait is recorded in sidecar_sync.jsonl.
-
-    Checkpoints (protocol esc.v2, decision D3): state.json carries the Sidecar state from CHECKPOINT_DONE, the active
-    MetaD table, and a commit still pending at b + 1 (lag 1); the Sidecar keeps no files of its own that a resume needs.
-
-    launch=True: the runner launches the Sidecar (sidecar.process.SidecarProcess; durable dir sidecar_outdir, default
-    outdir/sidecar; work dir under sidecar_work_base, default /dev/shm) and relaunches it up to max_relaunches times if
-    it exits. launch=False: connect to a Sidecar started elsewhere at `endpoint`.
-    """
-
-    def __init__(self, context: mm.Context, bias: PathABias, segment_steps: int, outdir: str, *, config: Config,
-                 mode: str = "strict", run_id: str = "run", walker_id: int = 0, sidecar_outdir: str | None = None,
-                 sidecar_work_base: str | None = None, endpoint: str | None = None, launch: bool = True,
-                 max_relaunches: int = 3, wait_timeout_s: float | None = None, metad: PathBMetaD | None = None, **kw):
-        opts0 = dict(config.extra.get("sidecar", {}) or {})
-        n_walkers = int(opts0.get("walkers", 1))
-        if n_walkers > 1:
-            kw.setdefault("keep_checkpoints", 2)  # the launcher may resume every walker from the previous checkpoint
-            # background checkpoint writing stays on (user 2026-11-06 "后台写就行"): when one walker fails the launcher
-            # kills the others, whose newest background write may or may not have reached the disk; _checkpoint joins
-            # the previous write before CHECKPOINT(c), so a common resume point always exists (it may be one earlier)
-        super().__init__(context, bias, segment_steps, outdir, run_id=run_id, config=config, **kw)
-        self.n_walkers = n_walkers
-        lp = os.environ.get("OM_ES_LAUNCHER_PID")  # set by runtime.multiwalker: walkers stop if the launcher dies
-        self.launcher_pid = int(lp) if lp and n_walkers > 1 else None
-        if n_walkers > 1:
-            if endpoint is None or launch:
-                raise ValueError(f"{n_walkers} walkers share one Sidecar: it is started by the launcher "
-                                 "(runtime.multiwalker); give endpoint= and launch=False")
-            if not 0 <= int(walker_id) < n_walkers:
-                raise ValueError(f"walker_id {walker_id} not in 0..{n_walkers - 1}")
-        if mode not in ("strict", "async"):
-            raise ValueError(f"mode {mode!r}: 'strict' or 'async'")
-        opts = dict(config.extra.get("sidecar", {}) or {})
-        self.mode, self.walker_id = mode, int(walker_id)
-        self.update_stride = int(opts.get("update_stride", 1))
-        self.max_lag = opts.get("max_lag_checkpoints", 1)  # backpressure (protocol §5); strict / several walkers: 0
-        if self.max_lag is not None and (not isinstance(self.max_lag, int) or self.max_lag < 0):
-            raise ValueError(f"sidecar.max_lag_checkpoints {self.max_lag!r}: an integer >= 0, or null for no bound")
-        self.sidecar_outdir = sidecar_outdir or os.path.join(outdir, "sidecar")
-        self.sidecar_work_base = sidecar_work_base
-        self.endpoint, self.launch = endpoint, launch
-        self.method_name = opts.get("method", "schedule")
-        self.max_relaunches, self.wait_timeout_s = max_relaunches, wait_timeout_s
-        self.p_sync = os.path.join(outdir, "sidecar_sync.jsonl")
-        self.cv_units = [c.units for c in bias.cvs]
-        self.metad = metad
-        self.lag = 1 if metad is not None else 0
-        self.aux = metad if metad is not None and hasattr(metad, "aux_from_state") else None
-        if self.method_name == "string":  # restrained string (docs/design_string.md): metric at every readout, strict
-            if mode != "strict":
-                raise ValueError("sidecar method 'string' runs in strict mode only (every iteration waits for all images)")
-            self.metric_source = bias
-        if self.method_name in ("metad", "opes", "opes_explore", "pbmetad", "ves", "opes_expanded", "eabf") and metad is None:
-            raise ValueError(f"sidecar method {self.method_name!r} needs the PathBMetaD force: "
+    def __init__(self, context: mm.Context, bias, segment_steps: int, outdir: str, *, config: Config,
+                 mode: str = "strict", metad=None, **kw):
+        method = dict(config.extra.get("sidecar", {}) or {}).get("method", "schedule")
+        if method == "string" and mode != "strict":  # restrained string (docs/design_string.md): every iteration waits
+            raise ValueError("sidecar method 'string' runs in strict mode only (every iteration waits for all images)")
+        if method in TABLE_METHODS and metad is None:
+            raise ValueError(f"sidecar method {method!r} needs the PathBMetaD force: "
                              "SidecarRunner(..., metad=PathBMetaD(...))")
+        spec = MethodSpec(name=method, modes=("strict",) if method == "string" else ("strict", "async"))
         if metad is not None:
-            sched = [b.name for b in self.bias.biases if b.update_schedule]
+            sched = [b.name for b in bias.biases if b.update_schedule]
             if sched:
                 raise ValueError(f"update_schedule of {sched} is not applied when the Sidecar runs method {metad.method!r} "
                                  "(one method per Sidecar); remove the schedule or run it separately")
-            if isinstance(self.integrator, mm.CustomIntegrator):
-                self.log("WARNING: the MetaD hill timing (D1) assumes forces are evaluated at the start of each step "
-                         "(OpenMM's built-in integrators); check it for this CustomIntegrator")
-            if self.method_name != metad.method:
-                raise ValueError(f"a path B {metad.spec.kind} bias needs sidecar method {metad.method!r}, config has "
-                                 f"{self.method_name!r}")
-            pace = metad.spec.parameters["pace"]
-            if pace != self.n * self.update_stride:
-                raise ValueError(f"metad {metad.name}: pace {pace} != segment_steps {self.n} * update_stride "
-                                 f"{self.update_stride} (hills are deposited at update boundaries)")
-        self.client = self.process = None
-        self.applied_step = None  # sample step of the last RESULT applied
-        self.segment_index = 0    # segment boundaries since the start of the fresh run
-        self.lag_pending = None   # lag 1: {"step": b, "update": bool, "update_id": int | None}, committed at b + 1
-        self.ckpt_seqs = []       # (step, seq) of the CHECKPOINT messages not yet known to be covered (backpressure)
-        self.ckpts_written = 0    # MD checkpoints written by this run() call
-        self.wait_total = 0.0
-        self._total = None
+            comps = getattr(metad, "components", None)   # composite (PathBMulti, docs/design_multibias.md §2)
+            if method != metad.method:
+                what = "composite (several table biases)" if comps is not None else f"path B {metad.spec.kind}"
+                raise ValueError(f"a {what} bias needs sidecar method {metad.method!r}, config has {method!r}")
+            paces = {c.name: c.spec.parameters["pace"] for c in (comps if comps is not None else [metad])}
 
-    def _identity_biases(self) -> list:
-        out = list(self.bias.biases)
-        if self.metad is not None:  # the table/extended bias (PathBMetaD or PathBEABF) is part of the identity
-            out.append(self.metad.spec)
-        return out
+            def pace_rule(n, stride):
+                for name, pace in paces.items():
+                    if comps is None and pace != n * stride:
+                        raise ValueError(f"metad {name}: pace {pace} != segment_steps {n} * update_stride "
+                                         f"{stride} (hills are deposited at update boundaries)")
+                    if comps is not None and pace % (n * stride) != 0:
+                        raise ValueError(f"composite component {name}: pace {pace} is not a multiple of segment_steps "
+                                         f"{n} * update_stride {stride} (each component deposits at update boundaries "
+                                         "that are multiples of its pace)")
+            summ = (lambda r: r.get("summary")) if comps is not None else (lambda r: {metad.name: r.get("summary")})
+            spec = MethodSpec(name=method, lag=1, modes=spec.modes, update_stride_rule=pace_rule,
+                              boundary_check=metad.check_inside, version_summary=summ)
+        frozen = {}
+        if metad is not None and getattr(metad, "components", None) is not None:
+            from ..sidecar.methods.composite import frozen_steps
+            frozen = frozen_steps(config)          # validated here too, before the Sidecar starts
+        self.bias, self.metad = bias, metad
+        super().__init__(context, _BiasTarget(bias, metad), _BiasReadout(bias), _BiasIdentity(bias, metad, frozen),
+                         segment_steps, outdir, spec=spec, config=config, mode=mode, **kw)
+        self.aux = metad if metad is not None and hasattr(metad, "aux_from_state") else None
+        self.metric_source = bias if method == "string" else None
 
     def _connect(self) -> None:
-        ep = self.endpoint or default_endpoint(self.run_id, self.walker_id)
-        if self.launch:
-            self.process = SidecarProcess(self.config, self.sidecar_outdir, ep, self.run_id, self.walker_id,
-                                          work_base=self.sidecar_work_base)
-        self.client = SidecarClient(ep, self.run_id, self.walker_id, cv_names=self.bias.cv_names, segment_steps=self.n,
-                                    update_stride=self.update_stride, method=self.method_name,
-                                    biases=[b.to_dict() for b in self.config.biases], mode=self.mode,
-                                    process=self.process, max_relaunches=self.max_relaunches,
-                                    wait_timeout_s=self.wait_timeout_s, log=self.log,
-                                    shape={"checkpoint_every": self.checkpoint_every, "start_step": self.start_step,
-                                           "total_steps": self._total} if self.n_walkers > 1 else None,
-                                    parent_pid=self.launcher_pid)
-
-    def _sync(self, step: int, what: str, wait_s: float, **extra) -> None:
-        self.wait_total += wait_s
-        self._append(self.p_sync, json.dumps({"step": step, "what": what, "wait_s": round(wait_s, 6),
-                                              "incarnation": self.client.incarnation, **extra}) + "\n")
-
-    def _send_sample(self, step: int, t: float, s, initial: bool, update: bool) -> None:
-        extra = {"aux": {"lambda": [float(x) for x in self.last_aux]}} if self.aux is not None else {}
-        if self.last_metric is not None:
-            extra["metric"] = [[float(v) for v in row] for row in self.last_metric]
-        self.client.send(P.CV_SAMPLE, step, sim_time_ps=float(t), bias_version_used=self.version,
-                         cv=[float(x) for x in s], cv_units=self.cv_units, initial=initial, update=update, **extra)
-        if TIMING and update:
-            self._tm = {"step": step, "sample_sent": time.monotonic()}
-
-    def _wait_result(self, step: int, sync_step: int | None = None) -> dict:
-        tm = getattr(self, "_tm", None) if TIMING else None
-        if tm is not None and tm["step"] == step:
-            tm["wait_start"] = time.monotonic()
-        w = self.client.wait(lambda: step in self.client.results, f"RESULT step {step}", want=("result", step))
-        if tm is not None and tm["step"] == step:
-            tm["result_in"] = time.monotonic()
-        self._sync(step if sync_step is None else sync_step, "RESULT", w)
-        return self.client.results[step]
-
-    def _timing_commit(self, step: int) -> None:
-        tm = getattr(self, "_tm", None)
-        if tm is not None and tm["step"] == step and "result_in" in tm:
-            tm["committed"] = time.monotonic()
-            self._append(os.path.join(self.outdir, "md_timing.jsonl"), json.dumps(tm) + "\n")
-            self._tm = None
-
-    def _record_version(self, step: int, r: dict) -> None:
-        rec = {"version": self.version, "step": step, "parameters": self.bias.parameters(self.context),
-               "update_id": r["update_id"], "produced_at_step": r["step"]}
-        if self.metad is not None:  # tables are too large for the version log; the Sidecar summary says what it is
-            rec["tables"] = {self.metad.name: r.get("summary")}
-        self._append(self.p_versions, json.dumps(rec) + "\n")
-        self.client.send(P.COMMITTED, step, version=self.version, update_id=r["update_id"], produced_at_step=r["step"])
-
-    def _set_target(self, params: dict) -> bool:
-        """Set global parameters and tables that differ from the current ones; True if anything changed."""
-        if not params:
-            return False
-        tname = self.metad.name if self.metad is not None else None
-        changed = False
-        current = self.bias.parameters(self.context)
-        diff = {g: v for g, v in params.items() if g != tname and current[g] != v}
-        if diff:
-            self.bias.set_parameters(self.context, diff)
-            changed = True
-        if tname is not None and tname in params and params[tname] != self.metad.values:
-            self.metad.set_values(self.context, params[tname])
-            changed = True
-        return changed
-
-    def _apply(self, r: dict, step: int) -> None:
-        self.applied_step = r["step"]
-        for k in [k for k in self.client.results if k < r["step"]]:  # applied or superseded: drop (tables are big)
-            del self.client.results[k]
-        if self._set_target(r["parameters"]):
-            self.version += 1
-            self._record_version(step, r)
-
-    # ---- SegmentRunner hooks
-    def _fresh(self, step: int) -> int:
-        self.start_step = step
-        self._connect()
-        if self.config is not None:
-            dump_config(self.config, os.path.join(self.outdir, "config.resolved.yaml"))
-        with open(self.p_colvar, "w") as fh:
-            fh.write("#! FIELDS step time_ps bias_version " + " ".join(self.bias.cv_names + self._aux_names()) + "\n")
-        open(self.p_sync, "w").close()
-        self._sync(step, "READY", self.client.open(None, 0, 0, ()))
-        s, t = self._readout()
-        if self.metad is not None:
-            self.metad.check_inside(s, step)
-        self.version = 0
-        self.segment_index = 0
-        self.lag_pending = None
-        self.ckpt_seqs, self.ckpts_written = [], 0
-        self._send_sample(step, t, s, initial=True, update=True)
-        r = self._wait_result(step)
-        self._set_target(r["parameters"])
-        self.applied_step = step
-        with open(self.p_versions, "w"):
-            pass
-        self._record_version(step, r)  # version 0 = initial parameters incl. the Sidecar target at the start step
-        self._append(self.p_colvar, self._format_row(step, t, self.version, list(s) + list(self.last_aux)))
-        self._traj_start(step)
-        if self.n_walkers > 1:  # every walker has a checkpoint from the start on (common resume point; review P2-5)
-            self._checkpoint(step)
-        self.log(f"start run {self.run_id} at step {step} with sidecar ({self.mode}), segment {self.n} steps, "
-                 f"update_stride {self.update_stride}, commit lag {self.lag}, params {self.bias.parameters(self.context)}")
-        return step
-
-    def _resume(self, st: dict) -> int:
-        if "sidecar" not in st:
-            raise ValueError(f"{self.p_state} was not written by a SidecarRunner (no 'sidecar' block)")
-        step = super()._resume(st)
-        sc = st["sidecar"]
-        if self.metad is not None:  # the active table is MD state: it is not in the OpenMM checkpoint
-            self.metad.set_values(self.context, sc["tables"][self.metad.name])
-        self._connect()
-        self.applied_step = sc["applied_step"]
-        self.segment_index = sc["segment_index"]
-        self.lag_pending = sc.get("lag_pending")
-        # checkpoints the Sidecar had not covered before the MD checkpoint still count for backpressure
-        self.ckpt_seqs = [(m["step"], m["seq"]) for m in sc["pending"] if m["message"] == P.CHECKPOINT]
-        self.ckpts_written = 0
-        w = self.client.open(sc["ckpt_step"], sc["ckpt_seq"], sc["seq"], sc["pending"], resume_state=sc["state"])
-        self._sync(step, "READY", w)
-        # READY's target was put into client.results by the client. Strict only: in async (several walkers) the
-        # update_id counts every walker's sample and is not reproducible per walker (review P1-1)
-        lp = self.lag_pending
-        if self.mode == "strict" and lp is not None and lp["update_id"] is not None \
-                and lp["step"] in self.client.results \
-                and self.client.results[lp["step"]]["update_id"] != lp["update_id"]:
-            raise SidecarStateConflict(f"pending commit of step {lp['step']}: update_id {lp['update_id']} in the MD "
-                                       f"checkpoint, the Sidecar state gives {self.client.results[lp['step']]['update_id']}")
-        return step
-
-    def _truncate(self, step: int, version: int) -> None:
-        super()._truncate(step, version)
-        if os.path.exists(self.p_sync):
-            keep = [l for l in open(self.p_sync) if l.strip() and json.loads(l)["step"] <= step]
-            open(self.p_sync, "w").writelines(keep)
-
-    def _boundary(self, step: int) -> None:
-        if self.launcher_pid is not None and not _pid_alive(self.launcher_pid):
-            raise SidecarError(f"the launcher (pid {self.launcher_pid}) of the walkers is gone; stopping walker "
-                               f"{self.walker_id} at step {step}")
-        s, t = self._readout()
-        if self.metad is not None:  # before anything is written or sent: the last checkpoint stays a clean resume point
-            self.metad.check_inside(s, step)
-        self._append(self.p_colvar, self._format_row(step, t, self.version, list(s) + list(self.last_aux)))  # version in force at R_step
-        self._traj_frame(step)
-        if (step - self.start_step) % self.n == 0:  # a boundary on the segment grid
-            self.segment_index += 1
-            update = self.segment_index % self.update_stride == 0
-        else:  # the end of a short last segment (only at the end of a run)
-            # MetaD deposits only on the PACE grid (PLUMED: step % PACE == 0); path A with stride 1 applies the
-            # schedule at every boundary, like the local SegmentRunner
-            update = self.lag == 0 and self.update_stride == 1
-        self._send_sample(step, t, s, initial=False, update=update)
-        if self.lag:  # committed at step + 1, after the force at R_step (see _advance)
-            self.lag_pending = {"step": step, "update": update, "update_id": None}
-            self.client.poll()
-            return
-        if self.mode == "strict":
-            if update:
-                self._apply(self._wait_result(step), step)
-                if TIMING:
-                    self._timing_commit(step)
-            else:
-                self.client.poll()
-        else:
-            self._commit_newest(step)
-
-    def _aux_names(self) -> list:
-        return list(self.aux.aux_names) if self.aux is not None else []
-
-    def _commit_newest(self, step: int) -> None:
-        self.client.poll()
-        newer = [k for k in self.client.results if self.applied_step is None or k > self.applied_step]
-        if newer:
-            self._apply(self.client.results[max(newer)], step)
-
-    def _advance(self, n: int) -> None:
-        lp = self.lag_pending
-        if lp is None:
-            self.integrator.step(n)
-            return
-        b = lp["step"]
-        self.integrator.step(1)  # force at R_b with the table in force before hill b (PLUMED order)
-        if TIMING and getattr(self, "_tm", None) is not None and self._tm["step"] == b:
-            self._tm["step1_returned"] = time.monotonic()
-        if self.mode == "strict":
-            if lp["update"]:
-                self._apply(self._wait_result(b, sync_step=b + 1), b + 1)
-                if TIMING:
-                    self._timing_commit(b)
-            else:
-                self.client.poll()
-        else:
-            self._commit_newest(b + 1)
-        self.lag_pending = None
-        if n > 1:
-            self.integrator.step(n - 1)
-
-    def _checkpoint(self, step: int) -> None:
-        final = self._total is not None and step >= self._total
-        # the previous checkpoint is on disk before this one is announced: once the Sidecar's checkpoint `step` exists,
-        # every walker has the previous one, as with synchronous writes (protocol §7 common resume point)
-        self._join_writer()
-        m = self.client.send(P.CHECKPOINT, step)
-        self.ckpt_seqs.append((step, m["seq"]))
-        # several walkers: async checkpoints are sync points too, so the walkers stay within one checkpoint interval
-        # of each other (they keep two checkpoints) and the shared Sidecar never holds a walker for long (review P1-3)
-        if self.mode == "strict" or self.n_walkers > 1 or (final and not self.client.gone):
-            w = self.client.wait(lambda: step in self.client.done, f"CHECKPOINT_DONE step {step}",
-                                 want=("done", step), allow_gone=self.mode == "async")
-            self._sync(step, "CHECKPOINT_DONE", w)
-        else:
-            self.client.poll()
-            self._backpressure(step)
-        self.ckpt_seqs = [(s, q) for s, q in self.ckpt_seqs if q > self.client.sc_ckpt[1]]
-        lp = self.lag_pending
-        if self.mode == "strict" and lp is not None and lp["update"] and lp["step"] == step and step in self.client.results:
-            lp["update_id"] = self.client.results[step]["update_id"]  # RESULT(b) precedes DONE(b) on the connection
-        super()._checkpoint(step)
-        self.ckpts_written += 1
-        if self.client.gone:  # async only (strict raised when it happened); decision D4: stop with a bounded backlog
-            self._join_writer()   # the checkpoint with the pending buffer is on disk before the error
-            raise SidecarError(f"the sidecar is gone (relaunches used up); MD checkpoint written at step {step} with "
-                               f"{len(self.client.pending)} pending messages (last sidecar checkpoint: step "
-                               f"{self.client.sc_ckpt[0]}). Run the same command again to resume: a new sidecar "
-                               f"receives the pending messages")
-
-    def _backpressure(self, step: int) -> None:
-        """async, one walker (protocol §5, decision D4): the Sidecar may lag at most K = max_lag_checkpoints MD
-        checkpoints. Every queue (Sidecar lanes, sockets) lies inside the pending buffer, which then never exceeds
-        (K + 1) checkpoint intervals of messages."""
-        k = self.max_lag
-        if k is None or self.client.gone or len(self.ckpt_seqs) <= k:
-            return
-        bstep, bseq = self.ckpt_seqs[-1 - k]
-        if self.client.sc_ckpt[1] >= bseq:
-            return
-        n = len(self.client.pending)
-        w = self.client.wait(lambda: self.client.sc_ckpt[1] >= bseq,
-                             f"CHECKPOINT_DONE step {bstep} (backpressure: sidecar more than {k} checkpoints behind)",
-                             want=("done", bstep), allow_gone=True)
-        self._sync(step, "BACKPRESSURE", w, behind=bstep, pending=n)
-
-    def _extra_state(self) -> dict:
-        c = self.client
-        sc = {"mode": self.mode, "ckpt_step": c.sc_ckpt[0], "ckpt_seq": c.sc_ckpt[1], "state": c.sc_state,
-              "seq": c.seq, "pending": c.pending, "applied_step": self.applied_step, "incarnation": c.incarnation,
-              "update_stride": self.update_stride, "segment_index": self.segment_index,
-              "lag_pending": self.lag_pending}
-        if self.metad is not None:
-            sc["tables"] = {self.metad.name: self.metad.values}
-        return {"sidecar": sc}
-
-    def _run(self, total_steps: int) -> None:
-        super()._run(total_steps)
-        if self.client.pending and not self.ckpts_written and self.context.getStepCount() >= total_steps:
-            # resumed at the last step with messages the Sidecar never checkpointed (e.g. it was gone, D4): the
-            # replay happened in open(); a final joint checkpoint records it
-            self._checkpoint(self.context.getStepCount())
-
-    def run(self, total_steps: int) -> None:
-        self._total = int(total_steps)
-        ok = False
+        """The launched Sidecar gets WorkerConfig(config) (cv_names / cv_periods / method_factory for the molink
+        worker); self.config stays the user's Config (HELLO biases, config.resolved.yaml)."""
+        from ..sidecar.process import WorkerConfig
+        cfg = self.config
+        self.config = WorkerConfig(cfg)
         try:
-            self._run(total_steps)
-            self._join_writer()   # the final checkpoint is on disk before the BYE (docs/design_async_checkpoint.md 4)
-            ok = True
+            super()._connect()
         finally:
-            self.close()
-            if self.client is not None:
-                if ok:
-                    self.client.bye()
-                if self.process is not None:
-                    self.process.stop() if ok else self.process.kill()
-                self.client.close(2000 if ok else 0)  # let the BYE leave before the socket closes
-                self.log(f"sidecar summary: waited {self.wait_total:.2f} s in total, {self.client.resyncs} resyncs, "
-                         f"{self.client.relaunches} relaunches, gone={self.client.gone}")
+            self.config = cfg
