@@ -203,7 +203,9 @@ GOOD = {"cv_kind": [0, 11], "cv_atoms": [-1, 3, -1, -1, -1, -1, -1, -1], "cv_grp
     ({"grp_atoms": [0, 99]}, "atom indices must be integers in"),
     ({"grp_n": [3]}, "sum of grp_n = 3"),
     ({"cv_grp": [0, -1, -1]}, "cv_grp must hold 4 entries per CV"),
-    ({"comb_arg": [1]}, "no nesting"),
+    # the combine row reading CV 1 = itself: 0.8.7 refused any nesting by name, 0.8.8+ allows nesting and refuses the self
+    # reference (2026-11-22, build/molink swapped to 0.8.9)
+    ({"comb_arg": [1]}, "no nesting|cannot use itself as an argument"),
     ({"comb_cv": [], "comb_arg": [], "comb_coef": [], "comb_off": [], "comb_pow": [], "comb_period": []},
      "has no comb_\\* row"),
     ({"cv_kind": [6, 11]}, "group points only for"),

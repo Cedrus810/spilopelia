@@ -62,7 +62,7 @@ LOCAL_Q 的单位向量 v_i 在 \|q̃(i)\| = 0 时同样无定义；S1 定了之
 1. `stKernel`：每个中心原子一个 warp，lane 按 32 个邻居一块遍历 B（list 模式时先查位图，整块为空就跳过）；每对算 σ、dσ/dr²、Y_lm（m = 0..l，实 / 虚部）；q̃_lm 和 n_i 用固定的 shuffle 树求和；写每个中心的 q̃(i)（2(l+1) 个 double）、n_i、\|q̃(i)\|。
 2. 值：一个 block 按固定顺序求 Σ_i \|q̃(i)\| 和 Σ_i n_i，CV = 比值；dE/dCV 由 geomBiasKernel 给出（和其它 sum CV 一样）。
 3. 力：dCV/dq̃_lm(i) = (∂CV/∂\|q̃(i)\|) · q̃_lm(i)/\|q̃(i)\|，dCV/dn_i = −CV / Σn。对 (i, j)，力穿过 σ_ij 和 Y_lm(r̂_ij)；中心原子 i 上的力在第 1 步的 warp 里按固定顺序累加；邻居 j 上的力由第二个 kernel（每个邻居原子一个 warp，按中心顺序遍历，用第 1 步存下的每中心量重算对项）收集。不用原子加，逐位可复现（同 hydSoluteKernel 的思路）。**0.8.5 改为**每对只算一次、64 位定点整数原子加（和顺序无关，仍逐位可复现、list == all），见 `experiments/2026-11-14_local_q/RESULTS.md`。
-4. 邻居表：可选 `steinhardt_neighbor_list`（默认关），表 = `st<CV 编号>`（A，B，d_max = cutoff）；位图 + "不在表里的对 σ 精确为 0"，和全部对逐位相同（同 0.7.0 hydration 的论证；位图大小 N_A·N_B/8 字节，超过上限时 create 报错，不悄悄截断）。
+4. 邻居表：可选 `steinhardt_neighbor_list`（默认关；**0.8.9（2026-11-22）起 q~ 对改用每中心 CSR，位图只留给 LOCAL 对**，与 0.8.8 逐位相同，`experiments/2026-11-22_q6_csr/RESULTS.md`），表 = `st<CV 编号>`（A，B，d_max = cutoff）；位图 + "不在表里的对 σ 精确为 0"，和全部对逐位相同（同 0.7.0 hydration 的论证；位图大小 N_A·N_B/8 字节，超过上限时 create 报错，不悄悄截断）。
 5. LOCAL_Q（第二步）：在第 1 步的每中心 q̃ 之上再遍历一次邻居对。
 
 ## 5. 验证（design_molink_leg §3 模板 + Atlas §6.1）

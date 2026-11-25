@@ -1,0 +1,118 @@
+{
+ "tool": "om_sampling.analysis.opes_dg",
+ "written": "2026-11-22 10:39:46",
+ "convention": "dG = G(R) - G(L) = -kT ln(sum_R w / sum_L w), w = exp(V_final/kT), kJ/mol",
+ "kT": 2.4943386299999997,
+ "states": {
+  "L": [
+   [
+    "x",
+    -1.0,
+    -0.1
+   ]
+  ],
+  "R": [
+   [
+    "x",
+    0.1,
+    1.0
+   ]
+  ]
+ },
+ "discard": 0.2,
+ "blocks": 4,
+ "ns_per_day": null,
+ "summary": {
+  "dG_mean": 9.547351660014622,
+  "dG_std_runs": null,
+  "dG_se_runs": null,
+  "runs_with_both_states": 1,
+  "runs": 1
+ },
+ "runs": [
+  {
+   "run_dir": "/home/ruigengji/openmm-ES/tests/_out/opes_runner/S",
+   "method": "opes",
+   "bias": "op",
+   "bias_cvs": [
+    "x"
+   ],
+   "state_step": 1000,
+   "sidecar_ckpt_step": 1000,
+   "kernels": 13,
+   "colvar_last_step": 1000,
+   "sim_ns": 0.002,
+   "steps_per_wall_s": null,
+   "wall_rate_note": "no run.json",
+   "frames": 41,
+   "kept": 33,
+   "dG": 9.547351660014622,
+   "visits": [
+    13,
+    18
+   ],
+   "n_eff": 3.760621109444827,
+   "n_eff_states": [
+    3.5888187687658024,
+    6.912734903175064
+   ],
+   "blocks": [
+    15.672955146823904,
+    18.91747956017599,
+    null,
+    -1.7124955591696525
+   ],
+   "block_se": 6.404758250031291
+  }
+ ],
+ "curve": [
+  {
+   "fraction": 0.25,
+   "sim_ns_total": 0.00045,
+   "gpu_hours_total": null,
+   "dG_mean": 12.876788144246948,
+   "dG_std": null,
+   "dG_se": null,
+   "runs_with_both_states": 1,
+   "dG_runs": [
+    12.876788144246948
+   ]
+  },
+  {
+   "fraction": 0.5,
+   "sim_ns_total": 0.00095,
+   "gpu_hours_total": null,
+   "dG_mean": 15.165758187217007,
+   "dG_std": null,
+   "dG_se": null,
+   "runs_with_both_states": 1,
+   "dG_runs": [
+    15.165758187217007
+   ]
+  },
+  {
+   "fraction": 0.75,
+   "sim_ns_total": 0.0015,
+   "gpu_hours_total": null,
+   "dG_mean": 11.126621208197607,
+   "dG_std": null,
+   "dG_se": null,
+   "runs_with_both_states": 1,
+   "dG_runs": [
+    11.126621208197607
+   ]
+  },
+  {
+   "fraction": 1.0,
+   "sim_ns_total": 0.002,
+   "gpu_hours_total": null,
+   "dG_mean": 9.547351660014622,
+   "dG_std": null,
+   "dG_se": null,
+   "runs_with_both_states": 1,
+   "dG_runs": [
+    9.547351660014622
+   ]
+  }
+ ]
+}

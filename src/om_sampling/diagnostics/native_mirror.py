@@ -35,7 +35,9 @@ def native_force(cvs, biases, masses, use_pbc: bool = True) -> mm.CustomCVForce:
     terms, defs = [], []
     cv_forces = {}
     for cv in cvs:
-        if cv.kind == "combine":
+        if cv.kind == "cvpath":
+            raise NotImplementedError(f"CV {cv.name}: native_mirror has no cvpath (no CustomCVForce expression yet)")
+        if cv.kind in ("combine", "trig"):
             continue
         pbc = use_pbc and cv.pbc
         if cv.kind in ("coordination", "contacts"):
@@ -73,6 +75,10 @@ def native_force(cvs, biases, masses, use_pbc: bool = True) -> mm.CustomCVForce:
             parts = [f"{_num(c)}*{_wrap(f'{a} - {_num(o)}', period[a])}^{_num(n)}"
                      for a, c, o, n in zip(p["args"], p["coefficients"], p["offsets"], p["powers"])]
             defs.append(f"{cv.name} = {' + '.join(parts)}")
+        elif cv.kind == "trig":
+            p = cv.parameters
+            defs.append(f"{cv.name} = {_num(p['coefficient'])}*{p['function']}({_num(p['multiplier'])}*"
+                        f"{_wrap(p['args'][0] + ' - ' + _num(p['offset']), period[p['args'][0]])})")
     globals_ = {}
     for b in biases:
         for i, cv in enumerate(b.cvs):

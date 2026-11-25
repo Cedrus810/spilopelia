@@ -1,0 +1,25 @@
+{
+ "counts": {
+  "water_o": 7023,
+  "solute": 256,
+  "ca": 80,
+  "frames": 20,
+  "pocket": 39,
+  "n_cv": 31,
+  "families": [
+   "combine",
+   "coord",
+   "hyd",
+   "path",
+   "q6w"
+  ]
+ },
+ "time_ms": {
+  "hyd": 0.407,
+  "q6w": 224.359,
+  "path": 0.639,
+  "coord": 0.096,
+  "all": 225.328
+ },
+ "compare": {}
+}

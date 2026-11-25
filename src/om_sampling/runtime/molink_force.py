@@ -61,6 +61,8 @@ import numpy as np
 import openmm as mm
 
 from .openmm_torchforce import PathABias, PathBEABF, PathBMetaD, PathBPBMetaD
+from ..cv.selection import combine_closure, combine_depth, derived_rows
+from ..spec.cv import DERIVED_KINDS
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 CV_KINDS = {"distance": 0, "angle": 1, "torsion": 2}
@@ -367,44 +369,98 @@ def _group_index(cfg: dict, group, center: str, whole: bool, masses, name: str) 
     return len(keys) - 1
 
 
-def _combine_entries(cfg: dict, c, index: dict, byname) -> None:
-    """Append a COMBINE CV (cv_kind 11, module 0.6.0; contract §1): one row per argument (module CV index, coefficient,
-    offset, power, the argument's period for the wrap)."""
-    p = c.parameters
+def _combine_cv(cfg: dict) -> int:
+    """Append a COMBINE CV entry (cv_kind 11, module 0.6.0; contract §1) and return its module index; its rows are
+    appended by _combine_rows once every CV has an index."""
     ci = len(cfg["cv_kind"])
     cfg["cv_kind"].append(11)
     cfg["cv_atoms"] += [-1, -1, -1, -1]
     cfg["cv_pbc"].append(0)
+    return ci
+
+
+def _combine_rows(cfg: dict, c, ci: int, index: dict, byname) -> None:
+    """COMBINE rows of CV c (module index ci): one row per argument (module CV index, coefficient, offset, power, the
+    argument's period for the wrap); a trig CV is one row with comb_pow = its multiplier and comb_func 1 (cos) / 2
+    (sin) (module 0.8.14; comb_func is written only once some row needs it). Rows go in topological order (an inner combine's rows before any row that reads
+    it; module 0.8.8 checks it and evaluates nested combines layer by layer, docs/design_cvgraph.md S6)."""
     for k in ("comb_cv", "comb_arg", "comb_coef", "comb_off", "comb_pow", "comb_period"):
         cfg.setdefault(k, [])
-    for a, co, of, pw in zip(p["args"], p["coefficients"], p["offsets"], p["powers"]):
+    if c.kind == "cvpath":                          # module 0.8.14: one CVPATH row (comb_func 3) + its path tables
+        p = c.parameters
+        if len(p["args"]) > 8 or len(p["frames"]) > 64:
+            raise ValueError(f"force_backend molink: cvpath {c.name}: at most 8 arguments and 64 frames "
+                             f"(got {len(p['args'])}, {len(p['frames'])})")
+        for k in ("cp_lambda", "cp_comp", "cp_nargs", "cp_nframes", "cp_args", "cp_coef", "cp_period", "cp_frames"):
+            cfg.setdefault(k, [])
+        if "comb_func" not in cfg:
+            cfg["comb_func"] = [0] * len(cfg["comb_cv"])
+        q = len(cfg["cp_lambda"])
+        cfg["comb_cv"].append(ci)
+        cfg["comb_arg"].append(index[p["args"][0]])
+        cfg["comb_coef"].append(1.0)
+        cfg["comb_off"].append(0.0)
+        cfg["comb_pow"].append(float(q))
+        cfg["comb_period"].append(0.0)
+        cfg["comb_func"].append(3)
+        cfg["cp_lambda"].append(float(p["lambda"]))
+        cfg["cp_comp"].append(0 if p["component"] == "s" else 1)
+        cfg["cp_nargs"].append(len(p["args"]))
+        cfg["cp_nframes"].append(len(p["frames"]))
+        cfg["cp_args"] += [index[a] for a in p["args"]]
+        cfg["cp_coef"] += [float(v) for v in p["coefficients"]]
+        cfg["cp_period"] += [float(byname[a].period) for a in p["args"]]
+        cfg["cp_frames"] += [float(v) for f in p["frames"] for v in f]
+        return
+    for a, co, of, pw, fn in derived_rows(c):
+        if fn != 0 and "comb_func" not in cfg:      # module 0.8.14: trig rows; configs without one stay as before
+            cfg["comb_func"] = [0] * len(cfg["comb_cv"])
         cfg["comb_cv"].append(ci)
         cfg["comb_arg"].append(index[a])
         cfg["comb_coef"].append(float(co))
         cfg["comb_off"].append(float(of))
         cfg["comb_pow"].append(float(pw))
         cfg["comb_period"].append(float(byname[a].period))
+        if "comb_func" in cfg:
+            cfg["comb_func"].append(int(fn))
 
 
 def _cv_entries(cfg: dict, names, byname, use_pbc: bool, masses=None, hyd_list: bool = False,
-                st_list: bool = False) -> None:
+                st_list: bool = False, share: bool = False) -> None:
     """Append the module's cv_* entries for the CVs `names` (in this order, so their module indices are
     len(cfg["cv_kind"]) + 0, 1, ... at the call), then the arguments of combine CVs that are not in `names`. Call
-    finish_config before handing the configuration to the module."""
+    finish_config before handing the configuration to the module.
+
+    share (CVGraph S4-lite, docs/design_cvgraph.md): an rmsd CV identical to an earlier one of the module (atoms,
+    reference, weights, type, squared, PBC) becomes a COMBINE with coefficient 1 on it, so the MSD is evaluated once;
+    same value, forces equal up to float rounding (the two dE/ds are added before the one gradient)."""
+    from ..spec.cv import CVSpec
+    byname = dict(byname)
     names = list(names)
     base = len(cfg["cv_kind"])
     extra = []
     for name in names:
         c = byname[name]
-        if c.kind == "combine":
-            extra += [a for a in c.parameters["args"] if a not in names and a not in extra]
+        if c.kind in DERIVED_KINDS:  # every CV it depends on, transitively (nested combine, design_cvgraph.md S6)
+            extra += [a for a in combine_closure(name, byname) if a not in names and a not in extra]
     order = names + extra
     index = {n: base + i for i, n in enumerate(order)}
+    combs, msd_seen = [], {}
     for name in order:
         c = byname[name]
         _pad_grp(cfg, len(cfg["cv_kind"]))
-        if c.kind == "combine":
-            _combine_entries(cfg, c, index, byname)
+        if share and c.kind in MSD_KINDS:
+            p = c.parameters
+            key = (tuple(c.atoms), bool(use_pbc and c.pbc), p["type"], p["squared"], p["reference"], p["align"],
+                   p["displace"])
+            if key in msd_seen:
+                c = byname[name] = CVSpec(name, "combine", (), True, {"args": [msd_seen[key]], "coefficients": [1.0],
+                                                                     "offsets": [0.0], "powers": [1.0]})
+            else:
+                msd_seen[key] = name
+        if c.kind in DERIVED_KINDS:  # combine / trig: a kind-11 CV whose rows follow (trig = one cos / sin row)
+            combs.append(c)
+            _combine_cv(cfg)
             continue
         if c.kind in PAIR_KINDS:
             _pair_entries(cfg, c, use_pbc)
@@ -452,27 +508,47 @@ def _cv_entries(cfg: dict, names, byname, use_pbc: bool, masses=None, hyd_list: 
             _pad_grp(cfg, len(cfg["cv_kind"]) - 1)
             cfg["cv_grp"] += slots_g + [-1] * (4 - len(slots_g))
         cfg["cv_pbc"].append(pbc)
+    # combine rows in topological order (stable: declaration order within a depth, so non-nested configurations get
+    # the same rows in the same order as before 2026-11-20)
+    depth = combine_depth([byname[n] for n in order])
+    for c in sorted(combs, key=lambda c: depth[c.name]):
+        _combine_rows(cfg, c, index[c.name], index, byname)
 
 
 def geom_bias_config(cvs, biases, param_names, use_pbc: bool, masses=None, hyd_list: bool = False,
-                     st_list: bool = False) -> dict:
+                     st_list: bool = False, share: bool = False) -> dict:
     """The setModuleConfig object of ost_geom_bias for the static biases (flat lists, see the .cu header)."""
     byname = {c.name: c for c in cvs}
+    used = static_cvs(biases)
+    cfg = {k: [] for k in ("cv_kind", "cv_atoms", "cv_pbc", "term_cv", "term_kind", "term_exp", "term_eps",
+                           "term_offset", "term_period", "term_kappa", "term_at")}
+    _cv_entries(cfg, used, byname, use_pbc, masses, hyd_list, st_list, share)
+    finish_config(cfg)
+    term_entries(cfg, biases, byname, {n: i for i, n in enumerate(used)}, param_names)
+    return cfg
+
+
+def static_cvs(biases) -> list:
+    """The CVs the static biases use, first-use order."""
     used = []
     for b in biases:
         for cv in b.cvs:
             if cv not in used:
                 used.append(cv)
-    cfg = {k: [] for k in ("cv_kind", "cv_atoms", "cv_pbc", "term_cv", "term_kind", "term_exp", "term_eps",
-                           "term_offset", "term_period", "term_kappa", "term_at")}
-    _cv_entries(cfg, used, byname, use_pbc, masses, hyd_list, st_list)
-    finish_config(cfg)
+    return used
+
+
+def term_entries(cfg: dict, biases, byname, index: dict, param_names) -> None:
+    """Append the term_* rows of the static biases: index = {CV name: module CV index}; kappa / at are indices into
+    param_names (= the order of the MOLINKForce's addGlobalParameter calls)."""
+    for k in ("term_cv", "term_kind", "term_exp", "term_eps", "term_offset", "term_period", "term_kappa", "term_at"):
+        cfg.setdefault(k, [])
     for b in biases:
         if b.kind not in TERM_KINDS:
             raise ValueError(f"force_backend molink: bias {b.name} of kind {b.kind!r} is not a static bias")
         p = b.parameters
         for i, cv in enumerate(b.cvs):
-            cfg["term_cv"].append(used.index(cv))
+            cfg["term_cv"].append(index[cv])
             cfg["term_kind"].append(TERM_KINDS[b.kind])
             cfg["term_exp"].append(float(p["exp"][i]) if b.kind != "harmonic" else 2.0)
             cfg["term_eps"].append(float(p["eps"][i]) if b.kind != "harmonic" else 1.0)
@@ -480,26 +556,31 @@ def geom_bias_config(cvs, biases, param_names, use_pbc: bool, masses=None, hyd_l
             cfg["term_period"].append(float(byname[cv].period))
             cfg["term_kappa"].append(param_names.index(b.global_name("kappa", cv)))
             cfg["term_at"].append(param_names.index(b.global_name("at", cv)))
-    return cfg
 
 
 class PathAMolink(PathABias):
     """PathABias with the static biases on a MOLINKForce (module ost_geom_bias). Attributes as PathABias; `force` is
-    the MOLINKForce, `module_config` its configuration, `backend` = "molink"."""
+    the MOLINKForce, `module_config` its configuration, `backend` = "molink".
+
+    merge=True (CVGraph S1, docs/design_cvgraph.md, user CG1 / CG3 2026-11-20): no MOLINKForce of its own; the path B
+    table bias's module (PathBMolink / PathBPBMolink with static=this) carries the static terms and global parameters,
+    so every CV is evaluated once per step in one Force. `merged` is then True (recorded in the run identity)."""
 
     backend = "molink"
 
     def __init__(self, cvs, biases, system: mm.System, topology=None, *, force_group: int | None = None,
                  readout_device: str | None = None, hydration_neighbor_list: bool = False,
-                 steinhardt_neighbor_list: bool = False, **ignored):
+                 steinhardt_neighbor_list: bool = False, merge: bool = False, pair_share: bool = False, **ignored):
         super().__init__(cvs, biases, system, topology, cuda_graphs=False, readout_device=readout_device,
                          add_to_system=False)
         self.module = self.force = self.force_index = None
         self.module_config = None
-        if not self.biases:
+        self.merged = bool(merge and self.biases)
+        if not self.biases or self.merged:
             return
         self.module_config = geom_bias_config(self.cvs, self.biases, self.param_names, self.use_pbc, self.masses,
-                                              hydration_neighbor_list, steinhardt_neighbor_list)
+                                              hydration_neighbor_list, steinhardt_neighbor_list, pair_share)
+        set_pair_share(self.module_config, pair_share)
         lists = self.module_config.pop("_hyd_lists", [])
         f = molinkforce().MOLINKForce("abi.module")
         f.setModuleLibrary(module_library("ost_geom_bias"))
@@ -573,6 +654,35 @@ def _table_array(coeffs) -> np.ndarray:
     return np.ascontiguousarray(coeffs, dtype=np.float64)
 
 
+def set_pair_share(cfg: dict, on: bool) -> None:
+    """CVGraph S2 (docs/design_cvgraph.md; module 0.8.8): pair terms with the same atoms, PBC flag and switch are
+    evaluated once (same numbers as without sharing). Only sent when the module has pair CVs and sharing is on, so
+    other configurations are byte-for-byte the 0.8.7 ones."""
+    if on and cfg.get("pair_i"):
+        cfg["pair_share"] = [1]
+
+
+def _table_module_cvs(cfg: dict, table_cvs, pa, byname, hyd_list: bool, st_list: bool, share: bool = False) -> None:
+    """CV entries of a path B table module: the table's CVs first (module indices 0..n-1, the table axes / families),
+    then - if pa.merged (CVGraph S1) - the static biases' CVs not already there and their term_* rows, so the static
+    terms and the table share one module and every CV is evaluated once."""
+    names = list(table_cvs)
+    if getattr(pa, "merged", False):
+        names += [n for n in static_cvs(pa.biases) if n not in names]
+    _cv_entries(cfg, names, byname, pa.use_pbc, pa.masses, hyd_list, st_list, share)
+    finish_config(cfg)
+    if getattr(pa, "merged", False):
+        term_entries(cfg, pa.biases, byname, {n: i for i, n in enumerate(names)}, pa.param_names)
+
+
+def _merged_globals(f, pa) -> None:
+    """The static biases' global parameters on the merged module, same names and order as PathAMolink's own Force
+    would have (term_kappa / term_at index this order); Context.setParameter reaches them unchanged."""
+    if getattr(pa, "merged", False):
+        for g in pa.param_names:
+            f.addGlobalParameter(g, pa.initial_parameters[g])
+
+
 class PathBMolink(PathBMetaD):
     """Path B single-table bias (metad / opes_metad / opes_explore / ves / opes_expanded) on a MOLINKForce: attributes,
     checks (periodic grids [-pi, pi], no mixed periodicity, VES bases), clamp limits (incl. the 8-ulp pull, interval),
@@ -583,7 +693,8 @@ class PathBMolink(PathBMetaD):
     backend = "molink"
 
     def __init__(self, pa: PathABias, spec, system: mm.System, *, force_group: int | None = None,
-                 hydration_neighbor_list: bool = False, steinhardt_neighbor_list: bool = False, **ignored):
+                 hydration_neighbor_list: bool = False, steinhardt_neighbor_list: bool = False,
+                 pair_share: bool = False, **ignored):
         if spec.kind == "pbmetad":
             raise ValueError(f"{spec.name}: pbmetad uses PathBPBMolink (N one-dimensional families), not PathBMolink")
         # Sidecar method, VES stop rule and basis checks, periodicity checks, grid, table name: PathBMetaD's own code
@@ -592,8 +703,8 @@ class PathBMolink(PathBMetaD):
         lo_hi = [(float(p["grid_min"][i]), float(p["grid_max"][i])) if self.periodic[i] else self._clamp_limits(i)
                  for i in range(len(self.cv_names))]
         cfg = {k: [] for k in ("cv_kind", "cv_atoms", "cv_pbc")}
-        _cv_entries(cfg, self.cv_names, byname, pa.use_pbc, pa.masses, hydration_neighbor_list, steinhardt_neighbor_list)
-        finish_config(cfg)
+        _table_module_cvs(cfg, self.cv_names, pa, byname, hydration_neighbor_list, steinhardt_neighbor_list, pair_share)
+        set_pair_share(cfg, pair_share)
         lists = cfg.pop("_hyd_lists", [])
         cfg.update({"table_cv": list(range(len(self.cv_names))), "table_n": [int(n) for n in self.grid_shape],
                     "table_min": [float(p["grid_min"][i]) for i in range(len(self.cv_names))],
@@ -608,6 +719,7 @@ class PathBMolink(PathBMetaD):
         self.table_index = f.addTable("bias", [len(coeffs)])
         f.setTableValues(self.table_index, _table_array(coeffs))
         _attach_lists(f, lists)
+        _merged_globals(f, pa)
         if force_group is not None:
             f.setForceGroup(force_group)
         self.cvforce = self.force = f
@@ -641,12 +753,13 @@ class PathBPBMolink(PathBPBMetaD):
     backend = "molink"
 
     def __init__(self, pa: PathABias, spec, system: mm.System, *, force_group: int | None = None,
-                 hydration_neighbor_list: bool = False, steinhardt_neighbor_list: bool = False, **ignored):
+                 hydration_neighbor_list: bool = False, steinhardt_neighbor_list: bool = False,
+                 pair_share: bool = False, **ignored):
         byname = self._init_pb_spec(pa, spec)
         n = len(self.cv_names)
         cfg = {k: [] for k in ("cv_kind", "cv_atoms", "cv_pbc")}
-        _cv_entries(cfg, self.cv_names, byname, pa.use_pbc, pa.masses, hydration_neighbor_list, steinhardt_neighbor_list)
-        finish_config(cfg)
+        _table_module_cvs(cfg, self.cv_names, pa, byname, hydration_neighbor_list, steinhardt_neighbor_list, pair_share)
+        set_pair_share(cfg, pair_share)
         lists = cfg.pop("_hyd_lists", [])
         lo_hi = [self._limits(i) if self.periodic[i] else self._clamp_limits(i) for i in range(n)]
         cfg.update({"pb_cv": list(range(n)), "pb_n": [int(k) for k in self.sizes],
@@ -661,6 +774,7 @@ class PathBPBMolink(PathBPBMetaD):
         self.table_index = f.addTable("bias", [int(sum(len(c) for c in self._coeffs))])
         f.setTableValues(self.table_index, _table_array(np.concatenate(self._coeffs)))
         _attach_lists(f, lists)
+        _merged_globals(f, pa)
         if force_group is not None:
             f.setForceGroup(force_group)
         self.cvforce = self.force = f

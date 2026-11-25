@@ -5,6 +5,15 @@ Conventions (fixed, tested):
   * distance -> nm; angle in [0, pi] rad (vertex = middle point, PLUMED ANGLE with 3 atoms);
     torsion in (-pi, pi] rad, periodic, PLUMED TORSION sign convention;
     combine -> sum_i c_i * diff(x_i, p_i)^n_i (PLUMED COMBINE; diff wraps periodic arguments), non-periodic output.
+    trig -> c * f(n * diff(x, x0)), f = cos | sin (periodic embedding of one CV, docs/design_ptp1b_base.md §1, B1;
+    PLUMED CUSTOM FUNC=c*cos(n*(x-x0)) PERIODIC=NO); non-periodic output; with a periodic argument n must be an
+    integer (otherwise the value jumps at the wrap).
+    cvpath -> path CV in the space of other CVs (docs/design_ptp1b_base.md §2, B2; PLUMED FUNCPATHGENERAL):
+    D_i = sum_j (c_j * diff(x_j, f_ij))^2 over frames i = 1..K (diff wraps periodic arguments; c_j squared as PLUMED),
+    s = sum_i i e^{-lambda D_i} / sum_i e^{-lambda D_i}, z = -(1/lambda) ln sum_i e^{-lambda D_i} (evaluated with
+    D_min subtracted, contract §1.2); component s or z; non-periodic output.
+    combine, trig and cvpath are the DERIVED_KINDS: CVs of other CVs, no atoms; they nest (topological order,
+    cv/selection.py) and share one evaluation layer per depth.
   * a point is one atom or a group; a group is its mass-weighted center (PLUMED COM) or, with
     parameters["center"] == "geometric", its geometric center (PLUMED CENTER).
   * pbc=True (PLUMED default): minimum image for vectors between points, and group atoms are made whole before
@@ -25,9 +34,11 @@ RMSD_KINDS = ("rmsd", "pathmsd")
 SS_KINDS = ("alpharmsd", "antibetarmsd")
 STEINHARDT_KINDS = ("q4", "q6", "local_q4", "local_q6")
 LOCAL_Q_KINDS = ("local_q4", "local_q6")
-KINDS = (tuple(GEOMETRIC_KINDS) + PAIR_KINDS + RMSD_KINDS + SS_KINDS + ("gyrate", "position", "hydration", "combine")
-         + STEINHARDT_KINDS)
-DEFAULT_UNITS = {"distance": "nm", "angle": "rad", "torsion": "rad", "combine": "",
+DERIVED_KINDS = ("combine", "trig", "cvpath")
+TRIG_FUNCTIONS = ("cos", "sin")
+KINDS = (tuple(GEOMETRIC_KINDS) + PAIR_KINDS + RMSD_KINDS + SS_KINDS + ("gyrate", "position", "hydration")
+         + DERIVED_KINDS + STEINHARDT_KINDS)
+DEFAULT_UNITS = {"distance": "nm", "angle": "rad", "torsion": "rad", "combine": "", "trig": "", "cvpath": "",
                  "coordination": "", "contacts": "", "rmsd": "nm", "pathmsd": "",
                  "gyrate": "nm", "position": "nm", "alpharmsd": "", "antibetarmsd": "", "hydration": "",
                  "q4": "", "q6": "", "local_q4": "", "local_q6": ""}
@@ -52,7 +63,8 @@ class CVSpec:
     atoms: geometric kinds -> one entry per point: an int, a selection string (om_sampling.cv.selection), or a list of
         those (a group). A torsion may also be given as a single shortcut string "phi:<res>" / "psi:<res>".
     parameters: geometric -> optional "center" ("mass" | "geometric");
-        combine -> "args" (names of geometric CVs), "coefficients", "offsets" (PLUMED PARAMETERS), "powers".
+        combine -> "args" (names of CVs of the configuration; a combine may use combines since 2026-11-20, no
+                   cycles, docs/design_cvgraph.md S6), "coefficients", "offsets" (PLUMED PARAMETERS), "powers".
         coordination -> atoms=(group A, group B), unique unordered non-self pairs of the Cartesian product;
         contacts -> atoms=((a,b),...), explicit unique unordered pairs, optional per-pair "weights".
         Both pair kinds take "r0" (nm), "nn" (even integer, default 6), and optionally both "cutoff_start"/"cutoff".
@@ -124,6 +136,46 @@ class CVSpec:
             if not (len(p["coefficients"]) == len(p["offsets"]) == len(p["powers"]) == n):
                 raise ValueError(f"CV {self.name}: args/coefficients/offsets/powers lengths differ")
             unknown = set(p) - {"args", "coefficients", "offsets", "powers"}
+        elif self.kind == "trig":
+            if self.atoms:
+                raise ValueError(f"CV {self.name}: trig takes no atoms")
+            args = p.get("args")
+            if not args or len(args) != 1:
+                raise ValueError(f"CV {self.name}: trig needs exactly one argument, parameters['args'] = [cv]")
+            p["args"] = tuple(args)
+            if p.get("function") not in TRIG_FUNCTIONS:
+                raise ValueError(f"CV {self.name}: trig function must be one of {TRIG_FUNCTIONS}")
+            for k, d in (("coefficient", 1.0), ("offset", 0.0), ("multiplier", 1.0)):
+                p[k] = float(p.get(k, d))
+                if not math.isfinite(p[k]):
+                    raise ValueError(f"CV {self.name}: trig {k} must be finite")
+            unknown = set(p) - {"args", "function", "coefficient", "offset", "multiplier"}
+        elif self.kind == "cvpath":
+            if self.atoms:
+                raise ValueError(f"CV {self.name}: cvpath takes no atoms")
+            args = p.get("args")
+            if not args:
+                raise ValueError(f"CV {self.name}: cvpath needs parameters['args'] (the path's CVs)")
+            m = len(args)
+            p["args"] = tuple(args)
+            frames = p.get("frames")
+            if not frames or len(frames) < 2 or any(len(f) != m for f in frames):
+                raise ValueError(f"CV {self.name}: cvpath needs >= 2 frames, each with one value per argument ({m})")
+            p["frames"] = tuple(tuple(float(v) for v in f) for f in frames)
+            p["coefficients"] = tuple(float(v) for v in p.get("coefficients", [1.0] * m))
+            if len(p["coefficients"]) != m:
+                raise ValueError(f"CV {self.name}: cvpath coefficients need one entry per argument ({m})")
+            lam = float(p.get("lambda", float("nan")))
+            if not (math.isfinite(lam) and lam > 0):
+                raise ValueError(f"CV {self.name}: cvpath lambda must be finite > 0")
+            p["lambda"] = lam
+            if p.get("component", "s") not in ("s", "z"):
+                raise ValueError(f"CV {self.name}: cvpath component must be 's' or 'z'")
+            p["component"] = p.get("component", "s")
+            if not all(math.isfinite(v) for f in p["frames"] for v in f) or \
+                    not all(math.isfinite(v) for v in p["coefficients"]):
+                raise ValueError(f"CV {self.name}: cvpath frames and coefficients must be finite")
+            unknown = set(p) - {"args", "frames", "coefficients", "lambda", "component"}
         elif self.kind in PAIR_KINDS:
             self._init_pairs()
             return
@@ -374,7 +426,7 @@ class CVSpec:
 
     @property
     def resolved(self) -> bool:
-        if self.kind == "combine":
+        if self.kind in DERIVED_KINDS:
             return True
         if self.kind in SS_KINDS:
             return "segments" in self.parameters
@@ -386,7 +438,7 @@ class CVSpec:
         def thaw(x):
             return [thaw(v) for v in x] if isinstance(x, tuple) else x
         d = {"name": self.name, "kind": self.kind}
-        if self.kind != "combine":
+        if self.kind not in DERIVED_KINDS:
             d["atoms"] = thaw(self.atoms)
             d["pbc"] = self.pbc
         d.update({k: thaw(v) for k, v in self.parameters.items()})
