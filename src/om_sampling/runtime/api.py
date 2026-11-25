@@ -16,6 +16,11 @@ MOLINK modules take those CVs' pairs from molink's neighbor lists - same numbers
 run.json but not part of the run identity; needs molink's np- build; docs/design_api_neighbor_list.md, user N1 = (a)),
 force_backend (torch | molink, default torch; molink = the MOLINK leg, docs/design_molink_leg.md: static biases, metad /
 opes_metad / opes_explore / ves / opes_expanded tables, pbmetad (module 0.8.7) and eabf (M1, M2a, M2b), CVs of the module's kinds; needs OM_ES_MOLINK_BUILD; recorded in run.json and, when molink, in the identity's platform section);
+molink_async (default false; MOLINK only, refused with force_backend torch): every MOLINKForce of the job runs
+gather on the Context's stream and module / scatter on a side stream overlapping OpenMM's bonded / nonbonded / PME,
+joined in post-computation (molink/docs/MOLINK_ASYNC_EXECUTION_DESIGN.md); forces and trajectories bit for bit those of
+the synchronous run (molink 180 checks, openmm-ES tests/molink/test_molink_async.py), so it is recorded in run.json but
+not part of the run identity; needs molink's async build (async-20261124T204854 or later);
 unknown keys fail closed. run.trajectory {every_steps, atoms, file} (2026-11-02): DCD frames of the boundary readout,
 see SegmentRunner (not part of the run identity; a resume cuts the file back to the checkpoint). Explicit from_config arguments override the run: block. `system:` (a registered loader, T3) and
 `sidecar:` (method / update_stride / walkers / max_lag_checkpoints, exactly as validated; walkers also via the
@@ -39,7 +44,7 @@ the recorded formula; it replaces the hardcoded 7919 + k / 104729 + k of the pre
 {tolerance, max_steps} (or true) minimizes a fresh start only; a resume never minimizes (unchanged).
 
 System loading (T3): system=/topology=/positions=/box= objects for any code that builds a System, or the config
-`system: {loader: <name>, ...}` over the registry below (amber, ala2, analytic — register more with
+`system: {loader: <name>, ...}` over the registry below (amber, ala2, analytic, openmm_xml — register more with
 register_loader), or `system_loader: "module:function"` for user code (called as fn(config) -> {system, topology,
 positions, box}). No force-field building in this package.
 
@@ -65,13 +70,32 @@ import time
 import numpy as np
 
 from .. import __version__
-from ..spec.bias import EABF_KINDS, TABLE_KINDS
+from ..spec.bias import EABF_KINDS, STATIC_KINDS, TABLE_KINDS
 from ..spec.config import Config, config_from_dict, dump_config, load_config
 
 RUN_KEYS = ("platform", "precision", "cuda_graphs", "mode", "segment_steps", "checkpoint_every", "steps",
             "temperature_K", "friction_per_ps", "timestep_ps", "seed", "minimize", "trajectory", "force_backend",
-            "async_checkpoint", "hydration_neighbor_list", "steinhardt_neighbor_list")
-NEIGHBOR_KEYS = ("hydration_neighbor_list", "steinhardt_neighbor_list")   # docs/design_api_neighbor_list.md (molink only)
+            "async_checkpoint", "hydration_neighbor_list", "steinhardt_neighbor_list", "cv_sharing", "molink_async")
+NEIGHBOR_KEYS = ("hydration_neighbor_list", "steinhardt_neighbor_list")
+
+
+def _set_molink_async(pa, metad) -> int:
+    """run.molink_async: switch on molink's async execution on every MOLINKForce of the job (path A, path B, composite
+    components), before the Context is created. Returns how many; refuses if the molink build lacks the option."""
+    hosts = [pa] + (list(getattr(metad, "components", None) or [metad]) if metad is not None else [])
+    forces = []
+    for h in hosts:
+        f = getattr(h, "force", None)
+        if f is not None and all(f is not g for g in forces):
+            forces.append(f)
+    if not forces:
+        raise RuntimeError("run.molink_async: this job has no MOLINKForce")
+    for f in forces:
+        if not hasattr(f, "setAsyncExecution"):
+            raise RuntimeError("run.molink_async needs molink's async build (MOLINKForce.setAsyncExecution; "
+                               "OM_ES_MOLINK_BUILD=.../async-20261124T204854/cuda or later)")
+        f.setAsyncExecution(True)
+    return len(forces)   # docs/design_api_neighbor_list.md (molink only)
 FORCE_BACKENDS = ("torch", "molink")   # docs/design_molink_leg.md K1 (as proposed); molink needs OM_ES_MOLINK_BUILD
 MINIMIZE_DEFAULTS = {"tolerance": 10.0, "max_steps": 200}   # the values the ala2 examples always used
 SEED_VELOCITY_OFFSET = 1_000_000                            # T4: velocity seed = seed + offset + walker id
@@ -129,6 +153,23 @@ def _load_ala2(params: dict, config: Config) -> dict:
     d = ala2_data_dir(params.get("data_dir"))
     return _load_amber({"prmtop": os.path.join(d, "alanine-dipeptide.prmtop"),
                         "crd": os.path.join(d, "alanine-dipeptide.crd")}, config)
+
+
+@register_loader("openmm_xml")
+def _load_openmm_xml(params: dict, config: Config) -> dict:
+    """{loader: openmm_xml, system: PATH (XmlSerializer System), pdb: PATH (topology, positions, box)}: a System built
+    elsewhere and serialized (e.g. experiments/2026-11-22_ptp1b_system/build_system.py). The force field is whatever the
+    builder used; nothing is rebuilt here."""
+    import openmm as mm
+    import openmm.app as app
+    with open(params["system"]) as fh:
+        system = mm.XmlSerializer.deserialize(fh.read())
+    pdb = app.PDBFile(params["pdb"])
+    if pdb.topology.getNumAtoms() != system.getNumParticles():
+        raise ValueError(f"openmm_xml loader: {params['pdb']} has {pdb.topology.getNumAtoms()} atoms, "
+                         f"{params['system']} {system.getNumParticles()} particles")
+    return {"system": system, "topology": pdb.topology, "positions": pdb.positions,
+            "box": pdb.topology.getPeriodicBoxVectors()}
 
 
 @register_loader("analytic")
@@ -236,9 +277,11 @@ class Job:
         if walkers > 1 and walker_id is None and not sidecar_setup(cfg):
             raise ValueError(f"{walkers} walkers: the config has no system:/system_loader:, so the walker processes "
                              "could not build a System (T1/T3)")
-        if walkers > 1 and sidecar.get("method", "schedule") != "metad":
-            raise ValueError(f"sidecar.walkers {walkers}: in this package only sidecar method 'metad' runs several "
-                             f"walkers together (multiple-walker MetaD, D2); got {sidecar.get('method', 'schedule')!r}")
+        if walkers > 1 and sidecar.get("method", "schedule") not in ("metad", "opes", "composite"):
+            raise ValueError(f"sidecar.walkers {walkers}: in this package only sidecar methods 'metad', 'opes' and "
+                             f"'composite' run several walkers together (D2; OPES: docs/design_multibias.md §3; "
+                             f"composite of metad / opes: §3a); "
+                             f"got {sidecar.get('method', 'schedule')!r}")
         if walker_id is not None and walkers > 1:   # walker process: its outdir is <outdir>/w<k> (as the launcher's)
             outdir = os.path.join(os.fspath(outdir), f"w{walker_id}")
         run_id_default = os.path.basename(os.path.normpath(outdir)) or "job"  # the launcher's top outdir, pre-redirect
@@ -255,11 +298,19 @@ class Job:
                     "seed": int(opt("seed", seed, 20261025)), "minimize": _minimize_opts(run.get("minimize")),
                     "trajectory": run.get("trajectory"), "force_backend": run.get("force_backend", "torch"),
                     "async_checkpoint": None if run.get("async_checkpoint") is None else bool(run["async_checkpoint"])}
+        cs = run.get("cv_sharing")                  # CVGraph (docs/design_cvgraph.md CG3 / CG5): None = default
+        if cs is not None and not isinstance(cs, bool):
+            raise ValueError("run.cv_sharing must be true or false")
+        run_opts["cv_sharing"] = cs
         for k in NEIGHBOR_KEYS:                     # docs/design_api_neighbor_list.md N-a / N-b
             v = run.get(k, False)
             if not isinstance(v, bool):
                 raise ValueError(f"run.{k} must be true or false")
             run_opts[k] = v
+        ma = run.get("molink_async", False)         # molink's MOLINKForce async execution (2026-11-24, user "做")
+        if not isinstance(ma, bool):
+            raise ValueError("run.molink_async must be true or false")
+        run_opts["molink_async"] = ma
         missing = [k for k in ("segment_steps", "temperature_K", "friction_per_ps", "timestep_ps")
                    if run_opts[k] is None]
         if missing:
@@ -270,6 +321,8 @@ class Job:
         if on and run_opts["force_backend"] != "molink":
             raise ValueError(f"run.{on[0]}: neighbor lists exist only on the MOLINK leg (force_backend: molink); "
                              "the TorchForce leg evaluates every pair (docs/design_api_neighbor_list.md N-b)")
+        if run_opts["molink_async"] and run_opts["force_backend"] != "molink":
+            raise ValueError("run.molink_async: async execution is a MOLINKForce option (force_backend: molink)")
         if run_opts["mode"] not in ("strict", "async"):
             raise ValueError(f"run.mode {run_opts['mode']!r}: 'strict' or 'async'")
         if int(run_opts["segment_steps"]) < 1:
@@ -313,11 +366,15 @@ class Job:
     def _check_bias_kinds(cfg: Config) -> None:
         table = [b for b in cfg.biases if b.kind in TABLE_KINDS]
         ext = [b for b in cfg.biases if b.kind in EABF_KINDS]
-        if len(table) + len(ext) > 1:
-            names = [b.name for b in table + ext]
-            raise ValueError(f"at most one table/extended bias per run, and only alone: got {names} — e.g. metad + "
-                             "eabf was never validated together, so this is refused (T1, fail closed)")
         sidecar = dict(cfg.extra.get("sidecar", {}) or {})
+        if sidecar.get("method") == "composite":   # several adaptive biases (docs/design_multibias.md §2)
+            from ..sidecar.methods.composite import component_biases
+            component_biases(cfg)                   # metad / opes_metad only, 1..4
+        elif len(table) + len(ext) > 1:
+            names = [b.name for b in table + ext]
+            raise ValueError(f"at most one table/extended bias per run, and only alone: got {names} — several "
+                             "metad / opes_metad biases run together with sidecar method composite; other "
+                             "combinations were never validated, so they are refused (T1, fail closed)")
         if (table or ext) and not sidecar:
             kind = (table or ext)[0].kind
             method = {"metad": "metad", "opes_metad": "opes", "opes_explore": "opes_explore", "pbmetad": "pbmetad", "ves": "ves",
@@ -338,13 +395,23 @@ class Job:
         if ro["force_backend"] == "molink":
             from .molink_force import PathAMolink
             nl = {k: ro[k] for k in NEIGHBOR_KEYS}           # not part of the run identity (N1 = (a)): same numbers
-            pa = PathAMolink.from_config(self.config, self.system, self.topology, **nl)
+            nl["pair_share"] = ro["cv_sharing"] is not False  # CVGraph S2: same numbers, so not in the identity either
+            merge = self._merge_molink_forces()              # CVGraph S1: static terms in the table's module
+            pa = PathAMolink.from_config(self.config, self.system, self.topology, merge=merge, **nl)
         else:
             pa = PathABias.from_config(self.config, self.system, self.topology, cuda_graphs=graphs)
+        self._cvgraph_record(pa)
         table = [b for b in self.config.biases if b.kind in TABLE_KINDS]
         ext = [b for b in self.config.biases if b.kind in EABF_KINDS]
         metad = None
-        if table or ext:
+        if dict(self.config.extra.get("sidecar", {}) or {}).get("method") == "composite":
+            from .openmm_torchforce import PathBMulti
+            if ro["force_backend"] == "molink":
+                from .molink_force import PathBMolink
+                metad = PathBMulti([PathBMolink(pa, b, self.system, **nl) for b in table])
+            else:
+                metad = PathBMulti([PathBMetaD(pa, b, self.system, cuda_graphs=graphs) for b in table])
+        elif table or ext:
             spec = (table or ext)[0]
             if ro["force_backend"] == "molink":
                 from .molink_force import PathBEABFMolink, PathBMolink, PathBPBMolink
@@ -354,6 +421,8 @@ class Job:
                 from .openmm_torchforce import PathBPBMetaD
                 metad = PathBPBMetaD(pa, spec, self.system, cuda_graphs=graphs) if spec.kind == "pbmetad" else \
                     (PathBMetaD if table else PathBEABF)(pa, spec, self.system, cuda_graphs=graphs)
+        if ro["molink_async"]:
+            _set_molink_async(pa, metad)
         integ = mm.LangevinMiddleIntegrator(ro["temperature_K"] * u.kelvin,
                                             ro["friction_per_ps"] / u.picosecond,
                                             ro["timestep_ps"] * u.picoseconds)
@@ -400,6 +469,43 @@ class Job:
         return {"base": s, **(one(self.walker_id) if self.walkers <= 1 else
                               {"walkers": {str(k): one(k) for k in range(self.walkers)}})}
 
+    def _merge_molink_forces(self) -> bool:
+        """CVGraph S1 (docs/design_cvgraph.md, user CG1 / CG3 / CG5 2026-11-20): on the MOLINK leg, put the static
+        biases' terms into the path B table bias's module (one MOLINKForce, every CV once per step). Applies only when
+        both exist and the table is not eabf. A fresh run merges unless run.cv_sharing is false; a resume follows its
+        identity.json (merged runs record platform.molink_merged_force; runs from before 2026-11-20 have no such key
+        and keep their two modules), so old runs resume unchanged. An explicit run.cv_sharing that contradicts the
+        identity is refused by the identity check (CG3: one trajectory must not mix the two force layouts)."""
+        static = [b for b in self.config.biases if b.kind in STATIC_KINDS]
+        table = [b for b in self.config.biases if b.kind in TABLE_KINDS]
+        if not static or not table:
+            return False
+        if dict(self.config.extra.get("sidecar", {}) or {}).get("method") == "composite":
+            return False   # K table modules would each take the static terms; composite keeps PathAMolink's own Force
+        if self.run_opts["cv_sharing"] is not None:
+            return bool(self.run_opts["cv_sharing"])
+        ident = os.path.join(self.outdir, "identity.json")
+        if os.path.exists(os.path.join(self.outdir, "state.json")) and os.path.exists(ident):
+            return bool(json.load(open(ident)).get("platform", {}).get("molink_merged_force", False))
+        return True
+
+    def _cvgraph_record(self, pa) -> None:
+        """Compact CVGraph plan of this job (docs/design_cvgraph.md §2.3) for run.json: what each leg computes per step
+        as requested and with sharing, and what this run actually uses (merged force, shared pair evaluations)."""
+        from ..cvgraph import plan
+        p = plan(pa.cvs, self.config.biases, pa.use_pbc)
+        m = p["molink"]
+        self._cvgraph = {
+            "used": {"force_backend": self.run_opts["force_backend"],
+                     "molink_merged_force": bool(getattr(pa, "merged", False)),
+                     "pair_share": self.run_opts["force_backend"] == "molink" and self.run_opts["cv_sharing"] is not False},
+            "molink_requested": {"modules": len(m["modules"]), "cv_evaluations_per_step": m["cv_evaluations_per_step"],
+                                 "pair_terms_per_step": m["pair_terms_per_step"],
+                                 "msd_entries_per_step": m["msd_entries_per_step"]},
+            "molink_shared": p["molink_shared"],
+            "torchforce_cv_evaluations_per_step": p["torchforce"]["cv_evaluations_per_step"],
+            "unique": p["unique"]}
+
     def _record_run_json(self, event: str, steps: int) -> None:
         rec = {"event": event, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "steps": steps,
                "versions": _library_versions(),
@@ -412,8 +518,11 @@ class Job:
                        "minimize": self.run_opts["minimize"], "force_backend": self.run_opts["force_backend"],
                        "hydration_neighbor_list": self.run_opts["hydration_neighbor_list"],
                        "steinhardt_neighbor_list": self.run_opts["steinhardt_neighbor_list"],
+                       "cv_sharing": self.run_opts["cv_sharing"],
+                       "molink_async": self.run_opts["molink_async"],
                        "async_checkpoint": (True if self.run_opts["async_checkpoint"] is None
-                                            else self.run_opts["async_checkpoint"])}}
+                                            else self.run_opts["async_checkpoint"])},
+               "cvgraph": getattr(self, "_cvgraph", None)}
         p = os.path.join(self.outdir, "run.json")
         data = json.load(open(p)) if os.path.exists(p) else {"records": []}
         data["records"].append(rec)
@@ -440,7 +549,11 @@ class Job:
             return 0
         ctx, pa, metad, runner = self._wired()
         self._record_run_json("resume" if os.path.exists(state) else "start", steps)
-        spec = metad.spec if metad is not None else None
+        spec = getattr(metad, "spec", None) if metad is not None else None
+        if metad is not None and spec is None:   # composite
+            self.log(f"composite {metad.name}: " + "; ".join(
+                f"{c.spec.kind} {c.name} on {list(c.spec.cvs)} pace {c.spec.parameters['pace']}" for c in metad.components)
+                + f", mode {self.run_opts['mode']}, -> {self.outdir}")
         if spec is not None:
             self.log(f"{spec.kind} {spec.name} on {list(spec.cvs)}: pace {spec.parameters['pace']}, "
                      f"mode {self.run_opts['mode']}, -> {self.outdir}"

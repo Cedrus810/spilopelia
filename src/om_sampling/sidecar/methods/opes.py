@@ -24,7 +24,8 @@ What is ported (OPESmetad.cpp, line numbers of the 2.10.1 source):
 Scalar sums run in PLUMED's order with math.exp (libm), so the history matches PLUMED up to rounding (the replay test,
 tests/opes, compares against `plumed driver`). The grid values (the MD table) are evaluated vectorised with numpy.
 
-Not supported (decision P1/P2): SIGMA=ADAPTIVE, NLIST, EXCLUDED_REGION, EXTRA_BIAS, CALC_WORK, EXPLORE, several walkers
+Not supported (decision P1/P2): SIGMA=ADAPTIVE, NLIST, EXCLUDED_REGION, EXTRA_BIAS, CALC_WORK, EXPLORE. Several
+walkers: on_round (WALKERS_MPI semantics, docs/design_multibias.md §3)
 (no on_round). A CV value outside the grid stops the run (CVOutsideGridError), as for MetaD: the MD table cannot
 represent it (contract §5, N1).
 """
@@ -34,6 +35,7 @@ import math
 
 import numpy as np
 
+from ._logs import HillsLog
 from .metad import KB_PLUMED, CVOutsideGridError, PlumedGrid
 
 TABLE_CHUNK = 1 << 22   # grid nodes x kernels evaluated per numpy block (memory bound, ~100 MB of float64 temporaries)
@@ -66,8 +68,9 @@ def opes_constants(p: dict) -> dict:
             "cutoff2": cutoff * cutoff, "val_at_cutoff": math.exp(-0.5 * (cutoff * cutoff)), "threshold2": threshold2}
 
 
-class OPESMethod:
-    """Sidecar method "opes": one bias of kind "opes_metad", one walker (P2).
+class OPESMethod(HillsLog):
+    """Sidecar method "opes": one bias of kind "opes_metad"; several walkers share it through on_round (PLUMED
+    WALKERS_MPI, docs/design_multibias.md §3; the single-walker decision P2 of 2026-10-19 was lifted by 1120-08).
 
     Deposition at every update sample that is not the initial one (PACE = segment_steps * update_stride, as MetaD).
     Target at an update boundary b: {bias name: V at the grid nodes} including the kernel of b; the MD commits it at
@@ -78,8 +81,6 @@ class OPESMethod:
         bs = [b for b in config.biases if b.kind == "opes_metad"]
         if len(bs) != 1:
             raise ValueError(f"method opes needs exactly one bias of kind 'opes_metad', got {[b.name for b in bs]}")
-        if int((options or {}).get("walkers", 1)) > 1:
-            raise ValueError("method opes: one walker only (decision P2, 2026-10-19)")
         self.bias = b = bs[0]
         p = b.parameters
         period = {c.name: c.period for c in config.cvs}
@@ -265,20 +266,44 @@ class OPESMethod:
 
     # ------------------------------------------------------------------------------------------ method interface
     def on_sample(self, sample: dict) -> None:
-        if not sample["update"] or sample["initial"]:
+        """One walker (or async multi-walker: each walker's kernel as its sample arrives)."""
+        self.on_round([sample], rescale=False)
+
+    def on_round(self, samples, rescale: bool = False) -> None:
+        """One deposition round (PLUMED OPES_METAD with WALKERS_MPI, OPESmetad.cpp:1007-1235; docs/design_multibias.md
+        §3): every walker's log-weight is its V(s_w) under the bias before the round; sum_weights / sum_weights2 grow
+        by the sum over walkers and counter by the number of walkers, so neff and the rescaled sigma are common; the
+        kernels are added in the order given (walker order) with compression, and Zed is updated once after the round.
+        One sample = the single-walker update (same operations in the same order). rescale is MetaD's height round
+        trip; OPES has none (the flag is accepted for the MultiWorker interface)."""
+        dep = [s for s in samples if s["update"] and not s["initial"]]
+        if not dep:
             return
-        x = [self.grid.bring_back(k, float(sample["cv"][i])) for k, i in enumerate(self.idx)]
-        self.grid.cell(x)  # outside the grid: the MD table cannot hold this region (contract §5, N1)
-        self._deposit(int(sample["step"]), float(sample["sim_time_ps"]), x, int(sample.get("walker_id", 0)))
+        recs = []
+        for s in dep:
+            x = [self.grid.bring_back(k, float(s["cv"][i])) for k, i in enumerate(self.idx)]
+            self.grid.cell(x)  # outside the grid: the MD table cannot hold this region (contract §5, N1)
+            recs.append((int(s["step"]), float(s["sim_time_ps"]), x, int(s.get("walker_id", 0))))
+        if len(recs) == 1:
+            self._deposit(*recs[0])   # subclasses (opes_explore) override the single deposition
+        else:
+            self._deposit_round(recs)
 
     def _deposit(self, step: int, time_ps: float, center, walker: int = 0) -> None:
-        bias, _ = self.bias_and_derivatives(center)          # calculate() of this step, before the update
+        self._deposit_round([(step, time_ps, center, walker)])
+
+    def _deposit_round(self, recs) -> None:
+        # calculate() of this step on every walker, all before the update
+        biases = [self.bias_and_derivatives(center)[0] for _, _, center, _ in recs]
         old_kdenorm, old_nker = self.kdenorm, len(self.kernels)
         self.delta, self._margins = [], []
-        log_weight = bias / self.kbt
-        height = math.exp(log_weight)
-        sum_heights, sum_heights2 = height, height * height
-        self.counter += 1
+        log_weights = [bias / self.kbt for bias in biases]
+        heights = [math.exp(lw) for lw in log_weights]
+        sum_heights, sum_heights2 = heights[0], heights[0] * heights[0]
+        for h in heights[1:]:   # multi_sim_comm.Sum
+            sum_heights += h
+            sum_heights2 += h * h
+        self.counter += len(recs)
         self.sum_weights += sum_heights
         self.sum_weights2 += sum_heights2
         neff = math.pow(1 + self.sum_weights, 2) / (1 + self.sum_weights2)
@@ -289,9 +314,13 @@ class OPESMethod:
             sigma = [s * s_rescaling for s in sigma]
             if self.sigma_min is not None:
                 sigma = [max(s, m) for s, m in zip(sigma, self.sigma_min)]
-        for i in range(self.d):
-            height *= (self.sigma0[i] / sigma[i])
-        merges = self._add_kernel(height, center, sigma)
+        for w in range(len(recs)):
+            for i in range(self.d):
+                heights[w] *= (self.sigma0[i] / sigma[i])
+        merges, nkers = [], []
+        for (_, _, center, _), height in zip(recs, heights):
+            merges += self._add_kernel(height, center, sigma)
+            nkers.append(len(self.kernels))
         if not self.no_zed:
             ks, ds = len(self.kernels), len(self.delta)
             if ks * ks < (3 * ks * ds + 2 * ds * ds * 1 + 100):  # few_kernels (NumParallel_ = 1)
@@ -312,12 +341,15 @@ class OPESMethod:
                         delta_sum_uprob -= sign * self._kernel(ddk, dk[1])
                 sum_uprob = self.zed * old_kdenorm * old_nker + delta_sum_uprob
             self.zed = sum_uprob / self.kdenorm / len(self.kernels)
-        self.last = {"step": step, "bias": bias, "rct": self.kbt * math.log(self.sum_weights / self.counter),
+        step = recs[0][0]
+        self.last = {"step": step, "bias": biases[0] if len(biases) == 1 else biases,
+                     "rct": self.kbt * math.log(self.sum_weights / self.counter),
                      "zed": self.zed, "neff": neff, "nker": len(self.kernels), "merges": merges,
                      "decision_margin": min(self._margins, default=None)}
-        self.new_hills.append({"step": step, "time_ps": time_ps, "center": list(center), "sigma": sigma,
-                               "height": height, "logweight": log_weight, "walker": walker, "nker": len(self.kernels),
-                               "zed": self.zed})
+        for (st, time_ps, center, walker), height, lw, nk in zip(recs, heights, log_weights, nkers):
+            self.new_hills.append({"step": st, "time_ps": time_ps, "center": list(center), "sigma": sigma,
+                                   "height": height, "logweight": lw, "walker": walker, "nker": nk,
+                                   "zed": self.zed})
         self.delta = []
 
     def grid_values(self) -> np.ndarray:

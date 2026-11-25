@@ -22,10 +22,13 @@ def setup(ala2, cfg, k, positions=True):
     import openmm as mm
     import openmm.unit as u
     from ala2_case import context
-    from om_sampling.runtime.openmm_torchforce import PathABias, PathBMetaD
+    from om_sampling.runtime.openmm_torchforce import PathABias, PathBMetaD, PathBMulti
     system = ala2.make_system()
     pa = PathABias.from_config(cfg, system, ala2.topology)
-    mt = PathBMetaD(pa, cfg.biases[0], system)
+    if dict(cfg.extra.get("sidecar", {}) or {}).get("method") == "composite":   # docs/design_multibias.md §3a
+        mt = PathBMulti([PathBMetaD(pa, b, system) for b in cfg.biases])
+    else:
+        mt = PathBMetaD(pa, cfg.biases[0], system)
     ctx = context(system, "mixed", deterministic=True, seed=20261015 + k)
     ctx.setPeriodicBoxVectors(*[mm.Vec3(*r) for r in ala2.box])
     if positions:
@@ -49,6 +52,9 @@ def main():
     import ala2_case
     from om_sampling.runtime.openmm_torchforce import SegmentRunner, SidecarRunner
     if a.crash_before_checkpoint is not None:
+        # R2: SidecarRunner._checkpoint's super() chain is molink.runtime.segment.SegmentRunner (openmm-ES's SegmentRunner
+        # is a sibling subclass, not on that chain), so the injection patches the molink base class
+        from molink.runtime.segment import SegmentRunner
         base = SegmentRunner._checkpoint
 
         def patched(self, step):

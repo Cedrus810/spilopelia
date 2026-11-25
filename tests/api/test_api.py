@@ -253,6 +253,36 @@ def test_multiwalker_via_system_loader(tmp_path, monkeypatch):
         assert rec["seeds"]["walkers"][str(k)]["velocity"] == SEED + 1_000_000 + k
 
 
+
+def test_multiwalker_composite_via_system_loader(tmp_path, monkeypatch):
+    # several walkers on sidecar method composite (docs/design_multibias.md §3a): OPES + MetaD components on the
+    # analytic distance CV, through the api launcher (TorchForce leg, Reference); both components deposit for both
+    # walkers at their own paces (the method-level evidence: tests/opes/test_composite_multiwalker_runner.py)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(
+        [os.path.abspath(os.path.join(HERE, "..", "..", "src")), HERE, os.environ.get("PYTHONPATH", "")]))
+    raw = {"system_loader": "walker_case:make_system",
+           "cvs": [{"name": "d", "kind": "distance", "atoms": [0, 1], "pbc": False}],
+           "biases": [{"name": "o", "kind": "opes_metad", "cvs": ["d"], "sigma": [0.05], "barrier": 10.0, "pace": 10,
+                       "temperature": 300.0, "grid_min": [0.0], "grid_max": [1.2], "grid_bin": [60]},
+                      {"name": "m", "kind": "metad", "cvs": ["d"], "sigma": 0.05, "height": 1.0, "pace": 20,
+                       "grid_min": 0.0, "grid_max": 1.2, "grid_bin": 60}],
+           "sidecar": {"method": "composite", "update_stride": 1, "walkers": 2},
+           "run": {"steps": 40, "segment_steps": 10, "checkpoint_every": 1, "platform": "Reference",
+                   "temperature_K": 300.0, "friction_per_ps": 10.0, "timestep_ps": 0.001, "seed": SEED}}
+    d = tmp_path / "mwc"
+    from om_sampling.runtime.api import Job
+    rc = Job.from_config(_cfg(raw), outdir=str(d)).run()
+    assert rc == 0
+    hills = {b: [json.loads(l) for l in open(os.path.join(str(d), "sidecar", f"hills_{b}.jsonl"))] for b in ("o", "m")}
+    print(f"\n  api composite, 2 walkers: o kernels at {[(h['step'], h['walker']) for h in hills['o']]}, "
+          f"m hills at {[(h['step'], h['walker']) for h in hills['m']]}")
+    assert [(h["step"], h["walker"]) for h in hills["o"]] == [(s, k) for s in (10, 20, 30, 40) for k in (0, 1)]
+    assert [(h["step"], h["walker"]) for h in hills["m"]] == [(s, k) for s in (20, 40) for k in (0, 1)]
+    for k in (0, 1):
+        wd = os.path.join(str(d), f"w{k}")
+        assert _step(wd) == 40
+        assert sorted(json.load(open(os.path.join(wd, "identity.json")))["biases"]) == ["m", "o"]
+
 def test_ala2_loader_smoke(tmp_path):
     raw = {"system": {"loader": "ala2"},
            "cvs": [{"name": "phi", "kind": "torsion", "atoms": "phi:1"}],
@@ -319,7 +349,7 @@ def test_wiring_fail_closed(tmp_path):
                         positions=POS, outdir=str(tmp_path / "x4"))
     with pytest.raises(ValueError, match="system:/system_loader"):
         Job.from_config(_cfg(_raw()), system=sys3, positions=POS, outdir=str(tmp_path / "x5"), walkers=2)
-    with pytest.raises(ValueError, match="only sidecar method 'metad' runs several walkers"):
+    with pytest.raises(ValueError, match="only sidecar methods 'metad' and 'opes' run"):
         Job.from_config(_cfg({**_raw(), "system_loader": "walker_case:make_system",
                               "sidecar": {"method": "schedule", "walkers": 2}}), outdir=str(tmp_path / "x5b"))
     with pytest.raises(ValueError, match="unknown system loader"):
