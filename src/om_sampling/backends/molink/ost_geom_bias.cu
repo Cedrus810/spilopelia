@@ -112,7 +112,7 @@
  *   the force on it (-dE/dP) to scratch; groupForceKernel: one warp per atom of any group, lanes over its (group,
  *   weight) entries in group order, fixed shuffle tree, w~ F_g added to the atom's force. At most kMaxGroups groups.
  *   cv_kind 11 = COMBINE (contract §1): s = sum_r c_r wrap(s_arg(r) - o_r)^n_r, wrap into [-P/2, P/2) if the argument's
- *   period P > 0; non-periodic; arguments are any CV of the module except kind 11 (no nesting, as cv.selection). Keys:
+ *   period P > 0; non-periodic; arguments are any CV of the module (kind 11 too since 0.8.8, see below). Keys:
  *   comb_cv, comb_arg, comb_coef, comb_off, comb_pow, comb_period (one per row). geomBiasKernel evaluates kind 11 after
  *   all other CVs, and before the forces adds dE/ds_comb c n wrap(.)^(n-1) to dE/ds_arg (rows in order).
  *
@@ -228,6 +228,97 @@
  * single table: periodic wrap / non-periodic clamp with zero table force outside), B = min_q V_q (in family order),
  * E = sum_q exp((B - V_q)/kT), V = B - kT log(E/N), dE/ds_q = exp((B - V_q)/kT)/E * dV_q/ds_q (PLUMED PBMetaD.cpp
  * :1228-1252, the bmin-shifted sum of PathBPBMetaD's CustomCVForce). N <= kMaxCV (PM2).
+ *
+ * 0.8.8 (docs/design_cvgraph.md, user decisions CG1-CG5 2026-11-20 "可以"): nested COMBINE (S6, contract §1 relaxed by
+ * CG2): comb_arg may index a kind-11 CV, provided each combine's rows are contiguous and an inner combine's rows all come
+ * before the rows that read it (create checks both; self reference refused). The forward pass is unchanged (rows in
+ * order accumulate into s, which is 0 for kind 11); the chain rule runs layer by layer, outermost first (layer = depth:
+ * 0 if no argument is a combine). A configuration without nesting is one layer: same rows, same order, same numbers as 0.8.7.
+ * Also 0.8.8 (S2): optional pair_share = [1]: pair terms (padding included) with the same (i, j), PBC flag and switch
+ * (r0, nn, cutoff) form one unique pair; pairSharedKernel (one thread per unique pair) evaluates v, f and df/dr2 once,
+ * pairValueKernel reads them and does the 0.3.0 per-term arithmetic (w f, w df/dr2 2 v), so values, gradients and forces
+ * are the same numbers as without sharing; pairForceKernel is unchanged. Absent / [0]: 0.8.7 behaviour.
+ *
+ * 0.8.9 (2026-11-22; user 2026-11-20 "可以" to the profile, then "做起来"): Steinhardt list mode (st_list 1) takes its q~
+ * pairs from a per-centre CSR built every step from the neighbor list (stCsrCount / Scan / Fill / Sort kernels) instead
+ * of the 0.8.3 centre x neighbour bit mask, whose ceil(n_b / 32) words per centre were scanned by stCentreKernel and
+ * stForceKernel (n_a n_b / 32 dependent loads; the ncu of q6 over the 7023 water O of DHFR on the RTX 5090 showed the
+ * kernels latency-bound, experiments/2026-11-20_cvgraph/profile_neighbor/RESULTS.md). Rows are sorted ascending and
+ * deduplicated (one warp per centre, rank sort in shared memory), and pairs well beyond the cutoff are dropped while the
+ * CSR is built (float test at the prefilter radius + kStPreMargin, so nothing the kernels' prefilter accepts is lost); the
+ * kept rows are the old mask's set bits that can contribute, in the old order: same pairs, same sums, same numbers as 0.8.8, and
+ * list == all pairs still. The q~ mask words and their kStMaskWords limit are gone; LOCAL_Q pairs keep their 0.8.5 mask.
+ *
+ * 0.8.10 (2026-11-22, user "做stForceKernel试试"): with the CSR a centre has ~10 candidate pairs, so one centre per warp
+ * left most lanes idle in the FP64-bound pair work. stPairGradT fuses stYlmT's loop and accumulates T in it (no yr / yi /
+ * qr / qi arrays: stForceKernel 164-166 -> 124-128 registers on sm_75..120; alone no faster), stForceKernel takes
+ * kStFPW centres per warp (ring entries (centre, partner); the centre's force by per-pair fixed-point atomics instead of
+ * a warp sum of the same integers) and kStCPW = kStFPW = 2 (RTX 5090 nsys, complex DHFR workload: stForceKernel 170 ->
+ * 96 us, stCentreKernel 69 -> 44 us; 4 and 8 per warp within a few us). Integer force sums and unchanged left-to-right
+ * q~ sums: bit for bit 0.8.8 / 0.8.9 (experiments/2026-11-22_q6_csr/RESULTS.md).
+ *
+ * 0.8.11 (2026-11-22, user "hydration和 pathmsd看看？" / "q6 之后处理先处理这个"): pathKernel runs one warp per path CV
+ * (exp and coefficients on the lanes, sums still sequential in frame order on lane 0: same numbers; RTX 5090 12.6 ->
+ * 3.1 us). A hydration split into per-solvent-atom warps was tried and dropped (user H1: ~4 us for nw x nl x 3 doubles of
+ * scratch; experiments/2026-11-22_hyd_path/RESULTS.md). Also 0.8.11: jacobi4 / rotation_q are force-inlined with fully unrolled pair / index loops and a rank-based stable
+ * sort, and msdKernel stores its partial sums with compile-time indices: msdKernel / ssRmsdKernel no longer use local
+ * memory (stack 368 / 256 -> 0 bytes, sm_120). Same operations in the same order (RMSD / PATHMSD / gyrate / secondary).
+ *
+ * 0.8.12 (2026-11-22, user J1 "做"): the optimal-rotation quaternion of RMSD / PATHMSD frames without the w' != w rotation
+ * term and of the secondary-structure OPTIMAL segments by QCP (qcp_q0), jacobi4 only as the fallback for a near-degenerate
+ * lowest eigenpair and for the rotation term (which needs every eigenpair). Not bit for bit 0.8.11: R comes from another
+ * eigensolver (eigenvector within 1.6e-13 of eigh's in the CPU check, see qcp_q0); values / forces checked against 0.8.11,
+ * TorchForce and PLUMED (experiments/2026-11-22_hyd_path/RESULTS.md).
+ *
+ * 0.8.13 (2026-11-22, user "继续搞啊"): geomBiasKernel uses powi_fast for COMBINE / wall exponents 0, 1, 2 (bit for bit
+ * for 0 and 1; x * x for 2 may differ from pow by an ulp); the Steinhardt CSR count pass stages the kept entries and the
+ * fill pass reads only those (same CSR, same numbers). experiments/2026-11-22_geombias/RESULTS.md.
+ * 0.8.14 (2026-11-22, PTP1B base code B1, docs/design_ptp1b_base.md §1; user "好了继续"): optional key comb_func (one
+ *   int per COMBINE row; absent = all 0): 0 = the power row c wrap(.)^n as before, 1 = c cos(n wrap(.)), 2 =
+ *   c sin(n wrap(.)) with comb_pow holding the multiplier n (kind trig of openmm-ES = a kind-11 CV with one such row).
+ *   Configs without comb_func take the same code path as 0.8.13 (bit for bit).
+ *   comb_func 3 = CVPATH row (B2, docs/design_ptp1b_base.md §2; PLUMED FUNCPATHGENERAL): one row per path CV (a kind-11
+ *   CV), comb_pow = the path index q, comb_arg = its first argument; path q is given by cp_lambda, cp_comp (0 s, 1 z),
+ *   cp_nargs (m <= 8), cp_nframes (K = 2..64), and concatenated cp_args (module CV indices), cp_coef (c_j), cp_period
+ *   (per argument) and cp_frames (K x m, frame-major). D_i = sum_j (c_j wrap(s_arg_j - f_ij))^2, w_i =
+ *   exp(-lambda (D_i - D_min)), s = sum_i (i + 1) w_i / sum w, z = D_min - ln(sum w) / lambda; at most 8 paths per
+ *   module. The frames live in device memory (uploaded once); thread 0 of geomBiasKernel evaluates the path and its
+ *   gradient with respect to the m arguments, which the COMBINE chain rule passes on in its layer.
+ * 0.8.15 (2026-11-22, user "可以"; experiments/2026-11-22_geombias_split: the single-thread geomBiasKernel spent 5.5 us
+ *   per torsion, 1.7 us per trig row and 33 us per CV-space path on the 5090, 140 us at PTP1B C5): geomBiasKernel runs
+ *   one block of kGeomThreads (64) threads: atoms, CV geometry, the row functions of each COMBINE layer, CVPATH frames
+ *   (one warp per path, lanes over frames) and the force accumulation per atom are spread over threads; every sum
+ *   and chain-rule accumulation keeps the 0.8.14 order on one thread, so results are bit for bit those of 0.8.14.
+ * 0.8.16 (2026-11-23 candidate, experiments/2026-11-23_c2_torsion_perf; user "你可以做加速线路"): of geomBiasKernel's
+ *   cycles at PTP1B C2's 20 torsion / trig CVs (2080 Ti) 36% were thread 0 evaluating every energy term (FP64 wrap,
+ *   floor, division) and chain-rule product serially, 22% the per-atom force loop scanning all CV slots. Now each
+ *   term's and each chain row's arithmetic runs on its own thread (factors kept as the fused multiply-add operands of
+ *   the 0.8.15 expressions) and thread 0 only accumulates them in the 0.8.15 order; each atom loops over its own (CV,
+ *   slot) list built at create (fa_off / fa_ca, CV then slot ascending, the 0.8.15 order). Target: bit for bit 0.8.15.
+ * 0.8.17 (2026-11-24 candidate, experiments/2026-11-24_layer_streams; user "是的 走 c3-5    开始处理"): every kernel of
+ *   the module ran in order on the Context's stream, on the critical path (5090 PTP1B C5, 0.8.15: ~119 us of the
+ *   282 us step). The independent value chains now run concurrently: msdKernel, the hydration chain and the
+ *   Steinhardt chain each on a module-owned stream forked from the Context's stream by an event and joined back
+ *   (pairReduce / path wait for msd + hydration, geomBias for Steinhardt); pair / ss kernels stay on the Context's
+ *   stream. Kernels unchanged and they write disjoint buffers, so results are bit for bit those of 0.8.16.
+ *   hydKernel (the longest branch at C5): a float prefilter at r_off + 1e-3 nm (as Steinhardt's, 0.8.3) skips the
+ *   FP64 q of far pairs (q = 1, dq = 0 exactly there); a tile whose q are all 1 skips the shuffle product (exactly 1);
+ *   pass 2 skips tiles without a lane in the switching window (their terms are +-0). Same numbers as 0.8.16.
+ *   pairForce: rows with one entry (e.g. every solvent atom of a hydration CV) get one thread instead of a warp and its
+ *   FP64 shuffle tree of zeros (pairForceRow1Kernel); the other rows as before. Same numbers.
+ *   msdKernel (then the longest branch at C5; entries of 6 / 54 atoms on 256 threads): block_reduce skips the levels
+ *   h >= n (they add +0.0 to partials that are never -0.0) and does h < 32 by warp shuffles (same operands, same
+ *   order); the whole-chaining scan only updates the n - base used slots and skips offsets >= n - base. Same numbers.
+ *   block_reduce takes the value count at compile time so the independent shuffle / add chains interleave. Same numbers.
+ * 0.8.18 (2026-11-24 candidate; user "可以 把需求丢给对面"): the branch streams are created at the device's greatest
+ *   stream priority (MOLINK async execution overlaps the module with OpenMM's nonbonded / PME; on the 5090 PTP1B C5
+ *   timeline the overlapped branch kernels were stretched 2-4x and the MOLINK chain became the critical path).
+ *   Scheduling only: same results. The force buffer clear moved from before the fork to right after it (still before
+ *   geomBiasKernel, its first writer): it no longer delays the branches. * 0.8.19 (2026-11-24 candidate; user "1e-15  本质是 精度下线啊" after Claude asked about rounding-level changes in
+ *   geomBiasKernel, the C5 critical path under MOLINK async execution): first the changes that keep every result bit
+ *   for bit: CVPATH wraps each (frame, argument) difference once, lanes over the pairs, and reuses it in the gradient
+ *   pass; dE/ds from the energy terms on one thread per CV (term order) with the energy sum on another warp; the
+ *   combine forward sums and the backward chain rule on one thread per receiving CV (row order).
  */
 #include "molink/abi.h"
 
@@ -241,8 +332,10 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -254,6 +347,10 @@ const int kMaxUnique = 256;
 const long kFormat = 1;
 
 const int kMaxSprings = 8;
+const int kMaxCvPaths = 8;            // 0.8.14: CV-space paths per module
+const int kMaxCvPathArgs = 8;
+const int kMaxCvPathFrames = 64;
+const int kGeomThreads = 64;          // 0.8.15: threads of geomBiasKernel (one block; = kMaxCV)
 const int kMaxGroups = 128;           // group points per module (0.6.0)
 
 struct GeomParams {                   // passed by value (CUDA >= 12.1 allows 32 KB of kernel parameters on sm_70+)
@@ -280,10 +377,23 @@ struct GeomParams {                   // passed by value (CUDA >= 12.1 allows 32
     double* grp_f;                    // device, 3 per group: -dE/dP
     int comb_cv[kMaxTerms], comb_arg[kMaxTerms];
     double comb_coef[kMaxTerms], comb_off[kMaxTerms], comb_pow[kMaxTerms], comb_period[kMaxTerms];
+    int comb_layer[kMaxTerms], n_comb_layers;   // 0.8.8: nested COMBINE, layer = depth of the row's combine
+    int comb_func[kMaxTerms], any_comb_func;     // 0.8.14: 0 power, 1 cos, 2 sin (trig rows), 3 CVPATH; any = some != 0
+    int n_cp;                                    // 0.8.14: CV-space paths (comb_func 3), see the header
+    int cp_m[kMaxCvPaths], cp_k[kMaxCvPaths], cp_f0[kMaxCvPaths], cp_comp[kMaxCvPaths];
+    int cp_arg[kMaxCvPaths][kMaxCvPathArgs];
+    double cp_lambda[kMaxCvPaths], cp_c2[kMaxCvPaths][kMaxCvPathArgs], cp_period[kMaxCvPaths][kMaxCvPathArgs];
+    const double* cp_frames;                     // device, sum K x m (bound per enqueue)
     // 0.8.7: PBMetaD families (one 1D table each, packed in `table`), exclusive with table_dim > 0
     int n_pb;
     int pb_cv[kMaxCV], pb_n[kMaxCV], pb_periodic[kMaxCV], pb_off[kMaxCV];
     double pb_min[kMaxCV], pb_max[kMaxCV], pb_lo[kMaxCV], pb_hi[kMaxCV], pb_kbt;
+    // 0.8.16: per point k (atoms 0 .. n_unique - 1, then group points) its (CV, slot) entries c * 4 + a, CV then slot
+    // ascending: entries fa_ca[fa_off[k] .. fa_off[k + 1])
+    short fa_off[kMaxUnique + kMaxGroups + 1];
+    unsigned char fa_ca[kMaxCV * 4];
+    int n_tors;                       // 0.8.16: torsion CVs (kind 2), in CV order, for the gradient tasks
+    unsigned char tors_cv[kMaxCV];
 };
 static_assert(sizeof(GeomParams) <= 32764, "GeomParams is a kernel parameter: at most 32764 bytes (CUDA >= 12.1)");
 
@@ -306,12 +416,23 @@ const int kMaxSSPairs = 435;          // 30 atoms: at most 30 * 29 / 2 drmsd pai
 
 struct PairParams {                   // passed by value to the pair / secondary-structure kernels
     int n_pairs, n_rows, n_pcv, use_box;   // n_pcv: all sum CVs (kind 7 pair sums and kind 8 secondary structure)
+    // 0.8.8 (CVGraph S2, pair_share): terms with the same atoms, PBC flag and switch share one evaluation
+    int pair_share, n_pu;
+    const int* pair_u;                // device, n_pairs: the unique pair of each term
+    const int* pu_i;                  // device, n_pu
+    const int* pu_j;
+    const int* pu_cv;                 // device, n_pu: a CV whose switch parameters the unique pair uses
+    double* pu_f;                     // device scratch, n_pu: switch value f(r2)
+    double* pu_g;                     // device scratch, 4 per unique pair: df/dr2, then the (imaged) vector x_j - x_i
     int n_seg, seg_part0, seg_slot0;  // segments; their partials start at pair_val[seg_part0], gradients at slot seg_slot0
     const int* pair_i;                // device, n_pairs (i < j)
     const int* pair_j;
     const int* pair_cv;               // module CV index
     const double* pair_w;
     const int* row_atom;              // device, n_rows: atoms that appear in a pair, ascending
+    const int* row1;                  // 0.8.17: device, n_row1: rows with exactly one entry (thread per row)
+    const int* rowM;                  // 0.8.17: device, n_rowM: the other rows (warp per row)
+    int n_row1, n_rowM;
     const int* row_start;             // device, n_rows + 1
     const int* ent_pair;              // device: gradient slot of each row entry (pair p, or seg_slot0 + 30 seg + k)
     const int* ent_sign;              // +1: the row atom is the pair's j (or a segment atom), -1: the pair's i
@@ -376,7 +497,15 @@ struct PairParams {                   // passed by value to the pair / secondary
     long long st_mbase[kMaxCV];       // first mask word of the CV
     int st_mapoff[kMaxCV];            // offset of the CV's maps in st_map
     const int* st_map;                // device: per list-mode CV, n_atoms centre-local indices then n_atoms neighbour rows (-1)
-    unsigned* st_mask;                // device scratch: per centre of a list-mode CV, st_W words
+    unsigned* st_mask;                // device scratch: LOCAL masks only since 0.8.9 (st_lW words per centre)
+    // 0.8.9: the q~ pairs of a list-mode CV as a per-centre list (CSR), built from the neighbor list every step
+    int* st_coff;                     // device scratch, st_ctot + 1: counts at [ci + 1], then inclusive scan = offsets
+    int* st_ccur;                     // device scratch, st_ctot: fill cursors
+    int* st_clen;                     // device scratch, st_ctot: rows per centre after sort + dedupe
+    int* st_cnt;                      // 0.8.13: device scratch, 1: entries staged by the count pass
+    int2* st_stage;                   // 0.8.13: device scratch, st_crow_cap: (centre, row) staged by the count pass
+    int* st_crow;                     // device scratch: global neighbour rows, ascending per centre
+    long long st_crow_cap;            // entries that fit in st_crow (2 x the neighbor-pair capacity)
     float st_pre2[kMaxCV];            // float prefilter: (cutoff + kStPreMargin)^2
     // 0.8.4: local_q4 / local_q6 (docs/design_steinhardt.md §6, user decision S2 = (c)): per Steinhardt CV
     int st_local[kMaxCV];             // 1 = LOCAL_Q CV
@@ -402,6 +531,7 @@ struct PairParams {                   // passed by value to the pair / secondary
     int hyd_cv[kMaxCV], hyd_gbase[kMaxCV];
     int hyd_wfirst[kMaxCV + 1], hyd_lfirst[kMaxCV + 1], hyd_bfirst[kMaxCV + 1];
     double hyd_on2[kMaxCV], hyd_iw[kMaxCV];   // r_on^2, 1 / (r_off^2 - r_on^2)
+    float hyd_pre2[kMaxCV];                   // 0.8.17: float prefilter (r_off + kStPreMargin)^2
     double box[9];
     double inv_box[3];                // 1 / box[0], 1 / box[4], 1 / box[8] (0.6.1: hydration's minimum image)
     // 0.7.0: hydration on molink's neighbor list
@@ -414,6 +544,7 @@ struct PairParams {                   // passed by value to the pair / secondary
     const int* nb_counts;             //                    neighbor_counts
     long long nb_capacity;            // pairs that fit in neighbor_pairs
 };
+static_assert(sizeof(PairParams) <= 32764, "PairParams is a kernel parameter: at most 32764 bytes (CUDA >= 12.1)");
 
 __device__ inline void cross3(const double* a, const double* b, double* c) {
     c[0] = a[1] * b[2] - a[2] * b[1];
@@ -440,16 +571,16 @@ __device__ inline void vec(const double x[][3], int a, int b, bool pbc, const do
 
 const int kReduceThreads = 256;
 
-__global__ void pairValueKernel(const float* __restrict__ pos, const PairParams q) {
-    __shared__ double part[kReduceThreads];
-    const int p = blockIdx.x * kReduceThreads + threadIdx.x;   // n_pairs is a multiple of kReduceThreads (padding)
-    const int i = q.pair_i[p], j = q.pair_j[p], c = q.pair_cv[p];
-    double v[3];
+// One pair's switch: v = x_j - x_i (imaged if the CV uses PBC), f = sw(r2) (x taper), dfdr2 = d f / d r2 (0.3.0 code,
+// moved here in 0.8.8 so pairValueKernel and pairSharedKernel run the same arithmetic).
+__device__ inline void pairSwitch(const float* __restrict__ pos, const PairParams& q, int i, int j, int c, double v[3],
+                                  double& f, double& dfdr2) {
     for (int k = 0; k < 3; k++) v[k] = (double) pos[3 * j + k] - (double) pos[3 * i + k];
     if (q.cv_pbc[c]) mic(v, q.box);
     const double r2 = dot3(v, v), r02 = q.cv_r02[c];
     const int m = q.cv_m[c];
-    double f = 0.0, dfdr2 = 0.0;
+    f = 0.0;
+    dfdr2 = 0.0;
     if (!(q.cv_cut[c] && r2 >= q.cv_end2[c])) {
         const double x = r2 / r02;
         double xm1 = 1.0;                                   // x^(m-1), exact integer power
@@ -468,6 +599,31 @@ __global__ void pairValueKernel(const float* __restrict__ pos, const PairParams 
             f = sw * taper;
             dfdr2 = dsw * taper + sw * dtaper;
         }
+    }
+}
+
+// 0.8.8 (CVGraph S2): one thread per unique pair; stores f, df/dr2 and v for the terms that share it.
+__global__ void pairSharedKernel(const float* __restrict__ pos, const PairParams q) {
+    const int u = blockIdx.x * blockDim.x + threadIdx.x;
+    if (u >= q.n_pu) return;
+    double v[3], f, dfdr2;
+    pairSwitch(pos, q, q.pu_i[u], q.pu_j[u], q.pu_cv[u], v, f, dfdr2);
+    q.pu_f[u] = f;
+    q.pu_g[4 * u] = dfdr2;
+    for (int k = 0; k < 3; k++) q.pu_g[4 * u + 1 + k] = v[k];
+}
+
+__global__ void pairValueKernel(const float* __restrict__ pos, const PairParams q) {
+    __shared__ double part[kReduceThreads];
+    const int p = blockIdx.x * kReduceThreads + threadIdx.x;   // n_pairs is a multiple of kReduceThreads (padding)
+    double v[3], f, dfdr2;
+    if (q.pair_share) {                               // 0.8.8: the same numbers, read from the shared evaluation
+        const int u = q.pair_u[p];
+        f = q.pu_f[u];
+        dfdr2 = q.pu_g[4 * u];
+        for (int k = 0; k < 3; k++) v[k] = q.pu_g[4 * u + 1 + k];
+    } else {
+        pairSwitch(pos, q, q.pair_i[p], q.pair_j[p], q.pair_cv[p], v, f, dfdr2);
     }
     const double w = q.pair_w[p];
     for (int k = 0; k < 3; k++) q.pair_grad[3 * p + k] = w * dfdr2 * 2.0 * v[k];   // d(w f) / d x_j
@@ -502,8 +658,9 @@ __device__ inline double ipow(double x, int n) {
     return r;
 }
 
-__device__ void jacobi4(double a[4][4], double w[4], double v[4][4]);
-__device__ void rotation_q(const double* q, double* R, double dR[4][9]);
+__device__ __forceinline__ void jacobi4(double a[4][4], double w[4], double v[4][4]);
+__device__ __forceinline__ bool qcp_q0(const double m[4][4], double q[4]);   // 0.8.12
+__device__ __forceinline__ void rotation_q(const double* q, double* R, double dR[4][9]);
 
 // PLUMED RATIONAL switch of the segment distance D (as in the DRMSD branch of ssKernel): sw and d sw / d q.
 __device__ inline void ssSwitch(const PairParams& q, int c, double D, double& sw, double& dsdq) {
@@ -553,8 +710,11 @@ __device__ void ssRmsdTail(const PairParams& q, int g, int c, int t, const doubl
             m[1][2] = m[2][1] = 2.0 * (-r[1] - r[3]);
             m[1][3] = m[3][1] = 2.0 * (-r[2] - r[6]);
             m[2][3] = m[3][2] = 2.0 * (-r[5] - r[7]);
-            jacobi4(m, wv, V);
-            const double q0[4] = {V[0][0], V[1][0], V[2][0], V[3][0]};
+            double q0[4];
+            if (!qcp_q0(m, q0)) {                     // 0.8.12: QCP, jacobi4 only for a near-degenerate lowest pair
+                jacobi4(m, wv, V);
+                for (int a = 0; a < 4; a++) q0[a] = V[a][0];
+            }
             double Rl[9];
             rotation_q(q0, Rl, nullptr);
             for (int v = 0; v < 9; v++) R[v] = Rl[v];
@@ -712,14 +872,19 @@ const int kJacobiSweeps = 10;         // = backends/torch/rmsd.py JACOBI_SWEEPS 
 // Symmetric 4x4 eigen-decomposition by cyclic Jacobi rotations (Numerical Recipes convention, the rotation of
 // backends/torch/rmsd.py jacobi_eigh4 applied to rows / columns p, q only). Returns eigenvalues ascending in w and the
 // eigenvectors as the columns of v. Deterministic: fixed pair order; data-dependent early stop (no host sync).
-__device__ void jacobi4(double a[4][4], double w[4], double v[4][4]) {
+__device__ __forceinline__ void jacobi4(double a[4][4], double w[4], double v[4][4]) {
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++) v[i][j] = i == j ? 1.0 : 0.0;
-    const int P[6] = {0, 0, 0, 1, 1, 2}, Q[6] = {1, 2, 3, 2, 3, 3};
+    // 0.8.11: the pair loops and the k loops are fully unrolled, so every index is a compile-time constant and a / v stay
+    // in registers (up to 0.8.10 the runtime p / q indices put both in local memory: msdKernel 43 us on the RTX 5090, of
+    // which ~30 us in jacobi4, experiments/2026-11-22_hyd_path). Same operations in the same order: same numbers.
+    constexpr int P[6] = {0, 0, 0, 1, 1, 2}, Q[6] = {1, 2, 3, 2, 3, 3};
     for (int sweep = 0; sweep < kJacobiSweeps; sweep++) {
         double off = 0.0;
+#pragma unroll
         for (int r = 0; r < 6; r++) off += fabs(a[P[r]][Q[r]]);
         if (off == 0.0) break;
+#pragma unroll
         for (int r = 0; r < 6; r++) {
             const int p = P[r], q = Q[r];
             const double apq = a[p][q];
@@ -733,6 +898,7 @@ __device__ void jacobi4(double a[4][4], double w[4], double v[4][4]) {
             const double theta = (aqq - app) / (2.0 * apq);
             const double t = (theta >= 0.0 ? 1.0 : -1.0) / (fabs(theta) + sqrt(theta * theta + 1.0));
             const double c = 1.0 / sqrt(t * t + 1.0), s = t * c;
+#pragma unroll
             for (int k = 0; k < 4; k++) {
                 if (k == p || k == q) continue;
                 const double akp = a[k][p], akq = a[k][q];
@@ -742,6 +908,7 @@ __device__ void jacobi4(double a[4][4], double w[4], double v[4][4]) {
             a[p][p] = c * c * app - 2.0 * c * s * apq + s * s * aqq;
             a[q][q] = s * s * app + 2.0 * c * s * apq + c * c * aqq;
             a[p][q] = a[q][p] = 0.0;
+#pragma unroll
             for (int k = 0; k < 4; k++) {
                 const double vkp = v[k][p], vkq = v[k][q];
                 v[k][p] = c * vkp - s * vkq;
@@ -749,25 +916,128 @@ __device__ void jacobi4(double a[4][4], double w[4], double v[4][4]) {
             }
         }
     }
-    int ord[4] = {0, 1, 2, 3};
-    for (int i = 1; i < 4; i++)                       // insertion sort by eigenvalue (stable)
-        for (int j = i; j > 0 && a[ord[j]][ord[j]] < a[ord[j - 1]][ord[j - 1]]; j--) {
-            const int tmp = ord[j];
-            ord[j] = ord[j - 1];
-            ord[j - 1] = tmp;
-        }
-    double vv[4][4];
+    // ascending by eigenvalue, stable (= the former insertion sort with <): rank of i = #{j: d_j < d_i} +
+    // #{j < i: d_j == d_i}; 0.8.11: ranks and predicated copies with compile-time indices only (the runtime ord[] indices
+    // kept a / v in local memory)
+    double dg[4], vv[4][4];
+    int rank[4];
+#pragma unroll
+    for (int i = 0; i < 4; i++) dg[i] = a[i][i];
+#pragma unroll
     for (int i = 0; i < 4; i++) {
-        w[i] = a[ord[i]][ord[i]];
-        for (int k = 0; k < 4; k++) vv[k][i] = v[k][ord[i]];
+        int rk = 0;
+#pragma unroll
+        for (int j = 0; j < 4; j++) rk += (dg[j] < dg[i]) || (j < i && dg[j] == dg[i]);
+        rank[i] = rk;
     }
+#pragma unroll
     for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            if (rank[j] == i) {
+                w[i] = dg[j];
+#pragma unroll
+                for (int k = 0; k < 4; k++) vv[k][i] = v[k][j];
+            }
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
         for (int k = 0; k < 4; k++) v[k][i] = vv[k][i];
+}
+
+// 0.8.12 (user J1 2026-11-22 "做"): the lowest eigenvector of the 4x4 RMSD key matrix m (q0 for the optimal rotation) by
+// QCP (Theobald 2005): Newton on the characteristic polynomial (Faddeev-LeVerrier coefficients from tr M, tr M^2,
+// tr M^3, det M) from the lower bound -|M|_F, where it converges monotonically to the smallest root, then the largest
+// column of adj(M - lam I) normalised. For a simple eigenvalue adj(M - lam I) = prod_{j != 0}(lam_j - lam) v v^T, so the
+// largest column has |.|^2 >= prod(gaps)^2 / 4; below 1e-4 |M|_F^6 (a near-degenerate lowest pair) it returns false and
+// the caller uses jacobi4. The threshold is measured, not derived (experiments/2026-11-22_hyd_path/check_qcp_cpu*.log,
+// the same algorithm in numpy vs numpy.linalg.eigh): the accepted eigenvector error grows ~1/gap^2; with 1e-4 the
+// accepted cases have |q - v| <= 1.6e-13 (eigh itself 3.3e-14 there) and 99.9 % of random RMSD key matrices are accepted
+// (max error 2.4e-14); 1e-6 accepted lowest gaps down to ~0.003 |M| with errors up to 1e-11. Up to 0.8.11 jacobi4 alone: ~30 us of msdKernel's 43 us on the RTX 5090 (serial FP64 sqrt / division,
+// experiments/2026-11-22_hyd_path). The sign of q is arbitrary (R(q) = R(-q)); m = 0 gives (1, 0, 0, 0) as jacobi4.
+__device__ __forceinline__ double det3(double a, double b, double c, double d, double e, double f, double g, double h,
+                                       double i) {
+    return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+}
+
+__device__ __forceinline__ bool qcp_q0(const double m[4][4], double q[4]) {
+    double p1 = 0.0, p2 = 0.0, p3 = 0.0, M2[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        p1 += m[i][i];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            p2 += m[i][j] * m[j][i];
+            double t = 0.0;
+#pragma unroll
+            for (int k = 0; k < 4; k++) t += m[i][k] * m[k][j];
+            M2[i][j] = t;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int k = 0; k < 4; k++) p3 += M2[i][k] * m[k][i];
+    if (!(p2 > 0.0)) {                                // m = 0: jacobi4 would return the identity order -> (1, 0, 0, 0)
+        q[0] = 1.0;
+        q[1] = q[2] = q[3] = 0.0;
+        return true;
+    }
+    const double det = m[0][0] * det3(m[1][1], m[1][2], m[1][3], m[2][1], m[2][2], m[2][3], m[3][1], m[3][2], m[3][3])
+                     - m[0][1] * det3(m[1][0], m[1][2], m[1][3], m[2][0], m[2][2], m[2][3], m[3][0], m[3][2], m[3][3])
+                     + m[0][2] * det3(m[1][0], m[1][1], m[1][3], m[2][0], m[2][1], m[2][3], m[3][0], m[3][1], m[3][3])
+                     - m[0][3] * det3(m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2], m[3][0], m[3][1], m[3][2]);
+    // P(l) = l^4 + c3 l^3 + c2 l^2 + c1 l + c0
+    const double c3 = -p1, c2 = 0.5 * (p1 * p1 - p2), c1 = -(p1 * p1 * p1 - 3.0 * p1 * p2 + 2.0 * p3) / 6.0, c0 = det;
+    const double fro = sqrt(p2);
+    double lam = -fro - fabs(p1);                     // <= every eigenvalue (|lambda| <= |M|_F)
+    for (int it = 0; it < 100; it++) {
+        const double P = (((lam + c3) * lam + c2) * lam + c1) * lam + c0;
+        const double dP = ((4.0 * lam + 3.0 * c3) * lam + 2.0 * c2) * lam + c1;
+        if (!(dP != 0.0)) break;
+        const double step = P / dP;
+        const double nl = lam - step;
+        if (nl == lam || fabs(step) <= 1e-15 * fro) {
+            lam = nl;
+            break;
+        }
+        lam = nl;
+    }
+    double A[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) A[i][j] = m[i][j] - (i == j ? lam : 0.0);
+    // columns of adj(A) = cofactors; A is symmetric, so column k = row k of the cofactor matrix
+    double best = -1.0, v[4] = {1.0, 0.0, 0.0, 0.0};
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        double col[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const int r0 = k == 0 ? 1 : 0, r1 = k <= 1 ? 2 : 1, r2 = k <= 2 ? 3 : 2;   // rows != k
+            const int c0i = i == 0 ? 1 : 0, c1i = i <= 1 ? 2 : 1, c2i = i <= 2 ? 3 : 2; // cols != i
+            const double dm = det3(A[r0][c0i], A[r0][c1i], A[r0][c2i], A[r1][c0i], A[r1][c1i], A[r1][c2i],
+                                   A[r2][c0i], A[r2][c1i], A[r2][c2i]);
+            col[i] = ((k + i) & 1) ? -dm : dm;
+        }
+        const double n2 = col[0] * col[0] + col[1] * col[1] + col[2] * col[2] + col[3] * col[3];
+        if (n2 > best) {
+            best = n2;
+#pragma unroll
+            for (int i = 0; i < 4; i++) v[i] = col[i];
+        }
+    }
+    if (!(best >= 1e-4 * p2 * p2 * p2)) return false;   // near-degenerate lowest pair (or NaN): use jacobi4
+    const double inv = 1.0 / sqrt(best);
+#pragma unroll
+    for (int i = 0; i < 4; i++) q[i] = v[i] * inv;
+    return true;
 }
 
 // PLUMED's rotation (brings the reference onto the positions) from the quaternion q (rmsd.py rotation_from_q), and its
 // derivatives dR/dq_k (row-major 3x3 each).
-__device__ void rotation_q(const double* q, double* R, double dR[4][9]) {
+__device__ __forceinline__ void rotation_q(const double* q, double* R, double dR[4][9]) {
     const double q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3];
     R[0] = q0 * q0 + q1 * q1 - q2 * q2 - q3 * q3; R[1] = 2.0 * (q0 * q3 + q1 * q2);  R[2] = 2.0 * (-q0 * q2 + q1 * q3);
     R[3] = 2.0 * (-q0 * q3 + q1 * q2); R[4] = q0 * q0 - q1 * q1 + q2 * q2 - q3 * q3;  R[5] = 2.0 * (q0 * q1 + q2 * q3);
@@ -788,12 +1058,38 @@ __device__ void rotation_q(const double* q, double* R, double dR[4][9]) {
 const int kMsdThreads = 256;
 const int kMsdRed = 13;               // reduced quantities per pass (at most): MSD, sum w e (3), sum w e y^T (9)
 
-__device__ inline void block_reduce(double red[][kMsdThreads], int nv, int t) {   // fixed tree, result in red[v][0]
-    for (int h = kMsdThreads / 2; h > 0; h >>= 1) {
-        if (t < h)
-            for (int v = 0; v < nv; v++) red[v][t] += red[v][t + h];
+// Fixed tree, result in red[v][0]. n = the entry's atoms. 0.8.17: every partial starts at +0.0 and is a sum, so it is
+// never -0.0; with h >= n every red[t + h] is still +0.0 (thread t + h had no atom), so that level would add +0.0 to
+// each red[t] and change nothing: skipped. The levels h < 32 run in warp 0 by shuffles: lane t adds lane t + h's value,
+// the same two operands in the same order as red[t] += red[t + h]. Bit for bit the full 256-wide tree. NV is a
+// compile-time count so the NV independent add chains interleave (msdKernel section clocks, 5090: the 9-value
+// rotation reduce of a 6-atom entry took ~6,400 cycles with the values one after another).
+template <int NV>
+__device__ inline void block_reduce(double red[][kMsdThreads], int t, int n) {
+    for (int h = kMsdThreads / 2; h >= 32; h >>= 1) {
+        if (h >= n) continue;                         // uniform over the block
+        if (t < h) {
+#pragma unroll
+            for (int v = 0; v < NV; v++) red[v][t] += red[v][t + h];
+        }
         __syncthreads();
     }
+    if (t < 32) {
+        double x[NV];
+#pragma unroll
+        for (int v = 0; v < NV; v++) x[v] = red[v][t];
+#pragma unroll
+        for (int h = 16; h > 0; h >>= 1) {
+            if (h >= n) continue;                     // uniform: adds +0.0 only (see above)
+#pragma unroll
+            for (int v = 0; v < NV; v++) x[v] += __shfl_down_sync(0xffffffffu, x[v], h);
+        }
+        if (t == 0) {
+#pragma unroll
+            for (int v = 0; v < NV; v++) red[v][0] = x[v];
+        }
+    }
+    __syncthreads();
 }
 
 // One block per MSD entry (kind 9 RMSD / gyrate CV, or a path frame; contract §1.2; see the 0.4.0 / 0.8.0 headers).
@@ -833,12 +1129,18 @@ __global__ void msdKernel(const float* __restrict__ pos, const PairParams q) {
             }
             for (int x = 0; x < 3; x++) red[x][t] = d[x];
             __syncthreads();
-            for (int off = 1; off < kMsdThreads; off <<= 1) {     // Hillis-Steele inclusive scan, fixed order
+            // 0.8.17: only the lim = min(n - base, 256) first slots are used (X; the carry only if another chunk
+            // follows, i.e. lim = 256). Slots t >= lim feed only slots > t, so they are not updated; levels with
+            // off >= lim only add +0.0 to slots t < lim, which can turn -0.0 into +0.0 there, but X = carry + red[t]
+            // with carry +0.0 or a non-zero / +0.0 sum gives the same X either way: skipped. Same X as 0.8.16.
+            const int lim = n - base < kMsdThreads ? n - base : kMsdThreads;
+            for (int off = 1; off < lim; off <<= 1) {     // Hillis-Steele inclusive scan, fixed order
                 double v[3] = {0.0, 0.0, 0.0};
-                if (t >= off)
+                if (t >= off && t < lim)
                     for (int x = 0; x < 3; x++) v[x] = red[x][t - off];
                 __syncthreads();
-                for (int x = 0; x < 3; x++) red[x][t] += v[x];
+                if (t < lim)
+                    for (int x = 0; x < 3; x++) red[x][t] += v[x];
                 __syncthreads();
             }
             if (i < n)
@@ -859,7 +1161,7 @@ __global__ void msdKernel(const float* __restrict__ pos, const PairParams q) {
             for (int x = 0; x < 3; x++) acc[x] += wa[i] * X[3 * i + x];
         for (int x = 0; x < 3; x++) red[x][t] = acc[x];
         __syncthreads();
-        block_reduce(red, 3, t);
+        block_reduce<3>(red, t, n);
         if (t < 3) cen[t] = red[t][0];
         __syncthreads();
     }
@@ -874,7 +1176,7 @@ __global__ void msdKernel(const float* __restrict__ pos, const PairParams q) {
             }
         for (int v = 0; v < 9; v++) red[v][t] = acc[v];
         __syncthreads();
-        block_reduce(red, 9, t);
+        block_reduce<9>(red, t, n);
         if (t == 0) {
             double r[9], m[4][4];
             for (int v = 0; v < 9; v++) r[v] = red[v][0];
@@ -888,8 +1190,12 @@ __global__ void msdKernel(const float* __restrict__ pos, const PairParams q) {
             m[1][2] = m[2][1] = 2.0 * (-r[1] - r[3]);
             m[1][3] = m[3][1] = 2.0 * (-r[2] - r[6]);
             m[2][3] = m[3][2] = 2.0 * (-r[5] - r[7]);
-            jacobi4(m, wv, V);
-            const double q0[4] = {V[0][0], V[1][0], V[2][0], V[3][0]};
+            double q0[4];
+            // 0.8.12: QCP when only q0 is needed; the rotation term (w' != w) needs every eigenpair: jacobi4
+            if (f_rot != 0 || !qcp_q0(m, q0)) {
+                jacobi4(m, wv, V);
+                for (int a = 0; a < 4; a++) q0[a] = V[a][0];
+            }
             double Rl[9];
             rotation_q(q0, Rl, nullptr);
             for (int v = 0; v < 9; v++) R[v] = Rl[v];
@@ -913,9 +1219,12 @@ __global__ void msdKernel(const float* __restrict__ pos, const PairParams q) {
                 for (int a = 0; a < 3; a++)
                     for (int b = 0; b < 3; b++) acc[4 + 3 * a + b] += wd[i] * e[a] * Y[3 * i + b];
         }
-        for (int v = 0; v < nv; v++) red[v][t] = acc[v];
+#pragma unroll
+        for (int v = 0; v < 13; v++)                  // 0.8.11: compile-time indices (acc stays in registers)
+            if (v < nv) red[v][t] = acc[v];
         __syncthreads();
-        block_reduce(red, nv, t);
+        if (rot) block_reduce<13>(red, t, n);
+        else block_reduce<4>(red, t, n);
     }
     if (t == 0) {
         const double msd = red[0][0];
@@ -980,29 +1289,35 @@ __global__ void msdKernel(const float* __restrict__ pos, const PairParams q) {
 // partials), s = sum_k k p_k or z = -(1/lam) ln sum_k e^{-lam (d_k - d_min)} + d_min, p_k = e^{-lam (d_k - d_min)} / sum;
 // writes the value into pair_s and ds/dd_k into path_coef.
 __global__ void pathKernel(const PairParams q) {
-    if (threadIdx.x != 0) return;
+    // 0.8.11: one warp per path CV; the per-frame exp and coefficients run on the lanes, the sums stay sequential in
+    // frame order on lane 0 (0.8.0-0.8.10: thread 0 alone did everything; fmin is exact and order-free, so every number
+    // is the same as before)
+    const int lane = threadIdx.x;
     const int r = blockIdx.x, nf = q.path_nf[r];
     const double* d = q.pair_val + q.fent_part0 + (q.path_e0[r] - q.fent0);
     double* co = q.path_coef + q.path_coff[r];
     const double lam = q.path_lam[r];
     double dmin = d[0];
-    for (int k = 1; k < nf; k++) dmin = fmin(dmin, d[k]);
-    double den = 0.0, num = 0.0;
-    for (int k = 0; k < nf; k++) {
-        const double e = exp(-lam * (d[k] - dmin));
-        co[k] = e;
-        den += e;
-        num += (k + 1) * e;
+    for (int k = lane; k < nf; k += 32) dmin = fmin(dmin, d[k]);
+    for (int h = 16; h > 0; h >>= 1) dmin = fmin(dmin, __shfl_xor_sync(0xffffffffu, dmin, h));
+    for (int k = lane; k < nf; k += 32) co[k] = exp(-lam * (d[k] - dmin));
+    __syncwarp();
+    double den = 0.0, v = 0.0;
+    if (lane == 0) {
+        double num = 0.0;
+        for (int k = 0; k < nf; k++) {
+            const double e = co[k];
+            den += e;
+            num += (k + 1) * e;
+        }
+        v = q.path_z[r] ? -log(den) / lam + dmin : num / den;
+        q.pair_s[q.path_cv[r]] = v;
     }
-    double v;
-    if (q.path_z[r]) {
-        v = -log(den) / lam + dmin;
-        for (int k = 0; k < nf; k++) co[k] = co[k] / den;                       // dz/dd_k = p_k
-    } else {
-        v = num / den;
-        for (int k = 0; k < nf; k++) co[k] = -lam * (co[k] / den) * ((k + 1) - v);   // ds/dd_k = -lam p_k (k - s)
-    }
-    q.pair_s[q.path_cv[r]] = v;
+    den = __shfl_sync(0xffffffffu, den, 0);
+    v = __shfl_sync(0xffffffffu, v, 0);
+    for (int k = lane; k < nf; k += 32)
+        co[k] = q.path_z[r] ? co[k] / den                                     // dz/dd_k = p_k
+                            : -lam * (co[k] / den) * ((k + 1) - v);           // ds/dd_k = -lam p_k (k - s)
 }
 
 // One thread per frame entry j (0.8.0): dE/dd_j = sum over the path CVs r whose block holds j (in order) of
@@ -1111,37 +1426,156 @@ __device__ inline bool stNear(const float* __restrict__ pos, const PairParams& q
     return stNearR(pos, q, k, i, j, q.st_pre2[k]);
 }
 
-// 0.8.3: the 32-bit mask word holding (centre ci, neighbour row r) of CV k, seen from the centre (rows of 32
-// neighbours); all-pairs mode: every bit set. (The transposed neighbour-row mask of 0.8.3 - 0.8.4 went with the
-// per-row force kernel in 0.8.5.)
-__device__ inline unsigned stWordC(const PairParams& q, int k, int ci, int r) {
-    if (q.st_list[k] < 0) return 0xffffffffu;
-    const int rl = r - q.st_nfirst[k];
-    return q.st_mask[q.st_mbase[k] + static_cast<long long>(ci - q.st_cfirst[k]) * q.st_W[k] + (rl >> 5)];
-}
-
 // 0.8.5: the 32-bit LOCAL mask word holding (centre ci, centre cj) of CV k; LOCAL pairs without a list: every bit set.
 __device__ inline unsigned stWordL(const PairParams& q, int k, int ci, int cj) {
     if (q.st_llist[k] < 0) return 0xffffffffu;
     return q.st_mask[q.st_lmbase[k] + static_cast<long long>(ci - q.st_cfirst[k]) * q.st_lW[k] + ((cj - q.st_cfirst[k]) >> 5)];
 }
 
-// 0.8.3: one thread per pair of Steinhardt CV k's neighbor list: both orientations (p centre / q neighbour and q centre /
-// p neighbour) where they exist; atomicOr, so the mask does not depend on the pair order or direction.
-__global__ void stMaskKernel(const PairParams q, int k) {
+// 0.8.9: list mode as a per-centre CSR of neighbour rows (replaces the 0.8.3 centre x neighbour bit mask, whose scan of
+// ceil(n_b / 32) words per centre grew as n_a n_b: 220 words per centre for q6 over the 7023 water O of DHFR, ncu 2026-11-20
+// latency-bound, experiments/2026-11-20_cvgraph/profile_neighbor/RESULTS.md). Per step: stCsrCountKernel (one thread per
+// listed pair, both orientations where they exist, atomicAdd into st_coff[ci + 1]), stCsrScanKernel (inclusive scan),
+// stCsrFillKernel (atomic cursors: arbitrary order), stCsrSortKernel (one thread per centre: insertion sort ascending and
+// duplicates dropped). The rows of a centre are then exactly the set bits of the old mask row in ascending order, so the
+// centre / force kernels gather the same pairs in the same order: values and forces are bit for bit those of 0.8.8, and
+// list == all pairs still holds.
+// 0.8.13: the count pass also stages the kept (centre, row) entries (warp-aggregated atomic append), so the fill pass
+// reads only those instead of the whole neighbor list again (RTX 5090 complex workload: 2 x 21 us -> see
+// experiments/2026-11-22_geombias). The entries and their sorted rows are the 0.8.9 ones: same numbers.
+// Pairs well beyond the cutoff are dropped (the neighbor list holds many: tile / skin granularity); the radius is the
+// kernels' prefilter radius + another kStPreMargin, so every pair either kernel's stNear accepts is kept, in either
+// orientation; whether a kept pair contributes is still decided by the exact double test, as before.
+__global__ void stCsrCountKernel(const float* __restrict__ pos, const PairParams q, int k) {
     const int l = q.st_list[k];
     const long long off = q.nb_counts[2 * l], n = q.nb_counts[2 * l + 1];
+    const float rb = sqrtf(q.st_pre2[k]) + static_cast<float>(kStPreMargin), bpre2 = rb * rb;
     const int* cmap = q.st_map + q.st_mapoff[k];
     const int* nmap = cmap + q.n_atoms;
-    for (long long t = blockIdx.x * (long long) blockDim.x + threadIdx.x; t < n && off + t < q.nb_capacity;
-         t += (long long) blockDim.x * gridDim.x) {
-        const int a = q.nb_pairs[2 * (off + t)], b = q.nb_pairs[2 * (off + t) + 1];
+    const int lane = threadIdx.x & 31;
+    const long long stride = (long long) blockDim.x * gridDim.x;
+    for (long long base = (long long) blockIdx.x * blockDim.x; base < n; base += stride) {   // warp-uniform loop
+        const long long t = base + threadIdx.x;
+        const bool valid = t < n && off + t < q.nb_capacity;
+        int a = 0, b = 0;
+        bool near = false;
+        if (valid) {
+            a = q.nb_pairs[2 * (off + t)];
+            b = q.nb_pairs[2 * (off + t) + 1];
+            near = stNearR(pos, q, k, a, b, bpre2);
+        }
         for (int o = 0; o < 2; o++) {
-            const int c = cmap[o == 0 ? a : b], r = nmap[o == 0 ? b : a];
-            if (c < 0 || r < 0) continue;
-            atomicOr(&q.st_mask[q.st_mbase[k] + static_cast<long long>(c) * q.st_W[k] + (r >> 5)], 1u << (r & 31));
+            int ci = 0, row = 0;
+            bool keep = false;
+            if (near) {
+                const int c = cmap[o == 0 ? a : b], r = nmap[o == 0 ? b : a];
+                keep = c >= 0 && r >= 0;
+                ci = q.st_cfirst[k] + c;
+                row = q.st_nfirst[k] + r;
+            }
+            const unsigned bal = __ballot_sync(0xffffffffu, keep);
+            if (bal == 0u) continue;
+            int b0 = 0;
+            if (lane == 0) b0 = atomicAdd(q.st_cnt, __popc(bal));
+            b0 = __shfl_sync(0xffffffffu, b0, 0);
+            if (keep) {
+                atomicAdd(&q.st_coff[ci + 1], 1);
+                const long long e = static_cast<long long>(b0) + __popc(bal & ((1u << lane) - 1u));
+                if (e < q.st_crow_cap) q.st_stage[e] = make_int2(ci, row);
+            }
         }
     }
+}
+
+__global__ void stCsrFillKernel(const PairParams q) {
+    const long long n = min(static_cast<long long>(*q.st_cnt), q.st_crow_cap);
+    for (long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x; i < n; i += (long long) blockDim.x * gridDim.x) {
+        const int2 it = q.st_stage[i];
+        const long long e = static_cast<long long>(q.st_coff[it.x]) + atomicAdd(&q.st_ccur[it.x], 1);
+        if (e < q.st_crow_cap) q.st_crow[e] = it.y;
+    }
+}
+
+// One block of 1024 threads: inclusive scan of a[0 .. n) in place (thread chunks, then a scan of the chunk sums).
+__global__ void stCsrScanKernel(int* a, int n) {
+    __shared__ int s[1024];
+    const int t = threadIdx.x, per = (n + 1023) / 1024, lo = min(t * per, n), hi = min(lo + per, n);
+    int sum = 0;
+    for (int i = lo; i < hi; i++) sum += a[i];
+    s[t] = sum;
+    __syncthreads();
+    for (int h = 1; h < 1024; h <<= 1) {
+        const int v = t >= h ? s[t - h] : 0;
+        __syncthreads();
+        s[t] += v;
+        __syncthreads();
+    }
+    int run = t > 0 ? s[t - 1] : 0;
+    for (int i = lo; i < hi; i++) {
+        run += a[i];
+        a[i] = run;
+    }
+}
+
+// One warp per centre: its rows into shared memory, each lane places its elements by rank (ties by position, so
+// duplicates get distinct slots), then the duplicates are dropped by an in-order ballot compaction. Lists longer than
+// kCsrCap (not expected after the prefilter) are sorted by lane 0 in global memory: same result, slower.
+const int kCsrWarps = 4;
+const int kCsrCap = 512;
+__global__ void __launch_bounds__(32 * kCsrWarps) stCsrSortKernel(const PairParams q) {
+    __shared__ int s_in[kCsrWarps][kCsrCap], s_out[kCsrWarps][kCsrCap];
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int ci = blockIdx.x * kCsrWarps + w;
+    if (ci >= q.st_ctot) return;                          // whole warps leave together
+    if (q.st_list[q.st_ck[ci]] < 0) {
+        if (lane == 0) q.st_clen[ci] = 0;
+        return;
+    }
+    const long long e0 = q.st_coff[ci];
+    const long long e1 = min(static_cast<long long>(q.st_coff[ci + 1]), q.st_crow_cap);
+    int* r = q.st_crow + e0;
+    const int n = e1 > e0 ? static_cast<int>(e1 - e0) : 0;
+    if (n > kCsrCap) {
+        if (lane == 0) {
+            for (int a = 1; a < n; a++) {
+                const int v = r[a];
+                int b = a - 1;
+                while (b >= 0 && r[b] > v) {
+                    r[b + 1] = r[b];
+                    b--;
+                }
+                r[b + 1] = v;
+            }
+            int u = 0;
+            for (int a = 0; a < n; a++)
+                if (u == 0 || r[a] != r[u - 1]) r[u++] = r[a];
+            q.st_clen[ci] = u;
+        }
+        return;
+    }
+    int* in = s_in[w];
+    int* out = s_out[w];
+    for (int a = lane; a < n; a += 32) in[a] = r[a];
+    __syncwarp();
+    for (int a = lane; a < n; a += 32) {
+        const int v = in[a];
+        int rank = 0;
+        for (int b = 0; b < n; b++) {
+            const int x = in[b];
+            rank += (x < v) || (x == v && b < a);
+        }
+        out[rank] = v;
+    }
+    __syncwarp();
+    int u = 0;
+    for (int base = 0; base < n; base += 32) {
+        const int a = base + lane;
+        const bool keep = a < n && (a == 0 || out[a] != out[a - 1]);
+        const unsigned bal = __ballot_sync(0xffffffffu, keep);
+        if (keep) r[u + __popc(bal & ((1u << lane) - 1u))] = out[a];
+        u += __popc(bal);
+    }
+    if (lane == 0) q.st_clen[ci] = u;
 }
 
 // 0.8.3 v5: compaction. Both kernels give each warp several centres / force rows, gather the candidate pairs of all of
@@ -1154,7 +1588,7 @@ __global__ void stMaskKernel(const PairParams q, int k) {
 // within the cutoff are the same in all-pairs and list mode, so the two modes still agree bit for bit. No atomics.
 const int kStWarps = 4;               // warps per block (both kernels)
 #ifndef OST_ST_CPW
-#define OST_ST_CPW 1
+#define OST_ST_CPW 2   // 0.8.10: 2 (RTX 5090, CSR list mode; 1 was best with the 0.8.3 masks)
 #endif
 const int kStCPW = OST_ST_CPW;        // centres per warp (stCentreKernel)
 #ifndef OST_ST_UNROLL
@@ -1216,17 +1650,20 @@ __global__ void __launch_bounds__(32 * kStWarps) stCentreKernel(const float* __r
     __syncwarp();
     int head = 0, cnt = 0;
     for (int c = 0; c < nc; c++) {
-        const int ci = ci0 + c, k = q.st_ck[ci], i = q.st_centres[ci], r1 = q.st_nfirst[k + 1];
-        for (int b0 = q.st_nfirst[k]; b0 < r1; b0 += 32 * kStUnroll) {
+        const int ci = ci0 + c, k = q.st_ck[ci], i = q.st_centres[ci];
+        const bool lst = q.st_list[k] >= 0;                // 0.8.9: list mode walks the centre's ascending CSR rows
+        const int e0 = lst ? q.st_coff[ci] : q.st_nfirst[k];
+        const int e1 = lst ? e0 + q.st_clen[ci] : q.st_nfirst[k + 1];
+        for (int b0 = e0; b0 < e1; b0 += 32 * kStUnroll) {
             bool take[kStUnroll];
+            int row[kStUnroll];
 #pragma unroll
-            for (int u = 0; u < kStUnroll; u++) {          // kStUnroll chunks of 32 rows tested at once (independent loads)
-                const int base = b0 + 32 * u, r = base + lane;
-                // rows base .. base + 31 are one mask word: warp-uniform
-                const unsigned wd = base < r1 ? stWordC(q, k, ci, base) : 0u;
-                take[u] = r < r1 && ((wd >> lane) & 1u);
+            for (int u = 0; u < kStUnroll; u++) {          // kStUnroll chunks of 32 entries tested at once (independent loads)
+                const int e = b0 + 32 * u + lane;
+                take[u] = e < e1;
+                row[u] = take[u] ? (lst ? q.st_crow[e] : e) : 0;
                 if (take[u]) {
-                    const int j = q.st_neigh[r];
+                    const int j = q.st_neigh[row[u]];
                     take[u] = j != i && stNear(pos, q, k, i, j);
                 }
             }
@@ -1235,7 +1672,7 @@ __global__ void __launch_bounds__(32 * kStWarps) stCentreKernel(const float* __r
                 const unsigned bal = __ballot_sync(0xffffffffu, take[u]);
                 if (bal == 0u) continue;
                 if (take[u])
-                    ring[(head + cnt + __popc(bal & ((1u << lane) - 1u))) & (kStRing - 1)] = make_int2(c, b0 + 32 * u + lane);
+                    ring[(head + cnt + __popc(bal & ((1u << lane) - 1u))) & (kStRing - 1)] = make_int2(c, row[u]);
                 cnt += __popc(bal);
                 __syncwarp();
                 if (cnt >= 32) {
@@ -1372,29 +1809,57 @@ __global__ void stSumKernel(const PairParams q) {
 // T = sum_m c_m (qr_m Re Y_m + qi_m Im Y_m), g its angular gradient, dsig = d sigma / dr.
 template <int L>
 __device__ inline void stPairGradT(const PairParams& q, int k, int ci, const double* d, double r2, double* G) {
+    // 0.8.9 v3 (register pressure; ncu 2026-11-20: 162 registers / thread, 22 % occupancy): stYlmT<L, true>'s loop is
+    // fused here and T is accumulated in it, so Y_lm and the centre's q~ (or LOCAL cotangent) are used as they come
+    // instead of being held in yr / yi / qr / qi arrays. Every term is the same expression in the same order as before
+    // (g inside the m loop, T over m = 0..L), so the numbers are unchanged.
     const double* qc = q.st_q + kStStride * static_cast<size_t>(ci);
     const double Sn = q.st_sum[2 * k], Q = q.st_sum[2 * k + 1], dEdQ = q.pair_dEds[q.st_cv[k]];
-    double sig, ds, yr[L + 1], yi[L + 1], qr[L + 1], qi[L + 1], g[3] = {0.0, 0.0, 0.0};
+    const bool loc = q.st_local[k] != 0;
+    const double* lc = q.st_lq + kStStride * static_cast<size_t>(ci);
+    const double bl = loc && qc[15] > 0.0 ? Q * lc[14] / qc[15] : 0.0;   // 0.8.4: dQ_loc / dq~(i) (subgradient 0 at 0)
+    double sig, ds, g[3] = {0.0, 0.0, 0.0}, T = 0.0;
+    stSwitch(q, k, r2, sig, ds);
+    const double (*P)[7] = q.st_poly[L == 6 ? 1 : 0];
+    double u = 0.0, ux = 0.0, uy = 0.0, ir = 0.0;
+    if (r2 > 0.0) {
+        ir = 1.0 / sqrt(r2);
+        u = d[2] * ir;
+        ux = d[0] * ir;
+        uy = d[1] * ir;
+    }
+    const double du[3] = {-u * ux * ir, -u * uy * ir, (1.0 - u * u) * ir};
+    const double dwr[3] = {(1.0 - ux * ux) * ir, -ux * uy * ir, -ux * u * ir};
+    const double dwi[3] = {-uy * ux * ir, (1.0 - uy * uy) * ir, -uy * u * ir};
+    double pr = 1.0, pim = 0.0, ppr = 0.0, ppi = 0.0;     // w^m, w^(m-1)
 #pragma unroll
     for (int m = 0; m <= L; m++) {
-        qr[m] = qc[m];
-        qi[m] = qc[7 + m];
-    }
-    if (q.st_local[k]) {     // 0.8.4: dQ_loc / dq~(i) = 2 (A_i - Q_loc B_i q~(i) / |q~(i)|) / D (subgradient 0 at q~ = 0)
-        const double* lc = q.st_lq + kStStride * static_cast<size_t>(ci);
-        const double b = qc[15] > 0.0 ? Q * lc[14] / qc[15] : 0.0;
+        double p = 0.0, dp = 0.0;
 #pragma unroll
-        for (int m = 0; m <= L; m++) {
-            qr[m] = 2.0 * (lc[m] - b * qr[m]) / Sn;
-            qi[m] = 2.0 * (lc[7 + m] - b * qi[m]) / Sn;
+        for (int kk = L; kk >= 0; kk--) {                 // Horner for P and P'
+            dp = dp * u + p;
+            p = p * u + P[m][kk];
         }
-    }
-    stSwitch(q, k, r2, sig, ds);
-    stYlmT<L, true>(d, r2, q.st_poly[L == 6 ? 1 : 0], yr, yi, qr, qi, g);
-    double T = 0.0;
+        double qrm = qc[m], qim = qc[7 + m];
+        if (loc) {     // 0.8.4: dQ_loc / dq~(i) = 2 (A_i - Q_loc B_i q~(i) / |q~(i)|) / D
+            qrm = 2.0 * (lc[m] - bl * qrm) / Sn;
+            qim = 2.0 * (lc[7 + m] - bl * qim) / Sn;
+        }
+        const double yr = p * pr, yi = p * pim;
+        const double c = m == 0 ? 1.0 : 2.0;
 #pragma unroll
-    for (int m = 0; m <= L; m++) T += (m == 0 ? 1.0 : 2.0) * (qr[m] * yr[m] + qi[m] * yi[m]);
-    if (q.st_local[k]) {     // no n_i term; the cotangent already carries 1 / D
+        for (int a = 0; a < 3; a++) {
+            const double dWr = m * (ppr * dwr[a] - ppi * dwi[a]), dWi = m * (ppr * dwi[a] + ppi * dwr[a]);
+            g[a] += c * (qrm * (dp * du[a] * pr + p * dWr) + qim * (dp * du[a] * pim + p * dWi));
+        }
+        T += (m == 0 ? 1.0 : 2.0) * (qrm * yr + qim * yi);
+        ppr = pr;
+        ppi = pim;
+        const double nr = pr * ux - pim * uy, ni = pr * uy + pim * ux;
+        pr = nr;
+        pim = ni;
+    }
+    if (loc) {     // no n_i term; the cotangent already carries 1 / D
 #pragma unroll
         for (int a = 0; a < 3; a++) G[a] = dEdQ * (ds * 2.0 * d[a] * T + sig * g[a]);
         return;
@@ -1416,13 +1881,16 @@ const double kStFix = 4294967296.0;
 
 __device__ inline long long stFix(double v) { return __double2ll_rn(v * kStFix); }
 
-// Evaluate the nb (<= 32) gathered pairs of centre ci at ring[head ..] (t >= 0: q~ neighbour row t, t < 0: LOCAL partner
-// centre -t - 1, only partners after ci, so each LOCAL pair once): - dE/dr to the partner atom (fixed-point atomics),
-// + dE/dr into this lane's fixed-point sum for the centre atom.
-__device__ void stForceBatch(const float* __restrict__ pos, const PairParams& q, int ci, const int* ring, int head,
-                             int nb, long long* cs, int lane) {
+// Evaluate the nb (<= 32) gathered pairs at ring[head ..] (entry (ci, t): centre ci; t >= 0: q~ neighbour row t, t < 0:
+// LOCAL partner centre -t - 1, only partners after ci, so each LOCAL pair once): + dE/dr to the centre atom and - dE/dr to
+// the partner atom, both as 64-bit fixed-point integer atomics (order-free, so the per-atom sums are exact and the result
+// does not depend on how pairs are batched; 0.8.9 v4: the centre's sum used to be a warp reduction of lane sums, the
+// same integers).
+__device__ void stForceBatch(const float* __restrict__ pos, const PairParams& q, const int2* ring, int head, int nb,
+                             int lane) {
     if (lane >= nb) return;
-    const int t = ring[(head + lane) & (kStRing - 1)], k = q.st_ck[ci], i = q.st_centres[ci];
+    const int2 it = ring[(head + lane) & (kStRing - 1)];
+    const int ci = it.x, t = it.y, k = q.st_ck[ci], i = q.st_centres[ci];
     const bool loc = t < 0;
     const int j = loc ? q.st_centres[-t - 1] : q.st_neigh[t];
     double d[3];
@@ -1447,56 +1915,63 @@ __device__ void stForceBatch(const float* __restrict__ pos, const PairParams& q,
         stPairGradT<4>(q, k, ci, d, r2, G);
     }
     for (int c = 0; c < 3; c++) {
-        const long long g = stFix(G[c]);
-        cs[c] += g;                                                   // centre: + dE/dr (r = x_j - x_i)
+        const long long g = stFix(G[c]);                              // centre: + dE/dr (r = x_j - x_i)
+        atomicAdd(reinterpret_cast<unsigned long long*>(&q.st_facc[3 * i + c]), static_cast<unsigned long long>(g));
         atomicAdd(reinterpret_cast<unsigned long long*>(&q.st_facc[3 * j + c]), static_cast<unsigned long long>(-g));
     }
 }
 
-// One warp per centre (v6 gather / compaction): its q~ pairs and, for LOCAL_Q CVs, its LOCAL pairs with later centres.
+// 0.8.9 v4: kStFPW consecutive centres per warp (v6 gather / compaction over each one's q~ rows and, for LOCAL_Q CVs,
+// its LOCAL pairs with later centres); with the CSR a centre has only ~10 candidate pairs, so one centre per warp left
+// most lanes idle in the FP64-bound pair evaluation.
+#ifndef OST_ST_FPW
+#define OST_ST_FPW 2   // 0.8.10: 2 (RTX 5090: 1 / 2 / 4 / 8 -> 170 / 96 / 98 / 99 us)
+#endif
+const int kStFPW = OST_ST_FPW;
 __global__ void __launch_bounds__(32 * kStWarps) stForceKernel(const float* __restrict__ pos, const PairParams q) {
-    __shared__ int s_ring[kStWarps][kStRing];
+    __shared__ int2 s_ring[kStWarps][kStRing];
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int ci = blockIdx.x * kStWarps + w;
-    if (ci >= q.st_ctot) return;                          // whole warps leave together
-    const int k = q.st_ck[ci];
-    if (!(q.st_sum[2 * k] > 0.0)) return;                 // every centre of this CV isolated (LOCAL: D = 0): no force
-    const int i = q.st_centres[ci];
-    int* ring = s_ring[w];
-    long long cs[3] = {0, 0, 0};
+    const int ci0 = (blockIdx.x * kStWarps + w) * kStFPW;
+    if (ci0 >= q.st_ctot) return;                         // whole warps leave together
+    const int nc = min(kStFPW, q.st_ctot - ci0);
+    int2* ring = s_ring[w];
     int head = 0, cnt = 0;
-    for (int pass = 0; pass < (q.st_local[k] ? 2 : 1); pass++) {
-        const bool loc = pass == 1;
-        const int a = loc ? q.st_cfirst[k] : q.st_nfirst[k], b = loc ? q.st_cfirst[k + 1] : q.st_nfirst[k + 1];
-        const float pre2 = loc ? q.st_lpre2[k] : q.st_pre2[k];
-        for (int base = loc ? a + (((ci + 1) - a) & ~31) : a; base < b; base += 32) {   // LOCAL: from ci's word on
-            const unsigned wd = loc ? stWordL(q, k, ci, base) : stWordC(q, k, ci, base);  // one mask word: warp-uniform
-            if (wd == 0u) continue;
-            const int t = base + lane;
-            bool take = t < b && ((wd >> lane) & 1u) && (!loc || t > ci);
-            if (take) {
-                const int j = loc ? q.st_centres[t] : q.st_neigh[t];
-                take = j != i && stNearR(pos, q, k, i, j, pre2);
-            }
-            const unsigned bal = __ballot_sync(0xffffffffu, take);
-            if (bal == 0u) continue;
-            if (take) ring[(head + cnt + __popc(bal & ((1u << lane) - 1u))) & (kStRing - 1)] = loc ? -t - 1 : t;
-            cnt += __popc(bal);
-            __syncwarp();
-            if (cnt >= 32) {
-                stForceBatch(pos, q, ci, ring, head, 32, cs, lane);
+    for (int cc = 0; cc < nc; cc++) {
+        const int ci = ci0 + cc, k = q.st_ck[ci];
+        if (!(q.st_sum[2 * k] > 0.0)) continue;           // every centre of this CV isolated (LOCAL: D = 0): no force
+        const int i = q.st_centres[ci];
+        for (int pass = 0; pass < (q.st_local[k] ? 2 : 1); pass++) {
+            const bool loc = pass == 1;
+            const bool lst = !loc && q.st_list[k] >= 0;   // 0.8.9: q~ pairs in list mode from the centre's CSR rows
+            const int a = loc ? q.st_cfirst[k] : (lst ? q.st_coff[ci] : q.st_nfirst[k]);
+            const int b = loc ? q.st_cfirst[k + 1] : (lst ? a + q.st_clen[ci] : q.st_nfirst[k + 1]);
+            const float pre2 = loc ? q.st_lpre2[k] : q.st_pre2[k];
+            for (int base = loc ? a + (((ci + 1) - a) & ~31) : a; base < b; base += 32) {   // LOCAL: from ci's word on
+                const unsigned wd = loc ? stWordL(q, k, ci, base) : 0xffffffffu;   // LOCAL: one mask word, warp-uniform
+                if (wd == 0u) continue;
+                const int e = base + lane;
+                bool take = e < b && ((wd >> lane) & 1u) && (!loc || e > ci);
+                int t = 0;
+                if (take) {
+                    t = lst ? q.st_crow[e] : e;
+                    const int j = loc ? q.st_centres[t] : q.st_neigh[t];
+                    take = j != i && stNearR(pos, q, k, i, j, pre2);
+                }
+                const unsigned bal = __ballot_sync(0xffffffffu, take);
+                if (bal == 0u) continue;
+                if (take) ring[(head + cnt + __popc(bal & ((1u << lane) - 1u))) & (kStRing - 1)] = make_int2(ci, loc ? -t - 1 : t);
+                cnt += __popc(bal);
                 __syncwarp();
-                head = (head + 32) & (kStRing - 1);
-                cnt -= 32;
+                if (cnt >= 32) {
+                    stForceBatch(pos, q, ring, head, 32, lane);
+                    __syncwarp();
+                    head = (head + 32) & (kStRing - 1);
+                    cnt -= 32;
+                }
             }
         }
     }
-    if (cnt > 0) stForceBatch(pos, q, ci, ring, head, cnt, cs, lane);
-    for (int h = 16; h > 0; h >>= 1)                      // integer sums: exact, order-free
-        for (int c = 0; c < 3; c++) cs[c] += __shfl_down_sync(0xffffffffu, cs[c], h);
-    if (lane == 0)
-        for (int c = 0; c < 3; c++)
-            atomicAdd(reinterpret_cast<unsigned long long*>(&q.st_facc[3 * i + c]), static_cast<unsigned long long>(cs[c]));
+    if (cnt > 0) stForceBatch(pos, q, ring, head, cnt, lane);
 }
 
 // One thread per atom that is a centre or a neighbour of any Steinhardt CV: fixed-point sum -> forces, slot zeroed.
@@ -1562,6 +2037,22 @@ __device__ inline double hyd_q(const float* __restrict__ pos, const double* xi, 
     return t * t * t * (10.0 + t * (-15.0 + 6.0 * t));
 }
 
+// 0.8.17: float prefilter (performance only), as stNearR: a pair it rejects is beyond r_off + 1e-3 nm in float, i.e.
+// beyond r_off exactly, where hyd_q returns q = 1 and dq = 0; so skipping hyd_q there gives the same numbers.
+__device__ inline bool hydNear(const float* __restrict__ pos, const PairParams& q, int ia, int ja, bool pbc, float pre2) {
+    float d[3];
+    for (int a = 0; a < 3; a++) d[a] = pos[3 * ja + a] - pos[3 * ia + a];
+    if (pbc) {
+        float t = floorf(d[2] * q.finv[2] + 0.5f);
+        for (int a = 0; a < 3; a++) d[a] -= q.fbox[6 + a] * t;
+        t = floorf(d[1] * q.finv[1] + 0.5f);
+        for (int a = 0; a < 3; a++) d[a] -= q.fbox[3 + a] * t;
+        t = floorf(d[0] * q.finv[0] + 0.5f);
+        for (int a = 0; a < 3; a++) d[a] -= q.fbox[a] * t;
+    }
+    return d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < pre2;
+}
+
 __device__ inline double warp_prod(double v) {        // fixed tree; lane 0's product, broadcast to the warp
     for (int h = 16; h > 0; h >>= 1) v *= __shfl_down_sync(kFull, v, h);
     return __shfl_sync(kFull, v, 0);
@@ -1580,6 +2071,7 @@ __global__ void hydKernel(const float* __restrict__ pos, const PairParams q) {
     const int bl = b - q.hyd_bfirst[k];
     const bool pbc = q.cv_pbc[c] != 0;
     const double on2 = q.hyd_on2[k], iw = q.hyd_iw[k];
+    const float pre2 = q.hyd_pre2[k];                 // 0.8.17
     const int* L = q.hyd_solute + l0;
     const bool listm = q.hyd_list[k] >= 0;
     for (int t = 0; t < nt; t++)
@@ -1612,9 +2104,11 @@ __global__ void hydKernel(const float* __restrict__ pos, const PairParams q) {
         for (int t = 0; t < nt; t++) {
             const int j = 32 * t + lane;
             double d[3], dq = 0.0, qv = 1.0;
-            if (j < nl && ((m[t] >> lane) & 1u)) qv = hyd_q(pos, xi, L[j], pbc, q.box, q.inv_box, on2, iw, d, &dq);
+            if (j < nl && ((m[t] >> lane) & 1u) && hydNear(pos, q, ia, L[j], pbc, pre2))   // 0.8.17: prefilter
+                qv = hyd_q(pos, xi, L[j], pbc, q.box, q.inv_box, on2, iw, d, &dq);
             window = window || dq != 0.0;
-            const double tp = warp_prod(qv);
+            // 0.8.17: a tile whose q are all exactly 1 has product exactly 1: skip the shuffle tree
+            const double tp = __all_sync(kFull, qv == 1.0) ? 1.0 : warp_prod(qv);
             if (lane == 0) tprod[wp][t] = tp;
             total *= tp;
         }
@@ -1631,7 +2125,10 @@ __global__ void hydKernel(const float* __restrict__ pos, const PairParams q) {
         for (int t = 0; t < nt; t++) {
             const int j = 32 * t + lane;
             double d[3] = {0.0, 0.0, 0.0}, dq = 0.0, qv = 1.0;
-            if (j < nl && ((m[t] >> lane) & 1u)) qv = hyd_q(pos, xi, L[j], pbc, q.box, q.inv_box, on2, iw, d, &dq);
+            if (j < nl && ((m[t] >> lane) & 1u) && hydNear(pos, q, ia, L[j], pbc, pre2))   // 0.8.17: prefilter
+                qv = hyd_q(pos, xi, L[j], pbc, q.box, q.inv_box, on2, iw, d, &dq);
+            // 0.8.17: no lane of this tile in the window (every dq = 0): its terms are +-0 and add nothing, skip them
+            if (!__any_sync(kFull, dq != 0.0)) continue;
             double other = 1.0;                       // the other tiles' products, tile order
             for (int u = 0; u < nt; u++)
                 if (u != t) other *= tprod[wp][u];
@@ -1778,9 +2275,26 @@ __global__ void groupForceKernel(const GroupParams g, float* __restrict__ forces
     }
 }
 
+// 0.8.17: rows with exactly one entry (at PTP1B C5: the 14,659 solvent atoms of the hydration CV), one thread each.
+// Same expressions as pairForceKernel; there the other lanes add +0.0 through the shuffle tree, which changes nothing
+// (acc starts at +0.0 and acc -= d * g never yields -0.0), so the forces are bit for bit the same.
+__global__ void pairForceRow1Kernel(const PairParams q, float* __restrict__ forces) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= q.n_row1) return;
+    const int r = q.row1[i];
+    double acc[3] = {0.0, 0.0, 0.0};
+    const int e = q.row_start[r];
+    const int p = q.ent_pair[e];
+    const double d = q.pair_dEds[q.ent_cv[e]] * q.ent_sign[e];
+    for (int k = 0; k < 3; k++) acc[k] -= d * q.pair_grad[3 * p + k];
+    const int a = q.row_atom[r];
+    for (int k = 0; k < 3; k++) forces[3 * a + k] += (float) acc[k];
+}
+
 __global__ void pairForceKernel(const PairParams q, float* __restrict__ forces) {
-    const int r = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;   // one warp per row
-    if (r >= q.n_rows) return;                        // whole warps leave together (blockDim is a multiple of 32)
+    const int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;   // one warp per row
+    if (w >= q.n_rowM) return;                        // whole warps leave together (blockDim is a multiple of 32)
+    const int r = q.rowM[w];                          // 0.8.17: the rows with more than one entry
     double acc[3] = {0.0, 0.0, 0.0};
     for (int e = q.row_start[r] + lane; e < q.row_start[r + 1]; e += 32) {
         const int p = q.ent_pair[e];
@@ -1795,30 +2309,73 @@ __global__ void pairForceKernel(const PairParams q, float* __restrict__ forces) 
     }
 }
 
+// 0.8.13: pow for the exponents COMBINE rows and walls use most (FP64 pow costs thousands of cycles on consumer GPUs and
+// geomBiasKernel runs on one thread: 40 -> 16 us on the RTX 5090 complex workload). n = 0: exactly 1 (C / IEEE pow(x, 0));
+// n = 1: x (CUDA's pow(x, 1) measured bit for bit equal, experiments/2026-11-22_geombias); n = 2: x * x (correctly
+// rounded; pow(x, 2) may differ by an ulp); other n: pow.
+__device__ __forceinline__ double powi_fast(double x, double n) {
+    if (n == 1.0) return x;
+    if (n == 0.0) return 1.0;
+    if (n == 2.0) return x * x;
+    return pow(x, n);
+}
+
 __global__ void geomBiasKernel(const float* __restrict__ pos, const GeomParams p, float* __restrict__ forces,
                                double* __restrict__ energy, double* __restrict__ cv_out) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    if (blockIdx.x != 0) return;
+    // 0.8.15: one block of kGeomThreads threads; independent work (atoms, CVs, row functions, CVPATH frames, forces
+    // per atom) is spread over the threads, every sum and every chain-rule accumulation stays on thread 0 (or on one
+    // thread per output) in the 0.8.14 order, so the results are bit for bit those of 0.8.14
+    const int tid = threadIdx.x, nth = blockDim.x;
     // shared, not local: a 19.6 KB per-thread stack made CUDA reserve stack x max resident threads of local memory
     // per Context (1.37 GB on a 2080 Ti); one thread runs this kernel, so shared memory is enough (0.3.0)
     // atoms at 0 .. n_unique - 1, group points (0.6.0) at kMaxUnique + g
     __shared__ double x[kMaxUnique + kMaxGroups][3], f[kMaxUnique + kMaxGroups][3];
-    for (int u = 0; u < p.n_unique; u++)
+    for (int u = tid; u < p.n_unique; u += nth)
         for (int i = 0; i < 3; i++) {
             x[u][i] = (double) pos[3 * p.unique[u] + i];
             f[u][i] = 0.0;
         }
-    for (int g = 0; g < p.n_grp; g++)
+    for (int g = tid; g < p.n_grp; g += nth)
         for (int i = 0; i < 3; i++) {
             x[kMaxUnique + g][i] = p.grp_x[3 * g + i];
             f[kMaxUnique + g][i] = 0.0;
         }
+    __syncthreads();
     __shared__ double s[kMaxCV], g[kMaxCV][4][3];
-    for (int c = 0; c < p.n_cv; c++) {
+    // 0.8.16: warp 0 evaluates every CV (a torsion: its angle only), warp 1 the torsions' gradients, one torsion per
+    // lane (the gradient does not depend on the angle, so the atan2 chain and the gradient divisions run in different
+    // warps, without divergence inside a warp); same expressions as 0.8.15. kGeomThreads >= 64.
+    const int nlane0 = 32;
+    for (int t = tid; t < (tid < nlane0 ? p.n_cv : nlane0 + p.n_tors); t += (tid < nlane0 ? nlane0 : nth - nlane0)) {
+      if (tid >= nlane0) {
+        const int c = p.tors_cv[t - nlane0];
         const int* U = p.cv_u[c];
         const bool pbc = p.cv_pbc[c] != 0;
-        for (int a = 0; a < 4; a++)
-            for (int i = 0; i < 3; i++) g[c][a][i] = 0.0;
+        double F[3], G[3], H[3], A[3], B[3];
+        vec(x, U[1], U[0], pbc, p.box, F);            // F = P0 - P1
+        vec(x, U[2], U[1], pbc, p.box, G);            // G = P1 - P2
+        vec(x, U[2], U[3], pbc, p.box, H);            // H = P3 - P2
+        cross3(F, G, A);
+        cross3(H, G, B);
+        const double A2 = dot3(A, A), B2 = dot3(B, B), Gn = sqrt(dot3(G, G));
+        const double fg = dot3(F, G), hg = dot3(H, G);
+        for (int i = 0; i < 3; i++) {
+            g[c][0][i] = -Gn / A2 * A[i];
+            g[c][3][i] = Gn / B2 * B[i];
+            g[c][1][i] = Gn / A2 * A[i] + fg / (A2 * Gn) * A[i] - hg / (B2 * Gn) * B[i];
+            g[c][2][i] = -Gn / B2 * B[i] - fg / (A2 * Gn) * A[i] + hg / (B2 * Gn) * B[i];
+        }
+        continue;
+      }
+      const int c = t;
+
+        const int* U = p.cv_u[c];
+        const bool pbc = p.cv_pbc[c] != 0;
         const int k = p.cv_kind[c];
+        if (k != 2)                                       // 0.8.16: a torsion's 4 points are written by its gradient tasks
+            for (int a = 0; a < 4; a++)
+                for (int i = 0; i < 3; i++) g[c][a][i] = 0.0;
         if (k == 0) {                                     // distance
             double d[3];
             vec(x, U[0], U[1], pbc, p.box, d);
@@ -1844,7 +2401,7 @@ __global__ void geomBiasKernel(const float* __restrict__ pos, const GeomParams p
                 g[c][1][i] = -d1 - d2;
             }
         } else if (k == 2) {                              // torsion
-            double F[3], G[3], H[3], A[3], B[3], b0[3], b1[3], b2[3], n1[3], n2[3];
+            double F[3], G[3], H[3], b0[3], b1[3], b2[3], n1[3], n2[3];   // 0.8.17: A, B only in the gradient tasks
             vec(x, U[1], U[0], pbc, p.box, F);            // F = P0 - P1
             vec(x, U[2], U[1], pbc, p.box, G);            // G = P1 - P2
             vec(x, U[2], U[3], pbc, p.box, H);            // H = P3 - P2
@@ -1855,17 +2412,7 @@ __global__ void geomBiasKernel(const float* __restrict__ pos, const GeomParams p
             }
             cross3(b0, b1, n1);
             cross3(b1, b2, n2);
-            s[c] = atan2(sqrt(dot3(b1, b1)) * dot3(b0, n2), dot3(n1, n2));
-            cross3(F, G, A);
-            cross3(H, G, B);
-            const double A2 = dot3(A, A), B2 = dot3(B, B), Gn = sqrt(dot3(G, G));
-            const double fg = dot3(F, G), hg = dot3(H, G);
-            for (int i = 0; i < 3; i++) {
-                g[c][0][i] = -Gn / A2 * A[i];
-                g[c][3][i] = Gn / B2 * B[i];
-                g[c][1][i] = Gn / A2 * A[i] + fg / (A2 * Gn) * A[i] - hg / (B2 * Gn) * B[i];
-                g[c][2][i] = -Gn / B2 * B[i] - fg / (A2 * Gn) * A[i] + hg / (B2 * Gn) * B[i];
-            }
+            s[c] = atan2(sqrt(dot3(b1, b1)) * dot3(b0, n2), dot3(n1, n2));   // gradient: the tasks above
         } else if ((k >= 7 && k <= 10) || k == 12 || k == 13) {   // sum / path / Steinhardt CVs: s precomputed
             s[c] = p.pair_s[c];
         } else if (k == 11) {                             // COMBINE: after every other CV (below)
@@ -1883,24 +2430,118 @@ __global__ void geomBiasKernel(const float* __restrict__ pos, const GeomParams p
         }
         if (cv_out != nullptr) cv_out[c] = s[c];
     }
+    __syncthreads();
     __shared__ double cd[kMaxTerms];                      // COMBINE rows: wrapped argument
-    for (int r = 0; r < p.n_comb; r++) {
-        double d = s[p.comb_arg[r]] - p.comb_off[r];
-        const double per = p.comb_period[r];
-        if (per > 0) {
-            const double y = d + 0.5 * per;
-            d = y - floor(y / per) * per - 0.5 * per;
+    __shared__ double ct[kMaxTerms];                      // 0.8.15: row term (power / trig) or CVPATH value
+    __shared__ double tr[kMaxTerms];                      // 0.8.15: the row function's derivative factor (backward)
+    __shared__ double cpg[kMaxCvPaths][kMaxCvPathArgs];   // 0.8.14: CVPATH d value / d argument
+    __shared__ double cpw[kGeomThreads / 32][kMaxCvPathFrames];                   // 0.8.15: per warp: D_i, then w_i
+    __shared__ double cpc[kGeomThreads / 32][kMaxCvPathFrames][kMaxCvPathArgs];  // 0.8.15: per-frame gradient terms
+    const int lane = tid & 31, warp = tid >> 5, nwarp = (nth + 31) >> 5;
+    for (int L = 0; L < p.n_comb_layers; L++) {           // 0.8.15: layer by layer (a layer reads earlier layers only)
+        for (int r = tid; r < p.n_comb; r += nth) {      // (1) every row of the layer, one thread per row
+            if (p.comb_layer[r] != L) continue;
+            double d = s[p.comb_arg[r]] - p.comb_off[r];
+            const double per = p.comb_period[r];
+            if (per > 0) {
+                const double y = d + 0.5 * per;
+                d = y - floor(y / per) * per - 0.5 * per;
+            }
+            cd[r] = d;
+            if (p.any_comb_func && p.comb_func[r] == 3) continue;          // CVPATH: (2)
+            if (p.any_comb_func && p.comb_func[r] != 0) { // 0.8.14: trig row
+                // 0.8.16: one sincos for the value and the backward factor (sincos == sin, cos bit for bit: 0 mismatches
+                // in 1e7 FP64 arguments on sm_75, experiments/2026-11-23_c2_torsion_perf/sincos)
+                double sn, cs;
+                sincos(p.comb_pow[r] * d, &sn, &cs);
+                ct[r] = p.comb_coef[r] * (p.comb_func[r] == 1 ? cs : sn);
+                tr[r] = p.comb_func[r] == 1 ? -sn : cs;
+            } else
+                ct[r] = p.comb_coef[r] * powi_fast(d, p.comb_pow[r]);
         }
-        cd[r] = d;
-        s[p.comb_cv[r]] += p.comb_coef[r] * pow(d, p.comb_pow[r]);
+        if (p.any_comb_func) {                            // (2) CVPATH rows of the layer: one warp per path
+            int kp = 0;
+            for (int r = 0; r < p.n_comb; r++) {
+                if (p.comb_layer[r] != L || p.comb_func[r] != 3) continue;
+                if ((kp++ % nwarp) != warp) continue;     // warp-uniform
+                const int q = static_cast<int>(p.comb_pow[r]), m = p.cp_m[q], K = p.cp_k[q];
+                const double* F = p.cp_frames + p.cp_f0[q];
+                double* W = cpw[warp];
+                // 0.8.19: the wrapped differences d_ij once, lanes over (frame, argument), kept in cpc[warp] for the
+                // second pass (0.8.18: every lane wrapped its frame's m arguments in turn, twice); same expressions
+                for (int e = lane; e < K * m; e += 32) {
+                    const int i = e / m, j = e - (e / m) * m;
+                    double dj = s[p.cp_arg[q][j]] - F[i * m + j];
+                    const double pj = p.cp_period[q][j];
+                    if (pj > 0) { const double y = dj + 0.5 * pj; dj = y - floor(y / pj) * pj - 0.5 * pj; }
+                    cpc[warp][i][j] = dj;
+                }
+                __syncwarp();
+                for (int i = lane; i < K; i += 32) {      // D_i (lanes over frames; the sum over j as 0.8.14)
+                    double Di = 0.0;
+                    for (int j = 0; j < m; j++) {
+                        const double dj = cpc[warp][i][j];
+                        Di += p.cp_c2[q][j] * dj * dj;
+                    }
+                    W[i] = Di;
+                }
+                __syncwarp();
+                double dmin = INFINITY;
+                for (int i = 0; i < K; i++) dmin = fmin(dmin, W[i]);
+                __syncwarp();
+                for (int i = lane; i < K; i += 32) W[i] = exp(-p.cp_lambda[q] * (W[i] - dmin));
+                __syncwarp();
+                double Z = 0.0, num = 0.0;                // frame order, as 0.8.14
+                for (int i = 0; i < K; i++) {
+                    Z += W[i];
+                    num += (i + 1) * W[i];
+                }
+                const double sv = num / Z;
+                for (int i = lane; i < K; i += 32) {
+                    const double aa = p.cp_comp[q] == 0 ? p.cp_lambda[q] * W[i] * (sv - (i + 1)) / Z : W[i] / Z;
+                    for (int j = 0; j < m; j++) {               // in place: d_ij -> its gradient term (0.8.19)
+                        const double dj = cpc[warp][i][j];
+                        cpc[warp][i][j] = aa * 2.0 * p.cp_c2[q][j] * dj;
+                    }
+                }
+                __syncwarp();
+                if (lane < m) {                           // d value / d s_arg_j: frame order, as 0.8.14
+                    double gj = 0.0;
+                    for (int i = 0; i < K; i++) gj += cpc[warp][i][lane];
+                    cpg[q][lane] = gj;
+                }
+                if (lane == 0) ct[r] = p.cp_comp[q] == 0 ? sv : dmin - log(Z) / p.cp_lambda[q];
+                __syncwarp();
+            }
+        }
+        __syncthreads();
+        // (3) the sums, rows in order (as 0.8.14); 0.8.19: one thread per combine CV, its rows in row order (a layer
+        // writes only its own combine CVs and reads ct, so the per-CV order is the 0.8.18 order)
+        for (int c = tid; c < p.n_cv; c += nth) {
+            double acc = s[c];
+            bool hit = false;
+            for (int r = 0; r < p.n_comb; r++)
+                if (p.comb_layer[r] == L && p.comb_cv[r] == c) { acc += ct[r]; hit = true; }
+            if (hit) s[c] = acc;
+        }
+        __syncthreads();
     }
-    if (cv_out != nullptr)
+    for (int r = tid; r < p.n_comb; r += nth) {          // backward factors of the row functions, one thread per row
+        if (p.any_comb_func && p.comb_func[r] != 0) continue;   // CVPATH; trig: tr set with the value (0.8.16)
+        else
+            tr[r] = powi_fast(cd[r], p.comb_pow[r] - 1.0);
+    }
+    if (cv_out != nullptr && tid == 0)
         for (int c = 0; c < p.n_cv; c++)
             if (p.cv_kind[c] == 11) cv_out[c] = s[c];
+    __syncthreads();
     __shared__ double dEds[kMaxCV];
-    for (int c = 0; c < p.n_cv; c++) dEds[c] = 0.0;
-    double e = 0.0;
-    for (int t = 0; t < p.n_terms; t++) {
+    // 0.8.16: each energy term's arithmetic on its own thread; thread 0 then accumulates in term order. Stored are the
+    // operands of the 0.8.15 updates e += A * B and dEds += C * D (D = 1 where 0.8.15 added a quotient), so thread 0
+    // performs the same final multiply-add as 0.8.15 did.
+    __shared__ double tA[kMaxTerms], tB[kMaxTerms], tC[kMaxTerms], tD[kMaxTerms];
+    __shared__ unsigned char tOn[kMaxTerms];
+    for (int t = tid; t < p.n_terms; t += nth) {
         const int c = p.term_cv[t];
         double d = s[c] - p.term_at[t];
         const double per = p.term_period[t];
@@ -1909,23 +2550,47 @@ __global__ void geomBiasKernel(const float* __restrict__ pos, const GeomParams p
             d = y - floor(y / per) * per - 0.5 * per;
         }
         const double kap = p.term_kappa[t];
+        tOn[t] = 0;
         if (p.term_kind[t] == 0) {
-            e += 0.5 * kap * d * d;
-            dEds[c] += kap * d;
+            tA[t] = 0.5 * kap * d; tB[t] = d; tC[t] = kap; tD[t] = d; tOn[t] = 1;
         } else if (p.term_kind[t] == 1) {
             const double v = (d + p.term_offset[t]) / p.term_eps[t];
             if (v > 0) {
-                e += kap * pow(v, p.term_exp[t]);
-                dEds[c] += kap * p.term_exp[t] * pow(v, p.term_exp[t] - 1.0) / p.term_eps[t];
+                tA[t] = kap; tB[t] = powi_fast(v, p.term_exp[t]);
+                tC[t] = kap * p.term_exp[t] * powi_fast(v, p.term_exp[t] - 1.0) / p.term_eps[t]; tD[t] = 1.0;
+                tOn[t] = 1;
             }
         } else {
             const double l = (d - p.term_offset[t]) / p.term_eps[t];
             if (l < 0) {
-                e += kap * pow(-l, p.term_exp[t]);
-                dEds[c] += -kap * p.term_exp[t] * pow(-l, p.term_exp[t] - 1.0) / p.term_eps[t];
+                tA[t] = kap; tB[t] = powi_fast(-l, p.term_exp[t]);
+                tC[t] = -kap * p.term_exp[t] * powi_fast(-l, p.term_exp[t] - 1.0) / p.term_eps[t]; tD[t] = 1.0;
+                tOn[t] = 1;
             }
         }
     }
+    __syncthreads();
+    __shared__ double e_sh;
+    // 0.8.19: dE/ds of each CV from its terms on its own thread of warp 0 (term order, the 0.8.18 per-CV order), the
+    // energy sum over the terms on warp 1's lane 0 at the same time (term order); then thread 0 adds springs / table /
+    // PBMetaD after them, as 0.8.18
+    __shared__ double e_terms;
+    if (tid < 32) {
+        for (int c = tid; c < p.n_cv; c += 32) {
+            double acc = 0.0;
+            for (int t = 0; t < p.n_terms; t++)
+                if (tOn[t] && p.term_cv[t] == c) acc += tC[t] * tD[t];
+            dEds[c] = acc;
+        }
+    } else if (tid == 32) {
+        double et = 0.0;
+        for (int t = 0; t < p.n_terms; t++)
+            if (tOn[t]) et += tA[t] * tB[t];
+        e_terms = et;
+    }
+    __syncthreads();
+    if (tid == 0) {                                       // energy terms: thread 0, 0.8.14 order
+    double e = e_terms;
     for (int q = 0; q < p.n_springs; q++) {
         double d = s[p.spring_a[q]] - s[p.spring_b[q]];
         const double per = p.spring_period[q];
@@ -2027,23 +2692,60 @@ __global__ void geomBiasKernel(const float* __restrict__ pos, const GeomParams p
         e += B - p.pb_kbt * log(E / p.n_pb);
         for (int q = 0; q < p.n_pb; q++) dEds[p.pb_cv[q]] += v[q] / E * dv[q];
     }
-    for (int r = 0; r < p.n_comb; r++)                    // COMBINE: chain rule to the arguments
-        dEds[p.comb_arg[r]] += dEds[p.comb_cv[r]] * p.comb_coef[r] * p.comb_pow[r] * pow(cd[r], p.comb_pow[r] - 1.0);
+    e_sh = e;
+    }
+    __syncthreads();
+    // COMBINE: chain rule to the arguments, outermost layer first (0.8.8 nested combine: an inner combine's dE/ds is
+    // complete before its own rows pass it on); one layer (no nesting) = rows in order, as up to 0.8.7.
+    // 0.8.16: per layer, each row's product dE/ds_cv * coef * pow on its own thread (a row's cv is complete: it only
+    // receives from outer layers), then thread 0 adds product * tr in row order (the 0.8.15 multiply-add)
+    __shared__ double cA[kMaxTerms];
+    for (int L = p.n_comb_layers - 1; L >= 0; L--) {
+        for (int r = tid; r < p.n_comb; r += nth)
+            if (p.comb_layer[r] == L && !(p.any_comb_func && p.comb_func[r] == 3))
+                cA[r] = dEds[p.comb_cv[r]] * p.comb_coef[r] * p.comb_pow[r];
+        __syncthreads();
+        // 0.8.19: one thread per receiving CV, the layer's rows in row order (0.8.18: thread 0 over all rows). A row of
+        // layer L sends to CVs of earlier layers and reads dE/ds of its own combine CV, which no row of layer L
+        // writes, so each receiver gets the 0.8.18 updates in the 0.8.18 order
+        for (int c = tid; c < p.n_cv; c += nth) {
+            double acc = dEds[c];
+            bool hit = false;
+            for (int r = 0; r < p.n_comb; r++)
+                if (p.comb_layer[r] == L) {
+                    if (p.any_comb_func && p.comb_func[r] == 3) {   // 0.8.14: CVPATH: dE/ds_arg_j += dE/ds_path dpath/ds_j
+                        const int q = static_cast<int>(p.comb_pow[r]);
+                        for (int j = 0; j < p.cp_m[q]; j++)
+                            if (p.cp_arg[q][j] == c) { acc += dEds[p.comb_cv[r]] * cpg[q][j]; hit = true; }
+                    } else if (p.comb_arg[r] == c) {    // power / trig (0.8.14: d/dx c cos(n x) = -c n sin(n x))
+                        acc += cA[r] * tr[r];
+                        hit = true;
+                    }
+                }
+            if (hit) dEds[c] = acc;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
     if (p.pair_dEds != nullptr)
         for (int c = 0; c < p.n_cv; c++)
             if ((p.cv_kind[c] >= 7 && p.cv_kind[c] <= 10) || p.cv_kind[c] == 12 || p.cv_kind[c] == 13)
                 p.pair_dEds[c] = dEds[c];
-    for (int c = 0; c < p.n_cv; c++)
-        for (int a = 0; a < 4; a++) {
-            const int u = p.cv_u[c][a];
-            if (u < 0) continue;
+        *energy = e_sh;
+    }
+    __syncthreads();
+    // forces: one thread per atom / group point, its contributions in the 0.8.14 (CV, point) order
+    for (int k = tid; k < p.n_unique + p.n_grp; k += nth) {
+        const int u = k < p.n_unique ? k : kMaxUnique + (k - p.n_unique);
+        for (int e = p.fa_off[k]; e < p.fa_off[k + 1]; e++) {   // 0.8.16: this point's (CV, slot) entries, 0.8.15 order
+            const int c = p.fa_ca[e] >> 2, a = p.fa_ca[e] & 3;
             for (int i = 0; i < 3; i++) f[u][i] -= dEds[c] * g[c][a][i];
         }
-    for (int u = 0; u < p.n_unique; u++)
-        for (int i = 0; i < 3; i++) forces[3 * p.unique[u] + i] = (float) f[u][i];
-    for (int g = 0; g < p.n_grp; g++)                      // forces on group points, spread by groupForceKernel
-        for (int i = 0; i < 3; i++) p.grp_f[3 * g + i] = f[kMaxUnique + g][i];
-    *energy = e;
+        if (k < p.n_unique)
+            for (int i = 0; i < 3; i++) forces[3 * p.unique[u] + i] = (float) f[u][i];
+        else                                              // forces on group points, spread by groupForceKernel
+            for (int i = 0; i < 3; i++) p.grp_f[3 * (k - p.n_unique) + i] = f[u][i];
+    }
 }
 
 thread_local std::string g_create_error;
@@ -2078,11 +2780,15 @@ struct GeomModule {
     std::vector<double> h_msd;            // RMSD CVs: centred reference (3 per atom), align weights, displace weights
     int n_msd_atoms = 0;
     size_t hyd_gpart_len = 0;             // doubles of PairParams::hyd_gpart (0.5.0)
-    size_t off_int[34] = {0};
+    size_t off_int[40] = {0};
     int n_st_list = 0;                    // Steinhardt CVs in list mode (0.8.3)
     long long st_mask_words = 0;
     void* d_smask = nullptr;
     void* d_sfacc = nullptr;                // 0.8.5: Steinhardt fixed-point forces
+    void* d_scsr = nullptr;                 // 0.8.9: Steinhardt CSR offsets / cursors / lengths
+    void* d_scrow = nullptr;                // 0.8.9: Steinhardt CSR rows, grown with the neighbor-pair capacity
+    void* d_sstage = nullptr;               // 0.8.13: staged (centre, row) entries, same capacity
+    long long scrow_cap = 0;
     size_t st_len = 0;                    // doubles of PairParams::st_q + st_sum (0.8.2)
     size_t path_coef_len = 0;             // doubles of PairParams::path_coef (0.8.0)
     void* d_int = nullptr;
@@ -2093,7 +2799,18 @@ struct GeomModule {
     std::vector<double> g_w, g_ent_w;
     void* d_gint = nullptr;
     void* d_gdbl = nullptr;               // w, ent_w, x (3 per group), f (3 per group)
+    std::vector<double> cp_frames_host;   // 0.8.14: CV-space path frames, copied once at the first enqueue
+    void* d_cpf = nullptr;
+    // 0.8.17: branch streams (0 msd, 1 hydration, 2 Steinhardt) and events (fork, then one join per branch)
+    cudaStream_t br[3] = {nullptr, nullptr, nullptr};
+    cudaEvent_t ev_fork = nullptr, ev_br[3] = {nullptr, nullptr, nullptr};
     ~GeomModule() {                       // module lifetime = the Context's; errors here have nowhere to go
+        for (int b = 0; b < 3; b++) {
+            if (br[b]) cudaStreamDestroy(br[b]);
+            if (ev_br[b]) cudaEventDestroy(ev_br[b]);
+        }
+        if (ev_fork) cudaEventDestroy(ev_fork);
+        if (d_cpf) cudaFree(d_cpf);
         if (d_int) cudaFree(d_int);
         if (d_dbl) cudaFree(d_dbl);
         if (d_gint) cudaFree(d_gint);
@@ -2101,6 +2818,9 @@ struct GeomModule {
         if (d_hmask) cudaFree(d_hmask);
         if (d_smask) cudaFree(d_smask);
         if (d_sfacc) cudaFree(d_sfacc);
+        if (d_scsr) cudaFree(d_scsr);
+        if (d_scrow) cudaFree(d_scrow);
+        if (d_sstage) cudaFree(d_sstage);
     }
 };
 
@@ -2193,7 +2913,7 @@ std::string parse_pairs(const std::string& config, GeomModule* s) {
     GeomParams& P = s->p;
     PairParams& Q = s->q;
     std::memset(&Q, 0, sizeof(Q));
-    std::vector<double> pi, pj, pc, pw, qcv, qr0, qnn, qcs, qce;
+    std::vector<double> pi, pj, pc, pw, qcv, qr0, qnn, qcs, qce, pshare;   // pshare: 0.8.8 pair_share
     std::vector<double> scv, salpha, sr0, sd0, snn, smm, sbond, scut, sref, sgcv, sgat, stype;
     std::vector<double> mcv, mopt, msq, mwhole, mn, mat, mref, mal, mdi;
     std::vector<double> hcv, hon, hoff, hnw, hnl, hsolv, hsolu, hlist;
@@ -2208,13 +2928,13 @@ std::string parse_pairs(const std::string& config, GeomModule* s) {
                           "path_lambda", "path_z", "pblk_n", "pblk_nf", "pblk_whole", "pblk_atoms", "pblk_ref",
                           "pblk_align", "pblk_displace", "ss_type", "st_cv", "st_l", "st_r0", "st_nn", "st_start",
                           "st_end", "st_na", "st_nb", "st_centres", "st_neigh", "st_list", "st_local", "st_lr0",
-                          "st_lnn", "st_lstart", "st_lend"};
+                          "st_lnn", "st_lstart", "st_lend", "pair_share"};
     std::vector<double>* lists[] = {&pi, &pj, &pc, &pw, &qcv, &qr0, &qnn, &qcs, &qce, &scv, &salpha, &sr0, &sd0,
                                     &snn, &smm, &sbond, &scut, &sref, &sgcv, &sgat, &mcv, &mopt, &msq, &mwhole, &mn,
                                     &mat, &mref, &mal, &mdi, &hcv, &hon, &hoff, &hnw, &hnl, &hsolv, &hsolu, &hlist,
                                     &tcv, &tblk, &tlam, &tz, &bn, &bnf, &bwhole, &bat, &bref, &bal, &bdi, &stype,
                                     &qcv_, &ql, &qr0_, &qnn_, &qst, &qen, &qna, &qnb, &qcen, &qnei, &qlist,
-                                    &qloc, &qlr0, &qlnn, &qlst, &qlen};
+                                    &qloc, &qlr0, &qlnn, &qlst, &qlen, &pshare};
     static_assert(sizeof(keys) / sizeof(keys[0]) == sizeof(lists) / sizeof(lists[0]), "keys / lists");
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         const std::string pr = optional_list(config, keys[i], *lists[i]);
@@ -2587,13 +3307,7 @@ std::string parse_pairs(const std::string& config, GeomModule* s) {
                        (disjoint ? "groupA = the centres and groupB = the neighbours"
                                  : "groupA = centres + neighbours (union) and groupB empty");
             if (!(s->nl_dmax[l] >= qen[k])) return where + "neighbor list \"" + want + "\" needs d_max >= cutoff";
-            Q.st_list[k] = l;
-            Q.st_W[k] = (nb + 31) / 32;
-            Q.st_mbase[k] = s->st_mask_words;
-            s->st_mask_words += static_cast<long long>(na) * Q.st_W[k];
-            if (s->st_mask_words > kStMaskWords)
-                return where + "list mode needs " + std::to_string(s->st_mask_words) + " mask words, more than " +
-                       std::to_string(kStMaskWords) + " (centres x ceil(neighbours / 32))";
+            Q.st_list[k] = l;                             // 0.8.9: q~ pairs as a per-centre CSR, no mask words
             Q.st_mapoff[k] = static_cast<int>(st_map.size());
             std::vector<int> mp(2 * static_cast<size_t>(s->n_atoms), -1);
             for (int a = 0; a < na; a++) mp[ga[a]] = a;
@@ -2732,6 +3446,7 @@ std::string parse_pairs(const std::string& config, GeomModule* s) {
         }
         Q.hyd_on2[k] = hon[k] * hon[k];
         Q.hyd_iw[k] = 1.0 / (hoff[k] * hoff[k] - hon[k] * hon[k]);
+        Q.hyd_pre2[k] = static_cast<float>((hoff[k] + kStPreMargin) * (hoff[k] + kStPreMargin));   // 0.8.17
         Q.cv_pbc[c] = P.cv_pbc[c];
         const int nb = (nw + kHydPerBlock - 1) / kHydPerBlock;
         h_blk_k.insert(h_blk_k.end(), nb, k);
@@ -2856,6 +3571,9 @@ std::string parse_pairs(const std::string& config, GeomModule* s) {
             row_start.push_back(static_cast<int>(e));
         }
     row_start.push_back(static_cast<int>(ent.size()));
+    std::vector<int> row1, rowM;                      // 0.8.17: rows by entry count (pairForce kernels)
+    for (size_t r = 0; r + 1 < row_start.size(); r++)
+        (row_start[r + 1] - row_start[r] == 1 ? row1 : rowM).push_back(static_cast<int>(r));
     std::vector<int>& H = s->h_int;
     H.clear();
     auto put = [&](int slot, const std::vector<int>& v) {
@@ -2933,6 +3651,40 @@ std::string parse_pairs(const std::string& config, GeomModule* s) {
         put(32, re);
     }
     put(33, st_map);
+    // 0.8.8 (CVGraph S2): pair_share = [1] groups the terms (padding included) by (i, j, PBC flag, switch parameters);
+    // each group is evaluated once by pairSharedKernel and every term reads it (same arithmetic: same numbers)
+    if (pshare.size() > 1 || (pshare.size() == 1 && pshare[0] != 0 && pshare[0] != 1))
+        return "pair_share must be [0] or [1]";
+    Q.pair_share = (pshare.size() == 1 && pshare[0] == 1 && np > 0) ? 1 : 0;
+    {
+        std::vector<int> a_u, u_i, u_j, u_c;
+        if (Q.pair_share) {
+            std::map<std::tuple<int, int, int, double, int, int, double, double>, int> uid;
+            a_u.resize(np);
+            for (int p = 0; p < np; p++) {
+                const int c = prs[p].c;
+                const auto key = std::make_tuple(prs[p].i, prs[p].j, Q.cv_pbc[c], Q.cv_r02[c], Q.cv_m[c], Q.cv_cut[c],
+                                                 Q.cv_cut[c] ? Q.cv_start2[c] : 0.0, Q.cv_cut[c] ? Q.cv_end2[c] : 0.0);
+                auto it = uid.find(key);
+                if (it == uid.end()) {
+                    it = uid.emplace(key, static_cast<int>(u_i.size())).first;
+                    u_i.push_back(prs[p].i);
+                    u_j.push_back(prs[p].j);
+                    u_c.push_back(c);
+                }
+                a_u[p] = it->second;
+            }
+        }
+        Q.n_pu = static_cast<int>(u_i.size());
+        put(34, a_u);
+        put(35, u_i);
+        put(36, u_j);
+        put(37, u_c);
+    }
+    put(38, row1);                                    // 0.8.17
+    put(39, rowM);
+    Q.n_row1 = static_cast<int>(row1.size());
+    Q.n_rowM = static_cast<int>(rowM.size());
     s->h_ss_ref = ss_ref;
     s->h_msd.clear();                                 // msd_ref (3 per atom), msd_wa, msd_wd
     s->h_msd.insert(s->h_msd.end(), m_ref.begin(), m_ref.end());
@@ -2981,8 +3733,9 @@ std::string ensure_device(GeomModule* s, cudaStream_t cs) {
     const size_t nfe = static_cast<size_t>(Q.n_fent);
     // pair_w, ss_ref, msd (ref, wa, wd), pair_val (partials), pair_grad (3 per slot), pair_s, pair_dEds (+ dE/dd of the
     // path frame entries), msd_X (3 per atom), hyd_gpart, path_coef
+    const size_t npu = static_cast<size_t>(Q.n_pu);  // 0.8.8 (S2): pu_f (1) + pu_g (4) per unique pair
     const size_t nd = np + nr + nm + npart + 3 * nslot + nc + nc + nfe + 3 * nma + s->hyd_gpart_len + s->path_coef_len +
-                      s->st_len;                      // + st_q, st_sum (0.8.2)
+                      s->st_len + 5 * npu;            // + st_q, st_sum (0.8.2)
     cudaError_t e = cudaMalloc(&s->d_int, std::max<size_t>(ni, 1) * sizeof(int));
     if (e == cudaSuccess) e = cudaMalloc(&s->d_dbl, nd * sizeof(double));
     if (e == cudaSuccess && ni > 0) e = cudaMemcpyAsync(s->d_int, s->h_int.data(), ni * sizeof(int), cudaMemcpyHostToDevice, cs);
@@ -3038,10 +3791,24 @@ std::string ensure_device(GeomModule* s, cudaStream_t cs) {
     Q.st_row_start = I + s->off_int[31];
     Q.st_ent = I + s->off_int[32];
     Q.st_map = I + s->off_int[33];
-    if (s->n_st_list > 0) {                           // 0.8.3: masks, zeroed before every use
+    Q.row1 = I + s->off_int[38];                      // 0.8.17
+    Q.rowM = I + s->off_int[39];
+    Q.pair_u = I + s->off_int[34];                    // 0.8.8 (S2)
+    Q.pu_i = I + s->off_int[35];
+    Q.pu_j = I + s->off_int[36];
+    Q.pu_cv = I + s->off_int[37];
+    if (s->st_mask_words > 0) {                       // 0.8.5 LOCAL masks (0.8.3 q~ masks: CSR since 0.8.9), zeroed before every use
         cudaError_t e3 = cudaMalloc(&s->d_smask, static_cast<size_t>(s->st_mask_words) * sizeof(unsigned));
         if (e3 != cudaSuccess) return std::string("CUDA allocation of the Steinhardt masks: ") + cudaGetErrorString(e3);
         Q.st_mask = static_cast<unsigned*>(s->d_smask);
+    }
+    if (s->n_st_list > 0) {                           // 0.8.9: CSR offsets, cursors, lengths (rows: per enqueue, by capacity)
+        cudaError_t e5 = cudaMalloc(&s->d_scsr, (3 * static_cast<size_t>(Q.st_ctot) + 2) * sizeof(int));
+        if (e5 != cudaSuccess) return std::string("CUDA allocation of the Steinhardt CSR: ") + cudaGetErrorString(e5);
+        Q.st_coff = static_cast<int*>(s->d_scsr);
+        Q.st_ccur = Q.st_coff + Q.st_ctot + 1;
+        Q.st_cnt = Q.st_ccur + Q.st_ctot;                 // 0.8.13: zeroed with the offsets and cursors
+        Q.st_clen = Q.st_cnt + 1;
     }
     if (Q.n_st > 0) {                                 // 0.8.5: fixed-point Steinhardt forces, zeroed here and after use
         const size_t nf = 3 * static_cast<size_t>(s->n_atoms) * sizeof(long long);
@@ -3072,6 +3839,8 @@ std::string ensure_device(GeomModule* s, cudaStream_t cs) {
     Q.st_q = Q.path_coef + s->path_coef_len;
     Q.st_sum = Q.st_q + kStStride * static_cast<size_t>(Q.st_ctot);
     Q.st_lq = Q.st_sum + 2 * static_cast<size_t>(Q.n_st);
+    Q.pu_f = Q.st_q + s->st_len;                      // 0.8.8 (S2): after st_q / st_sum / st_lq
+    Q.pu_g = Q.pu_f + npu;
     s->p.pair_s = Q.pair_s;
     s->p.pair_dEds = Q.pair_s + nc;
     return "";
@@ -3307,6 +4076,20 @@ std::string parse_create(const std::string& json, GeomModule* s) {
     }
     P.n_unique = static_cast<int>(uniq.size());
     for (int u = 0; u < P.n_unique; u++) P.unique[u] = uniq[u];
+    {                                                     // 0.8.16: per-point (CV, slot) lists for the force loop
+        int n = 0;
+        for (int k = 0; k < P.n_unique + P.n_grp; k++) {
+            const int u = k < P.n_unique ? k : kMaxUnique + (k - P.n_unique);
+            P.fa_off[k] = static_cast<short>(n);
+            for (int c = 0; c < n_cv; c++)
+                for (int a = 0; a < 4; a++)
+                    if (P.cv_u[c][a] == u) P.fa_ca[n++] = static_cast<unsigned char>(4 * c + a);
+        }
+        P.fa_off[P.n_unique + P.n_grp] = static_cast<short>(n);
+        P.n_tors = 0;
+        for (int c = 0; c < n_cv; c++)
+            if (P.cv_kind[c] == 2) P.tors_cv[P.n_tors++] = static_cast<unsigned char>(c);
+    }
     const int G = static_cast<int>(s->global_names.size());
     for (int t = 0; t < n_t; t++) {
         const int c = static_cast<int>(tcv[t]), k = static_cast<int>(tkind[t]);
@@ -3340,13 +4123,113 @@ std::string parse_create(const std::string& json, GeomModule* s) {
         if (static_cast<int>(ccv.size()) > kMaxTerms)
             return "at most " + std::to_string(kMaxTerms) + " COMBINE rows, got " + std::to_string(ccv.size());
         P.n_comb = static_cast<int>(ccv.size());
-        std::vector<int> rows_of(n_cv, 0);
+        std::vector<double> cfn;                            // 0.8.14: optional row functions (trig / CVPATH rows)
+        {
+            const std::string pf = optional_list(config, "comb_func", cfn);
+            if (!pf.empty()) return pf;
+        }
+        if (!cfn.empty() && cfn.size() != ccv.size()) return "comb_func must hold one entry per COMBINE row";
+        P.any_comb_func = 0;
+        for (int r = 0; r < P.n_comb; r++) {
+            const int fn = cfn.empty() ? 0 : static_cast<int>(cfn[r]);
+            if (!cfn.empty() && (cfn[r] != fn || fn < 0 || fn > 3))
+                return "COMBINE row " + std::to_string(r) + ": comb_func must be 0 (power), 1 (cos), 2 (sin) or 3 (CVPATH)";
+            P.comb_func[r] = fn;
+            if (fn != 0) P.any_comb_func = 1;
+        }
+        {                                                   // 0.8.14: CV-space path tables
+            std::vector<double> lam, comp, nargs, nfr, args, coef, per, frames;
+            const char* pk[] = {"cp_lambda", "cp_comp", "cp_nargs", "cp_nframes", "cp_args", "cp_coef", "cp_period",
+                                "cp_frames"};
+            std::vector<double>* pl[] = {&lam, &comp, &nargs, &nfr, &args, &coef, &per, &frames};
+            for (int i = 0; i < 8; i++) {
+                const std::string pr = optional_list(config, pk[i], *pl[i]);
+                if (!pr.empty()) return pr;
+            }
+            const int n_cp = static_cast<int>(lam.size());
+            if (n_cp > kMaxCvPaths) return "at most " + std::to_string(kMaxCvPaths) + " CV-space paths, got " + std::to_string(n_cp);
+            if (comp.size() != lam.size() || nargs.size() != lam.size() || nfr.size() != lam.size())
+                return "cp_lambda, cp_comp, cp_nargs and cp_nframes must hold one entry per CV-space path";
+            P.n_cp = n_cp;
+            size_t a0 = 0, f0 = 0;
+            for (int q = 0; q < n_cp; q++) {
+                const std::string where = "CV-space path " + std::to_string(q) + ": ";
+                const int m = static_cast<int>(nargs[q]), K = static_cast<int>(nfr[q]);
+                if (nargs[q] != m || m < 1 || m > kMaxCvPathArgs)
+                    return where + "cp_nargs must be 1.." + std::to_string(kMaxCvPathArgs);
+                if (nfr[q] != K || K < 2 || K > kMaxCvPathFrames)
+                    return where + "cp_nframes must be 2.." + std::to_string(kMaxCvPathFrames);
+                if (!(std::isfinite(lam[q]) && lam[q] > 0)) return where + "cp_lambda must be finite > 0";
+                if (comp[q] != 0 && comp[q] != 1) return where + "cp_comp must be 0 (s) or 1 (z)";
+                if (args.size() < a0 + m || coef.size() < a0 + m || per.size() < a0 + m || frames.size() < f0 + K * m)
+                    return where + "cp_args / cp_coef / cp_period / cp_frames are too short";
+                P.cp_m[q] = m;
+                P.cp_k[q] = K;
+                P.cp_f0[q] = static_cast<int>(f0);
+                P.cp_comp[q] = static_cast<int>(comp[q]);
+                P.cp_lambda[q] = lam[q];
+                for (int j = 0; j < m; j++) {
+                    const int a = static_cast<int>(args[a0 + j]);
+                    if (args[a0 + j] != a || a < 0 || a >= n_cv) return where + "cp_args must index CVs of the module";
+                    if (!std::isfinite(coef[a0 + j]) || !std::isfinite(per[a0 + j]) || per[a0 + j] < 0)
+                        return where + "cp_coef must be finite and cp_period finite >= 0";
+                    P.cp_arg[q][j] = a;
+                    P.cp_c2[q][j] = coef[a0 + j] * coef[a0 + j];
+                    P.cp_period[q][j] = per[a0 + j];
+                }
+                for (size_t k = f0; k < f0 + K * m; k++)
+                    if (!std::isfinite(frames[k])) return where + "cp_frames must be finite";
+                a0 += m;
+                f0 += static_cast<size_t>(K) * m;
+            }
+            if (args.size() != a0 || coef.size() != a0 || per.size() != a0 || frames.size() != f0)
+                return "cp_args / cp_coef / cp_period / cp_frames hold more entries than the paths use";
+            s->cp_frames_host = frames;
+        }
+        std::vector<int> cp_row(P.n_cp, -1);
+        for (int r = 0; r < P.n_comb; r++)
+            if (P.comb_func[r] == 3) {
+                const int q = static_cast<int>(cpow[r]);
+                if (cpow[r] != q || q < 0 || q >= P.n_cp)
+                    return "COMBINE row " + std::to_string(r) + ": a CVPATH row needs comb_pow = a CV-space path index";
+                if (cp_row[q] >= 0) return "CV-space path " + std::to_string(q) + " is used by two COMBINE rows";
+                cp_row[q] = r;
+            }
+        for (int q = 0; q < P.n_cp; q++)
+            if (cp_row[q] < 0) return "CV-space path " + std::to_string(q) + " has no COMBINE row (comb_func 3)";
+        std::vector<int> rows_of(n_cv, 0), first_row(n_cv, -1), last_row(n_cv, -1), depth(n_cv, 0);
+        for (int r = 0; r < P.n_comb; r++) {                // pre-pass: where each combine's rows are
+            const int c = static_cast<int>(ccv[r]);
+            if (ccv[r] == c && c >= 0 && c < n_cv) {
+                if (first_row[c] < 0) first_row[c] = r;
+                last_row[c] = r;
+            }
+        }
         for (int r = 0; r < P.n_comb; r++) {
             const int c = static_cast<int>(ccv[r]), a = static_cast<int>(carg[r]);
             const std::string where = "COMBINE row " + std::to_string(r) + ": ";
             if (ccv[r] != c || c < 0 || c >= n_cv || P.cv_kind[c] != 11) return where + "comb_cv must index a CV of kind 11";
-            if (carg[r] != a || a < 0 || a >= n_cv || P.cv_kind[a] == 11)
-                return where + "comb_arg must index a CV that is not a COMBINE (no nesting)";
+            if (carg[r] != a || a < 0 || a >= n_cv) return where + "comb_arg must index a CV of the module";
+            if (P.cv_kind[a] == 11) {                       // 0.8.8: nested combine (docs/design_cvgraph.md S6)
+                if (a == c) return where + "a COMBINE cannot use itself as an argument";
+                if (first_row[a] < 0 || last_row[a] >= first_row[c])
+                    return where + "comb_arg " + std::to_string(a) + " is a COMBINE whose rows must all come before the "
+                           "rows of CV " + std::to_string(c) + " (rows in topological order)";
+                depth[c] = std::max(depth[c], depth[a] + 1);
+            }
+            if (P.comb_func[r] == 3) {                     // 0.8.14: every argument of the path, as comb_arg above
+                const int q = static_cast<int>(cpow[r]);
+                if (P.cp_m[q] > 0 && P.cp_arg[q][0] != a) return where + "comb_arg of a CVPATH row must be its first argument";
+                for (int j = 0; j < P.cp_m[q]; j++) {
+                    const int b = P.cp_arg[q][j];
+                    if (P.cv_kind[b] != 11) continue;
+                    if (b == c) return where + "a COMBINE cannot use itself as an argument";
+                    if (first_row[b] < 0 || last_row[b] >= first_row[c])
+                        return where + "cp_args " + std::to_string(b) + " is a COMBINE whose rows must all come before "
+                               "the rows of CV " + std::to_string(c) + " (rows in topological order)";
+                    depth[c] = std::max(depth[c], depth[b] + 1);
+                }
+            }
             for (double v : {ccoef[r], coff[r], cpow[r], cper[r]})
                 if (!std::isfinite(v)) return where + "coefficient, offset, power and period must be finite";
             if (cper[r] < 0) return where + "comb_period must be >= 0";
@@ -3358,8 +4241,16 @@ std::string parse_create(const std::string& json, GeomModule* s) {
             P.comb_period[r] = cper[r];
             rows_of[c]++;
         }
-        for (int c = 0; c < n_cv; c++)
+        for (int c = 0; c < n_cv; c++) {
             if (P.cv_kind[c] == 11 && rows_of[c] == 0) return "CV " + std::to_string(c) + " (kind 11) has no comb_* row";
+            if (rows_of[c] > 0 && last_row[c] - first_row[c] + 1 != rows_of[c])
+                return "the comb_* rows of CV " + std::to_string(c) + " must be contiguous";
+        }
+        P.n_comb_layers = 0;                                // 0.8.8: a row's layer = its combine's depth
+        for (int r = 0; r < P.n_comb; r++) {
+            P.comb_layer[r] = depth[P.comb_cv[r]];
+            P.n_comb_layers = std::max(P.n_comb_layers, P.comb_layer[r] + 1);
+        }
     }
     for (auto* l : {&sb, &sk, &sper})
         if (static_cast<int>(l->size()) != n_s) return "every spring_* list must hold one entry per spring";
@@ -3499,13 +4390,13 @@ molink_status molink_module_create(const molink_manifest_desc* desc, molink_modu
         delete s;
         return MOLINK_ERR_INVALID_ARG;
     }
-    s->describe_json = "{\"name\":\"ost_geom_bias\",\"version\":\"0.8.7\",\"variant\":\"native_cuda\",\"abi\":\"0.1\","
+    s->describe_json = "{\"name\":\"ost_geom_bias\",\"version\":\"0.8.19\",\"variant\":\"native_cuda\",\"abi\":\"0.1\","
                        "\"n_atoms\":" + std::to_string(s->n_atoms) + ",\"n_cv\":" + std::to_string(s->p.n_cv) +
                        ",\"n_terms\":" + std::to_string(s->p.n_terms) + ",\"n_globals\":" +
                        std::to_string(s->global_names.size()) + ",\"pbc\":" + (s->any_pbc ? "true" : "false") + ",\"n_springs\":" +
                        std::to_string(s->p.n_springs) + ",\"table_dim\":" + std::to_string(s->p.table_dim) +
                        ",\"n_pb\":" + std::to_string(s->p.n_pb) + ",\"table_len\":" + std::to_string(s->table_len) + ",\"n_pair_cv\":" +
-                       std::to_string(s->q.n_pcv) + ",\"n_pairs\":" + std::to_string(s->q.n_pairs) + ",\"n_rmsd\":" +
+                       std::to_string(s->q.n_pcv) + ",\"n_pairs\":" + std::to_string(s->q.n_pairs) + ",\"n_unique_pairs\":" + std::to_string(s->q.n_pu) + ",\"n_rmsd\":" +
                        std::to_string(s->q.fent0) + ",\"n_path\":" + std::to_string(s->q.n_path) + ",\"n_path_frames\":" +
                        std::to_string(s->q.n_fent) + ",\"n_steinhardt\":" + std::to_string(s->q.n_st) + ",\"n_hydration\":" + std::to_string(s->q.n_hyd) +
                        ",\"n_groups\":" + std::to_string(s->p.n_grp) + ",\"n_combine_rows\":" + std::to_string(s->p.n_comb) + "}";
@@ -3657,6 +4548,17 @@ molink_status molink_module_enqueue(molink_module* m, molink_stream stream, cons
         std::string dev;
         if (s->q.n_pcv > 0 || s->q.n_path > 0 || s->q.n_st > 0) dev = ensure_device(s, cs);
         if (dev.empty() && s->gq.n_grp > 0) dev = ensure_groups(s, cs);
+        if (dev.empty() && s->p.n_cp > 0 && !s->d_cpf) {   // 0.8.14: CV-space path frames, once
+            const size_t nb = s->cp_frames_host.size() * sizeof(double);
+            cudaError_t e = cudaMalloc(&s->d_cpf, nb);
+            if (e == cudaSuccess) e = cudaMemcpyAsync(s->d_cpf, s->cp_frames_host.data(), nb, cudaMemcpyHostToDevice, cs);
+            if (e != cudaSuccess) {
+                if (s->d_cpf) cudaFree(s->d_cpf);
+                s->d_cpf = nullptr;
+                dev = std::string("CUDA allocation / upload of the CV-space path frames: ") + cudaGetErrorString(e);
+            }
+        }
+        P.cp_frames = static_cast<const double*>(s->d_cpf);
         if (!dev.empty()) {
             s->last_error = dev;
             status = MOLINK_ERR_DEVICE;
@@ -3679,32 +4581,90 @@ molink_status molink_module_enqueue(molink_module* m, molink_stream stream, cons
             Q.nb_capacity = static_cast<long long>(s->nb_pairs.nbytes / (2 * sizeof(int)));
             const float* pos = static_cast<const float*>(s->pos.ptr);
             float* frc = static_cast<float*>(s->forces.ptr);
-            cudaError_t err = cudaMemsetAsync(s->forces.ptr, 0, s->forces.nbytes, cs);
+            // 0.8.18: the force buffer is cleared on cs right after the fork (below), not before it: the branches do not
+            // touch it and nothing before geomBiasKernel writes it, and a clear in front delayed the fork (5090 C5 async:
+            // 1-27 us under contention). v7 put it after the branch launches, which placed it right before pairReduce,
+            // on the critical path (C5 async: 143 -> 151 us). Same stream order for every writer of frc: same results.
+            cudaError_t err = cudaSuccess, frc_err = cudaSuccess;
+            bool frc_cleared = false;
+            cudaError_t csr_err = cudaSuccess;            // 0.8.9: allocation of the Steinhardt CSR rows
             if (err == cudaSuccess && (Q.n_pcv > 0 || Q.n_path > 0 || Q.n_st > 0)) {
+                // 0.8.17: branch b runs on br[b] when it has work, forked from cs; join events recorded at its end
+                const bool use[3] = {Q.n_msd > 0, Q.n_hyd > 0, Q.n_st > 0};
+                cudaStream_t sb[3] = {cs, cs, cs};
+                if (use[0] || use[1] || use[2]) {
+                    if (!s->ev_fork) {                         // once per module (lazily: the Context's device is current)
+                        err = cudaEventCreateWithFlags(&s->ev_fork, cudaEventDisableTiming);
+                        // 0.8.18: branch streams at the device's greatest priority, so that their blocks are scheduled
+                        // ahead of OpenMM's nonbonded / PME when they overlap (MOLINK async execution, PTP1B C5
+                        // timeline: the MOLINK chain is the critical path there). Scheduling only: same results.
+                        int prio_lo = 0, prio_hi = 0;
+                        if (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) != cudaSuccess) {
+                            prio_hi = 0;
+                            (void) cudaGetLastError();
+                        }
+                        for (int b = 0; b < 3 && err == cudaSuccess; b++) {
+                            err = cudaStreamCreateWithPriority(&s->br[b], cudaStreamNonBlocking, prio_hi);
+                            if (err == cudaSuccess) err = cudaEventCreateWithFlags(&s->ev_br[b], cudaEventDisableTiming);
+                        }
+                    }
+                    if (err == cudaSuccess) err = cudaEventRecord(s->ev_fork, cs);
+                    for (int b = 0; b < 3 && err == cudaSuccess; b++)
+                        if (use[b]) {
+                            err = cudaStreamWaitEvent(s->br[b], s->ev_fork, 0);
+                            sb[b] = s->br[b];
+                        }
+                }
+                if (err == cudaSuccess) {                      // 0.8.18 (see above): after the fork, before pair / ss
+                    frc_err = cudaMemsetAsync(s->forces.ptr, 0, s->forces.nbytes, cs);
+                    frc_cleared = true;
+                }
+                if (err == cudaSuccess) {
+                if (Q.pair_share && Q.n_pu > 0) pairSharedKernel<<<(Q.n_pu + 255) / 256, 256, 0, cs>>>(pos, Q);   // 0.8.8
                 if (Q.n_pairs > 0) pairValueKernel<<<Q.n_pairs / kReduceThreads, kReduceThreads, 0, cs>>>(pos, Q);
                 if (Q.n_seg > 0 && Q.ss_any_drmsd) ssKernel<<<Q.n_seg, 128, 0, cs>>>(pos, Q);
                 if (Q.n_seg > 0 && Q.ss_any_rmsd) ssRmsdKernel<<<Q.n_seg, 32, 0, cs>>>(pos, Q);   // 0.8.1
-                if (Q.n_msd > 0) msdKernel<<<Q.n_msd, kMsdThreads, 0, cs>>>(pos, Q);
+                if (Q.n_msd > 0) msdKernel<<<Q.n_msd, kMsdThreads, 0, sb[0]>>>(pos, Q);
                 if (Q.n_hyd > 0 && s->n_list_cv > 0) {     // 0.7.0: masks from the neighbor lists
-                    cudaMemsetAsync(Q.hyd_mask, 0, static_cast<size_t>(Q.hyd_wtot) * kHydMaxTiles * sizeof(unsigned), cs);
+                    cudaMemsetAsync(Q.hyd_mask, 0, static_cast<size_t>(Q.hyd_wtot) * kHydMaxTiles * sizeof(unsigned), sb[1]);
                     const int grid = static_cast<int>(std::min<long long>((Q.nb_capacity + 255) / 256, 65535));
                     for (int k = 0; k < Q.n_hyd; k++)
-                        if (Q.hyd_list[k] >= 0) hydMaskKernel<<<grid > 0 ? grid : 1, 256, 0, cs>>>(Q, k);
+                        if (Q.hyd_list[k] >= 0) hydMaskKernel<<<grid > 0 ? grid : 1, 256, 0, sb[1]>>>(Q, k);
                 }
                 if (Q.n_hyd > 0) {
-                    hydKernel<<<Q.hyd_nblk, 32 * kHydWarps, 0, cs>>>(pos, Q);
-                    hydSoluteKernel<<<(Q.hyd_ltot + 3) / 4, 128, 0, cs>>>(Q);   // 4 warps = 4 solute atoms per block
+                    hydKernel<<<Q.hyd_nblk, 32 * kHydWarps, 0, sb[1]>>>(pos, Q);
+                    hydSoluteKernel<<<(Q.hyd_ltot + 3) / 4, 128, 0, sb[1]>>>(Q);   // 4 warps = 4 solute atoms per block
                 }
-                if (Q.n_pcv > 0) pairReduceKernel<<<Q.n_pcv, kReduceThreads, 0, cs>>>(Q);
-                if (Q.n_path > 0) pathKernel<<<Q.n_path, 32, 0, cs>>>(Q);   // 0.8.0
-                if (Q.n_st > 0 && s->n_st_list > 0) {          // 0.8.3: masks from the neighbor lists
-                    cudaMemsetAsync(Q.st_mask, 0, static_cast<size_t>(s->st_mask_words) * sizeof(unsigned), cs);
+                const cudaStream_t cs_main = cs;               // 0.8.17: the Steinhardt chain below runs on sb[2]
+                {
+                const cudaStream_t cs = sb[2];
+                if (Q.n_st > 0 && s->n_st_list > 0) {          // 0.8.9: per-centre CSR (q~) + 0.8.5 LOCAL masks
+                    const long long need = 2 * Q.nb_capacity;  // each listed pair: at most two (centre, row) entries
+                    if (need > s->scrow_cap) {                 // grows with the neighbor buffer (rare)
+                        if (s->d_scrow) cudaFree(s->d_scrow);
+                        if (s->d_sstage) cudaFree(s->d_sstage);
+                        s->d_scrow = s->d_sstage = nullptr;
+                        s->scrow_cap = 0;
+                        const size_t nn = static_cast<size_t>(need > 0 ? need : 1);
+                        err = cudaMalloc(&s->d_scrow, nn * sizeof(int));
+                        if (err == cudaSuccess) err = cudaMalloc(&s->d_sstage, nn * sizeof(int2));   // 0.8.13
+                        if (err == cudaSuccess) s->scrow_cap = need;
+                    }
+                    csr_err = err;                             // sticky: the kernels below see capacity 0 and add nothing
+                    Q.st_crow = static_cast<int*>(s->d_scrow);
+                    Q.st_stage = static_cast<int2*>(s->d_sstage);
+                    Q.st_crow_cap = s->scrow_cap;
+                    if (s->st_mask_words > 0)
+                        cudaMemsetAsync(Q.st_mask, 0, static_cast<size_t>(s->st_mask_words) * sizeof(unsigned), cs);
+                    cudaMemsetAsync(Q.st_coff, 0, (2 * static_cast<size_t>(Q.st_ctot) + 2) * sizeof(int), cs);   // + cursors, counter
                     const int grid = static_cast<int>(std::min<long long>((Q.nb_capacity + 255) / 256, 65535));
                     for (int k = 0; k < Q.n_st; k++)
-                        if (Q.st_list[k] >= 0) {
-                            stMaskKernel<<<grid > 0 ? grid : 1, 256, 0, cs>>>(Q, k);
-                            if (Q.st_llist[k] >= 0) stLMaskKernel<<<grid > 0 ? grid : 1, 256, 0, cs>>>(Q, k);   // 0.8.5
-                        }
+                        if (Q.st_list[k] >= 0) stCsrCountKernel<<<grid > 0 ? grid : 1, 256, 0, cs>>>(pos, Q, k);
+                    stCsrScanKernel<<<1, 1024, 0, cs>>>(Q.st_coff, Q.st_ctot + 1);
+                    stCsrFillKernel<<<1024, 256, 0, cs>>>(Q);   // 0.8.13: the staged entries only (grid-stride; their count is on the device)
+                    for (int k = 0; k < Q.n_st; k++)
+                        if (Q.st_list[k] >= 0 && Q.st_llist[k] >= 0) stLMaskKernel<<<grid > 0 ? grid : 1, 256, 0, cs>>>(Q, k);   // 0.8.5
+                    stCsrSortKernel<<<(Q.st_ctot + kCsrWarps - 1) / kCsrWarps, 32 * kCsrWarps, 0, cs>>>(Q);
                 }
                 if (Q.n_st > 0) {                              // 0.8.3 v5: kStCPW centres per warp
                     stCentreKernel<<<(Q.st_ctot + kStWarps * kStCPW - 1) / (kStWarps * kStCPW), 32 * kStWarps, 0, cs>>>(pos, Q);
@@ -3712,18 +4672,32 @@ molink_status molink_module_enqueue(molink_module* m, molink_stream stream, cons
                         stLocalKernel<<<(Q.st_ctot + kStWarps - 1) / kStWarps, 32 * kStWarps, 0, cs>>>(pos, Q);
                     stSumKernel<<<Q.n_st, 256, 0, cs>>>(Q);
                 }
+                }
+                // 0.8.17: joins. pairReduce reads the partials of pair / ss (cs), msd and hydration; path the msd ones;
+                // geomBias (below) the Steinhardt values
+                for (int b = 0; b < 3; b++)
+                    if (use[b] && sb[b] != cs_main) cudaEventRecord(s->ev_br[b], sb[b]);
+                for (int b = 0; b < 2; b++)
+                    if (use[b] && sb[b] != cs_main) cudaStreamWaitEvent(cs_main, s->ev_br[b], 0);
+                if (Q.n_pcv > 0) pairReduceKernel<<<Q.n_pcv, kReduceThreads, 0, cs_main>>>(Q);
+                if (Q.n_path > 0) pathKernel<<<Q.n_path, 32, 0, cs_main>>>(Q);   // 0.8.0
+                if (use[2] && sb[2] != cs_main) cudaStreamWaitEvent(cs_main, s->ev_br[2], 0);
                 err = cudaGetLastError();
+                if (err == cudaSuccess) err = csr_err;
+                if (err == cudaSuccess) err = frc_err;
+                }
             }
+            if (err == cudaSuccess && !frc_cleared) err = cudaMemsetAsync(s->forces.ptr, 0, s->forces.nbytes, cs);
             if (err == cudaSuccess && G.n_grp > 0) {
                 groupKernel<<<G.n_grp, kReduceThreads, 0, cs>>>(pos, G);
                 err = cudaGetLastError();
             }
             if (err == cudaSuccess) {
-                geomBiasKernel<<<1, 1, 0, cs>>>(pos, P, frc, static_cast<double*>(s->energy.ptr), static_cast<double*>(s->cv.ptr));
+                geomBiasKernel<<<1, kGeomThreads, 0, cs>>>(pos, P, frc, static_cast<double*>(s->energy.ptr), static_cast<double*>(s->cv.ptr));
                 err = cudaGetLastError();
             }
             if (err == cudaSuccess && Q.n_st > 0) {        // 0.8.2: Steinhardt forces (after geomBiasKernel's dE/dQ)
-                stForceKernel<<<(Q.st_ctot + kStWarps - 1) / kStWarps, 32 * kStWarps, 0, cs>>>(pos, Q);   // 0.8.5: per centre
+                stForceKernel<<<(Q.st_ctot + kStWarps * kStFPW - 1) / (kStWarps * kStFPW), 32 * kStWarps, 0, cs>>>(pos, Q);   // 0.8.5: per centre
                 stApplyKernel<<<(Q.st_nrows + 255) / 256, 256, 0, cs>>>(Q, frc);
                 err = cudaGetLastError();
             }
@@ -3732,7 +4706,8 @@ molink_status molink_module_enqueue(molink_module* m, molink_stream stream, cons
                 err = cudaGetLastError();
             }
             if (err == cudaSuccess && Q.n_rows > 0) {
-                pairForceKernel<<<(Q.n_rows + 3) / 4, 128, 0, cs>>>(Q, frc);   // 4 warps = 4 rows per block
+                if (Q.n_row1 > 0) pairForceRow1Kernel<<<(Q.n_row1 + 127) / 128, 128, 0, cs>>>(Q, frc);   // 0.8.17
+                if (Q.n_rowM > 0) pairForceKernel<<<(Q.n_rowM + 3) / 4, 128, 0, cs>>>(Q, frc);   // 4 warps = 4 rows per block
                 err = cudaGetLastError();
             }
             if (err == cudaSuccess && G.n_rows > 0) {
