@@ -1,0 +1,165 @@
+system:
+  loader: openmm_xml
+  system: /home/cyanus/openmm-ES_local/experiments/2026-11-22_ptp1b_system/open/system.xml
+  pdb: /home/cyanus/openmm-ES_local/experiments/2026-11-22_ptp1b_system/open/equil.pdb
+cvs:
+- name: dwpd
+  kind: distance
+  atoms:
+  - 179:CA
+  - 213:CA
+- name: rwpd
+  kind: rmsd
+  atoms:
+  - 179:N
+  - 179:CA
+  - 179:C
+  - 180:N
+  - 180:CA
+  - 180:C
+  type: optimal
+  reference:
+  - - 4.1527
+    - 2.2704999999999997
+    - 1.4754
+  - - 4.1665
+    - 2.1264
+    - 1.4885
+  - - 4.0312
+    - 2.0736
+    - 1.5366
+  - - 3.9762999999999997
+    - 1.9746
+    - 1.4665
+  - - 3.8461
+    - 1.9182
+    - 1.5028000000000001
+  - - 3.7359
+    - 2.0215
+    - 1.4835
+- name: p180psi
+  kind: torsion
+  atoms: psi:178
+- name: d181phi
+  kind: torsion
+  atoms: phi:179
+- name: d181psi
+  kind: torsion
+  atoms: psi:179
+- name: f182phi
+  kind: torsion
+  atoms: phi:180
+- name: f182psi
+  kind: torsion
+  atoms: psi:180
+- name: g183psi
+  kind: torsion
+  atoms: psi:181
+- name: cp180psi
+  kind: trig
+  args:
+  - p180psi
+  function: cos
+- name: sp180psi
+  kind: trig
+  args:
+  - p180psi
+  function: sin
+- name: cd181phi
+  kind: trig
+  args:
+  - d181phi
+  function: cos
+- name: sd181phi
+  kind: trig
+  args:
+  - d181phi
+  function: sin
+- name: cd181psi
+  kind: trig
+  args:
+  - d181psi
+  function: cos
+- name: sd181psi
+  kind: trig
+  args:
+  - d181psi
+  function: sin
+- name: cf182phi
+  kind: trig
+  args:
+  - f182phi
+  function: cos
+- name: sf182phi
+  kind: trig
+  args:
+  - f182phi
+  function: sin
+- name: cf182psi
+  kind: trig
+  args:
+  - f182psi
+  function: cos
+- name: sf182psi
+  kind: trig
+  args:
+  - f182psi
+  function: sin
+- name: cg183psi
+  kind: trig
+  args:
+  - g183psi
+  function: cos
+- name: sg183psi
+  kind: trig
+  args:
+  - g183psi
+  function: sin
+- name: q266chi1
+  kind: torsion
+  atoms:
+  - 264:N
+  - 264:CA
+  - 264:CB
+  - 264:CG
+- name: q266chi2
+  kind: torsion
+  atoms:
+  - 264:CA
+  - 264:CB
+  - 264:CG
+  - 264:CD
+biases:
+- name: op
+  kind: opes_metad
+  cvs:
+  - dwpd
+  - rwpd
+  sigma:
+  - 0.03
+  - 0.005
+  barrier: 50.0
+  pace: 500
+  temperature: 310.0
+  grid_min:
+  - 0.4
+  - 0.0
+  grid_max:
+  - 2.5
+  - 0.3
+  grid_bin:
+  - 210
+  - 150
+sidecar:
+  method: opes
+  update_stride: 1
+run:
+  platform: CUDA
+  precision: mixed
+  segment_steps: 500
+  checkpoint_every: 20
+  temperature_K: 310
+  friction_per_ps: 1.0
+  timestep_ps: 0.002
+  seed: 20261123
+  force_backend: molink

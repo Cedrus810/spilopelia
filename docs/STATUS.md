@@ -1,11 +1,233 @@
-# openmm-ES status (paper update 2026-11-15; implementation records through 2026-11-14)
+# openmm-ES status (snapshot 2026-11-23)
 
 Design baseline: `OpenMM_ES_Plan_v0.3.md`; physics and timing: `docs/physics_contract.md` and `docs/protocol.md`.
-Start from `docs/HANDOVER_2026-11-13.md` (documents / paper) and `docs/HANDOVER_2026-11-14.md` (implementation: A6 closed incl. local_q4 / local_q6; source = `build/molink/` = 0.8.5, swapped 2026-11-14 19:36; before that `docs/HANDOVER_2026-11-13_pm.md`). The Atlas is the long-term candidate map; `docs/design_molink_leg.md`
-records implementation order. The current snapshot below supersedes present-tense statements in older dated records.
-The 11-15 paper update consolidates existing records through 11-14; it adds manuscript/SI prose and offline figures, with no new runtime changes, builds, GPU tests or simulations.
+Latest handover: `docs/HANDOVER_2026-11-24.md`; all handovers are indexed (newest first) in "Handover index" below.
+Long-term CV map: `spilopelia_GPU_CV_Atlas_2026-11-10.md`; MOLINK implementation order: `docs/design_molink_leg.md`;
+open tasks: `TODOLIST.md` (1120 / 1122) and `CODE_GAPS_2026-11-20.md`.
+This snapshot supersedes present-tense statements in older dated records, older handovers and the "Snapshot history"
+section (the per-version snapshots 0.8.5 → 0.8.15 and the 11-14 work order were moved there on 2026-11-23, unchanged).
 
-## Current snapshot
+## Current snapshot (2026-11-23)
+
+- **Native module:** source and `build/molink/` = `ost_geom_bias` **0.8.19** (= build_v9, swapped 2026-11-25, user "可以";
+  0.8.18 backup `experiments/2026-11-24_layer_streams/build_molink_0.8.18_backup/`; 0.8.17 backup `experiments/2026-11-24_layer_streams/build_molink_0.8.17_backup/`; 0.8.16 backup `experiments/2026-11-24_layer_streams/build_molink_0.8.16_backup/`; 0.8.15 backup
+  `experiments/2026-11-23_c2_torsion_perf/build_molink_0.8.15_backup/`; 0.8.13 backup
+  `experiments/2026-11-22_geombias_split/build_molink_0.8.13_backup/`). What each of 0.8.8–0.8.15 changed is
+  in "Snapshot history" below and in the project `CLAUDE.md`.
+- **Runtime:** `transport/`, `sidecar_client`, `state_store`, `sidecar/process` forward to `molink.runtime` (R5 / R1; R2
+  implemented 11-20, `docs/plan_r5_runtime_switch.md`); run with `PYTHONPATH=src:/home/ruigengji/molink`.
+- **Application = PTP1B (TODOLIST 1120):** paper check (Yeh 2023 JCIM; SI not read), system 1SUG / 2CM2 (2–284,
+  48.6k atoms), CV ladder C1–C5 and two-state boxes (`docs/design_ptp1b_cv.md`); base code B1 `trig`, B2 `cvpath`,
+  B3 `om_sampling.bench`, B4 `om_sampling.analysis.opes_dg` done (`docs/design_ptp1b_base.md`). Model without α7
+  (the user can rebuild α7 with MODELLER).
+- **1120-04 benchmark (fulda RTX 5090, module 0.8.15, ms/step):** OpenMM 0.209; MOLINK C1–C5 0.226 / 0.248 / 0.260 /
+  0.272 / 0.315; PLUMED best 0.404 / 0.515 / 0.725 / 0.768 / unsupported (hydration); TorchForce 0.648 → 1.409. Full
+  adaptive job (C3 + OPES): MOLINK ≈ 0.29, PLUMED 0.714, TorchForce ≈ 1.53. `experiments/2026-11-22_bench_ptp1b_v2/`.
+  1120-07 sharing ablation: only the high-overlap W-share case gains (CV cost −11%); PTP1B layers share 1.6%, no gain
+  (`experiments/2026-11-22_ablation/`).
+- **1120-05 pilot round 1 (analysed 2026-11-23; PBS yayoi02/03 RTX 3090, group A OPES(dwpd, rwpd), 3 seeds × 2 starts
+  × 50 ns):** 4 finished, open_s2 / open_s3 stopped by CVOutsideGridError (dwpd > 2.5 nm, no upper wall). 0 round trips;
+  ΔG undefined. Unbiased σ runs stopped at 19:41, cause unknown. `experiments/2026-11-22_ptp1b_pilot/RESULTS.md`.
+- **1120-05 pilot round 2 (user "可以跑", Q1–Q6 as suggested; PBS yayoi05 / 06 RTX 3090, yayoi31 / 32 RTX 4080 SUPER,
+  started 11-23 05:00):** read-only log check 11-23 14:56:
+  - group A (OPES dwpd, rwpd + dwpd upper wall): 5 of 6 reached 25,000,000 steps (50 ns) with 0 resyncs; A_closed_s2 at
+    step 20,840,000 and its log was still growing (14:55:50).
+  - group B (with `s_PDFG` cvpath): **all 6 stopped with `OpenMMException: Particle coordinate is NaN`** at steps
+    1.11 M – 6.15 M (2.2–12.3 ns). Read-only check (11-23): root cause not found; B differs from A only by the
+    cvpath `spdfg` bias (first long MD with cvpath forces); hypotheses and the replay check in RESULTS.md. Per-step replays of all 6 (4080 SUPER, 12,000 steps each, not bitwise): no NaN; force
+    spikes up to 73,330 kJ/mol/nm on Phe182 N only when z is large and s jumps between path ends
+    (`experiments/2026-11-23_ptp1b_nan/RESULTS.md`); FD check (183): forces match to 1e-3 near the path; far from the path (z ~ 6.5) FD only
+    starts converging at h = 1e-5 nm (bias extremely stiff), H2 not excluded. Closed here per the user's direction.
+  - `opes_dg` analysis of round 2 not run yet. `experiments/2026-11-23_ptp1b_pilot2/` (PLAN.md, RESULTS.md, `opes/*.log`).
+- **1120-08 multi-bias / multi-walker (2026-11-23; design_multibias §5 suggestions, built after the user's "你负责 继续干
+  openmm-ES 部分的代码 工作"):** multi-walker OPES_METAD (`on_round`, code from 11-22 evening) accepted: vs PLUMED
+  WALKERS_MPI 4 passed, 2-walker ala2 runner (strict bitwise, crash / relaunch bitwise, async once) 4 passed.
+  New method `composite` (OPES / MetaD components, `PathBMulti` on both legs, `api` wiring, `opes_dg` sum of
+  components): strict == independent reference bitwise, crash + resume bitwise (Reference and MOLINK CUDA), each
+  component vs PLUMED identical, MOLINK vs TorchForce within bound, Job on both backends. Contract §5.1f, §6;
+  `experiments/2026-11-23_opes_multiwalker/RESULTS.md`. PTP1B composite smoke (181, 2080 Ti, user "你冒烟"):
+  OPES(dwpd, rwpd) pace 500 + OPES(spdfg) pace 1000 + wall, 50,000 steps clean, ~1,250 steps/s at the end
+  (`experiments/2026-11-23_ptp1b_composite_smoke/`). Not yet: frozen components, multi-walker composite.
+- **Module 0.8.16 candidate (2026-11-23, user "你可以做加速线路"; `experiments/2026-11-23_c2_torsion_perf/`):**
+  geomBiasKernel: energy terms / chain products per thread (thread 0 only accumulates), per-point force lists, torsion
+  angle and gradient in two warps, sincos for trig rows. Bitwise = 0.8.15 on 10 PTP1B variants (walls, nested
+  combine); C2's 20 CVs geomBias 39.4 -> 24.4 us/step on 2080 Ti (whole step unchanged there: overlapped);
+  tests/molink 208 passed (181). Swapped into `build/molink/` 2026-11-24 11:33 (user "是的"); 0.8.15 backup in that experiment dir.
+  5090 (fulda, run by molink-72 with their ptp1b_c2.py, 17:52): ost per-step add-on 19.1 -> 12.1 us (-37%), KERNELCRAFT
+  fused 9.3; parity PASS (molink `experiments/2026-11-23_md2_torsion/RESULTS.md` §2c).
+- **Module 0.8.17 (swapped into build/molink 2026-11-24 20:17, user "可以"; 2026-11-24, C3–C5 line, user "是的 走 c3-5 开始处理"; `experiments/2026-11-24_layer_streams/`):**
+  msd / hydration / Steinhardt chains on module-owned streams (fork / join events), kernels unchanged. fulda 5090:
+  bitwise = 0.8.16 on 10 variants; wall/step C3 214.8 -> 206.7, C5 270.4 -> 250.7 us (-7.3%); + hydKernel float prefilter /
+  tile skips (build_v2, bitwise): C5 270.0 -> 233.7 us (-13.4%), hydKernel 28.2 -> 11.9 us; + pairForce one-entry rows per thread (build_v3, bitwise):
+  C5 223.4 us (-17.3% vs 0.8.16), C3 208.2 (v2 206.5); full tests/molink regression of build_v3: 208 passed (fulda, 12:54).
+  + msdKernel reduce / scan level skips and compile-time reduce width (build_v5 = **current source**, 17:51; bitwise =
+  0.8.16 on 10 variants on 181 and 5090): msdKernel C1 16.3 -> 12.3, C5 17.8 -> 15.1 us; wall C1 193.3 -> 191.8, C5
+  unchanged (hydration chain as long as msd); msd's thread-0 QCP (~15k cycles) is the bitwise floor. build_v5
+  regressed 19:48-20:07 on fulda: 208 passed. MOLINK async execution (molink build async-20261124T174236, bench key
+  molink_async; C5 forces bitwise on / off): 5090 sync -> async C3 206.7 -> 192.7, C5 223.2 -> 216.7 us (cause of the small C5
+  gain not looked at -> found: nonbonded / PME and MOLINK compete, MOLINK becomes the critical path; stream priority
+  (module v6 + molink option) no effect, nonbonded's 680 blocks are resident first). **Source = 0.8.18 candidate v8**
+  (branch stream priority + force clear right after the fork; bitwise on 181; tests/molink 208 passed on fulda 22:20; swapped into build/molink 2026-11-24 22:55, user "可以").
+  With molink build async-20261124T204854 (no side-stream memset) + v8, async: C5 201.7, C3 188.6 us (5090; 0.8.16 sync
+  270.0 / 214.7); the C5 critical path is now geomBias (40 us under nonbonded contention). `run.molink_async`
+  (api, default off, not in the identity; tests/molink/test_molink_async.py 3 passed on 181 with the async build).
+  **Source = 0.8.19 candidate v9** (geomBias thread-0 work spread, bitwise on 181; C5 async 201.8 -> 198.5 us; tests/molink
+  209 passed / 2 skipped on fulda 2026-11-25 03:23; swapped into build/molink 2026-11-25, user "可以"). Composite frozen components
+  (sidecar.frozen_after_step) and multi-walker composite (design_multibias §3a, user "可以") done 11-25 (contract §5.1f,
+  §6 "Composite"); 1120-08 has evidence for every completion item.
+  PTP1B full Job (C3 + OPES, fulda 5090, 0.8.19, 2026-11-25): MD loop 263.0 us/step sync -> 243.0 async (+8.3%
+  throughput), Job.run() 55k steps 17.6 -> 16.4 s (`experiments/2026-11-25_ptp1b_job_async/`).
+  Composite job (2 OPES tables + wall): 307.2 -> 272.8 us/step. PLUMED (best, 1 thread): C3 + OPES 708 us/step
+  (MOLINK async 2.92x faster), composite 473 us/step (1.73x).
+  Also unanswered: sync cudaMemset in ensure_device ->
+  cudaMemsetAsync on the given stream (molink async execution uses a non-blocking stream); C1 / C2 +1 us = within
+  noise (single runs; user "这俩是误差"). Remaining MOLINK critical path at C5 ~100 us:
+  hydration chain ~37, geomBias 24, pairForce 14.6, serial with computeNonbonded 53 (plugin-level overlap = molink).
+- **Machines (user 2026-11-23 "别 183  跑  181"):** tests and GPU checks on 181, not 183.
+- **molink sync (11-23, molink-72 reply, not verified here):** nothing blocks molink on openmm-ES. M-D stage 2
+  (KERNELCRAFT operators) base D1–D6 done (molink `experiments/2026-11-22_md2_foundation/`), not scheduled: on the
+  0.8.15 PTP1B numbers it estimates at most ~10 µs/step (~3%) gain; waiting for the user (stop vs. torsion + cos / sin
+  demo). Claude first read the user's "可以" as "stop" — **wrong**: the user told molink directly on 11-23
+  "molink 做"二面角 + cos / sin"示范" (relayed by molink-72, not seen here). molink builds KERNELCRAFT operators for the
+  PTP1B C2 torsions + trig (contract §1, §1.6) and compares with OpenMM native and ost_geom_bias 0.8.15 on 180;
+  nothing needed from openmm-ES now.
+  Done 11-23 (molink-72 report, not verified here): KERNELCRAFT `cv_torsion_bias` (φ, c·cos / c·sin), on 180 / 2080 Ti
+  for the 20 C2 CVs of PTP1B: same energies / forces as ost_geom_bias 0.8.15; per-step add-on KERNELCRAFT fused +30.1,
+  ost_geom_bias +37.4, unfused +133, OpenMM native +543 µs (base 555); molink `experiments/2026-11-23_md2_torsion/`.
+  Repeated on fulda RTX 5090 (16:56–16:57, molink-72 report, not verified here; base 208 µs/step, 10 × 2000 steps):
+  KERNELCRAFT fused +8.2, ost_geom_bias 0.8.15 +19.1, unfused +102, OpenMM native +439 µs/step; four-way parity PASS,
+  fused == ost_geom_bias energies / forces. Lead for acceleration: on this 20-torsion/trig set our module costs ~2.3x the
+  fused KERNELCRAFT operator (cause not examined). The three R2 interface suggestions are only noted in molink `docs/RUNTIME_DESIGN.md`, not scheduled.
+- **Commit drafts:** the newest in `.commit_drafts/` is `2026-11-18_1630_AC_molink_leg_new_methods.md`; nothing after
+  that has a draft (waiting for the user to confirm).
+
+### Representative performance evidence
+
+All rows below are DHFR 23,558 atoms, CUDA mixed, RTX 5090. Keep integration-loop throughput, whole `Job.run()`
+wall time and CV/bias overhead separate. Reported ranges/uncertainties live in the linked experiment reports.
+
+| Workload | Recorded result | Scope / evidence |
+|---|---|---|
+| 2D phi/psi WT-MetaD | MOLINK 1098 vs openmm-plumed (8 threads) 579 ns/day; 1.90x loop throughput | 5 rotated rounds; our loop includes Sidecar, commits and background checkpoints; whole MOLINK Job median 840 ns/day. `experiments/2026-11-05_metad_profile/RESULTS.md` |
+| 1D coordination WT-MetaD, ~1e5 pairs | MOLINK 1041 vs PLUMED (16 threads) 410 ns/day; 2.54x loop throughput | 3 rotated rounds; PLUMED stretches its switch, so definitions differ slightly. `experiments/2026-11-07_metad_coordination/RESULTS.md` |
+| OPTIMAL RMSD, 159 CA / 1268 heavy atoms | Native overhead +0.040 / +0.077 ms/step; PLUMED +0.149–0.177 | Static bias overhead, not whole-run speedup. `experiments/2026-11-08_molink_rmsd/RESULTS.md` |
+| PATHMSD, 159 CA x 5 / 20 refs; 1268 heavy x 5 | Native overhead +0.043 / +0.053 / +0.083 ms/step; 2.6–3.8x lower than the fastest tested PLUMED thread setting | Static bias, 10 paired rounds; s/z share frame calculations. `experiments/2026-11-11_molink_pathmsd/RESULTS.md` |
+| Hydration, W=7023, L=256 | All-pairs overhead +0.1419 -> neighbour +0.0581 ms/step | 2.44x lower overhead; whole-step speedup ~1.42x. At L=25 neighbours are slightly slower, so default remains off. `experiments/2026-11-11_molink_neighbor_hydration/RESULTS.md` |
+
+### Current work order (2026-11-23)
+
+**Direction (用户 2026-11-23："我们接下来 不是 死磕这个玩意儿 。。。 我们接下来是 死磕加速 和方法 （ 别搞错方向了喂"):** the main line is acceleration and methods; pilot problems such as the group-B NaN are
+closed once a conclusion is reached, not dug into.
+
+1. 1120-05 pilot round 2: analyse group A with `opes_dg` once A_closed_s2 ends; group B NaN needs a diagnosis plan
+   (user to decide). A formal pilot needs a plan table and GPU budget first.
+2. 1120-08: core done 11-23 (see snapshot); remaining: frozen components, multi-walker composite, PTP1B composite smoke.
+3. PTP1B system follow-ups: α7 model (user, MODELLER); dwpd / rwpd check on the equilibrated starts; why TorchForce's
+   full job is slow (inferred: path B recomputes table CVs, unverified).
+4. 1122-01 multiple time steps per CV: parked (user "todo 里挂着"), not urgent.
+5. 1120-15 paper: software evidence and molecular-science evidence written up separately; the manuscript (`paper/`)
+   was last synchronized on 11-20 (module 0.8.7, SERT OPES) and does not contain the PTP1B work yet.
+
+These are priorities, not new authorisation to launch compute, rebuild dependencies or change runtime semantics.
+
+## Handover index (newest first; each file's own "必读" section lists what to read)
+
+| File | Content |
+|---|---|
+| `docs/HANDOVER_2026-11-24.md` | 11-23 / 11-24: docs cleanup, NaN parked, 1120-08 (multi-walker OPES, composite), module 0.8.16 (swapped), 0.8.17 candidate v3 (streams, hydration, pairForce), molink async request, 13:00 regression |
+| `docs/HANDOVER_2026-11-22_pm.md` | B1–B4, PTP1B system / CV ladder, 0.8.15 swapped in, 1120-04 benchmark incl. PLUMED, 1120-07 ablation, PTP1B OPES short trial, 1120-08 design pending |
+| `docs/HANDOVER_2026-11-22.md` | R2, modules 0.8.9–0.8.13, boundary readout speed-up, hydration / q6 ncu |
+| `docs/archive/handover/HANDOVER_2026-11-20.md` | MOLINK legs of the 11-18 methods, PBMetaD combiner 0.8.7, TODOLIST 1120 order, molink division of work, CVGraph first version |
+| `docs/archive/handover/HANDOVER_2026-11-18.md` | `plumed_all` build, SERT same-card 1 ns comparison, MOLINK 50 ns, PBMetaD / OPES_EXPLORE / VES / OPES_EXPANDED first versions |
+| `docs/archive/handover/HANDOVER_2026-11-14.md` | Steinhardt v6, LOCAL_Q4 / Q6 (0.8.4), 0.8.5, RMSD / PATHMSD vs PLUMED; 11-15 update: group chaining 0.8.6, `api.Job` neighbour keys |
+| `docs/archive/handover/HANDOVER_2026-11-13_pm.md` | PATHMSD 0.8.0, A4 0.8.1, A6 q4 / q6 0.8.2–0.8.3, Context VRAM leak, DHFR restart not bitwise |
+| `docs/archive/handover/HANDOVER_2026-11-13.md` | documents / paper line: paper framework, E1 / E2 routes |
+| `docs/archive/handover/HANDOVER_2026-11-11.md` | Atlas route, A1 hydration 0.5.0, A2 groups / COMBINE 0.6.0–0.7.0 |
+| `docs/archive/handover/HANDOVER_2026-11-08.md` | MOLINK rmsd 0.4.0, gyrate 0.4.1, RMSD plan |
+| `docs/archive/handover/HANDOVER_2026-11-06.md` | 5090 MetaD vs TorchForce / openmm-plumed, performance fixes |
+| `docs/archive/handover/HANDOVER_2026-11-05.md` | MOLINK as second force path, M1 / M2, 2D eABF FES |
+| `docs/archive/handover/HANDOVER_2026-11-03_pm.md`, `docs/archive/handover/HANDOVER_2026-11-03.md` | Sidecar fixes, trajectory output, TorchForce fixed cost, MOLINK module |
+| `docs/archive/handover/HANDOVER_2026-10-27.md` | V1 tool package |
+| `docs/archive/handover/HANDOVER_2026-10-22.md` | string |
+| `docs/archive/handover/HANDOVER_2026-10-20.md`, `docs/archive/handover/HANDOVER_2026-10-19.md` | non-periodic tables, RMSD / PATHMSD, OPES start (10-20 superseded by 10-22) |
+| `docs/archive/handover/HANDOVER_2026-10-17.md` | code map, Phase 3 pitfalls |
+
+## Snapshot history (moved here unchanged on 2026-11-23; present tense refers to the date of each bullet)
+
+### Snapshot bullets as of 2026-11-23 morning
+
+- **1120-05 pilot OPES (analysed 2026-11-23; PBS yayoi02/03 RTX 3090, group A OPES(dwpd, rwpd) only, σ / barrier as the
+  short trial, 3 seeds × 2 starts × 50 ns):** 4 finished, open_s2 / open_s3 stopped by CVOutsideGridError (dwpd > 2.5 nm,
+  no upper wall). 0 round trips in all 6; closed starts enter open once and never return; open starts never reach the
+  closed box (dwpd ≥ 0.92). ΔG undefined (no closed frames after 20% discard). Unbiased σ runs stopped at 19:41, cause
+  unknown. `experiments/2026-11-22_ptp1b_pilot/RESULTS.md`. Revised pilot plan (dwpd upper wall, measured σ, group B
+  s_PDFG; user "可以" to writing it): `experiments/2026-11-23_ptp1b_pilot2/PLAN.md`; user "可以跑" (Q1–Q6 as suggested).
+  Done 11-23: `opes_dg` reweights with static walls too (tests/analysis 7 passed); step 0 σ (dwpd 0.0295, rwpd 0.0038,
+  s_PDFG 0.030 nm/–); A / B smoke on 183 clean; PBS scripts for yayoi05 / 06 / 31 / 32 handed to the user.
+  `experiments/2026-11-23_ptp1b_pilot2/RESULTS.md`.
+- **2026-11-22 evening handover: `docs/HANDOVER_2026-11-22_pm.md`.** PTP1B OPES short trial (MOLINK, 2 × 5 ns from the
+  equilibrated starts) ran cleanly; no closed↔open round trip yet (open start's PDFG flipped to closed-like at ~4 ns);
+  `experiments/2026-11-22_ptp1b_opes_trial/`. Next: user decisions on design_multibias M1–M6; 1120-05 pilot plan.
+- **Module 0.8.15 candidate (2026-11-22, user "可以"; `experiments/2026-11-22_geombias_split/`):** geomBiasKernel one block of
+  64 threads (CV geometry, row functions, CVPATH frames, forces per atom in parallel; sums in the 0.8.14 order): bitwise
+  = 0.8.14 on 8 PTP1B variants, tests/molink 20 files pass; geomBias at PTP1B C5 140 → 35 µs, step 386 → 282 µs (5090).
+  Swapped into build/molink the same afternoon (user "可以"; 0.8.13 backup in that experiment dir).
+- **1120-04 / 1120-07 first numbers (2026-11-22, fulda 5090, PTP1B closed start, 0.8.14 candidate):** ms/step OpenMM
+  0.209; MOLINK C1 0.226 → C5 0.422; PLUMED best C1 0.407 → C4 0.764 (C5 unsupported: hydration); TorchForce 0.648 →
+  1.411; parity all within (PLUMED pair CVs newly expressed, contract §1.1). Sharing ablation: only W-share (63% shared
+  pairs) gains (CV cost −11%); PTP1B layers share 1.6%, no gain; MOLINK's cost on these layers is the single-thread
+  geomBiasKernel (72 / 140 µs). `experiments/2026-11-22_bench_ptp1b/`, `experiments/2026-11-22_ablation/`.
+- **PTP1B system + CV manifest (2026-11-22; user "往下走就行了" = design_ptp1b_cv P1-P6 as suggested):** paper checked
+  (Yeh 2023 JCIM, DOI 10.1021/acs.jcim.3c00286), 1SUG / 2CM2 built (2-284, 48.6k atoms, amber99sbildn / TIP3P;
+  `experiments/2026-11-22_ptp1b_system/`), CV ladder C1-C5 (`experiments/2026-11-22_ptp1b_cv/`), rwpd = loop self-aligned
+  RMSD (reproduces the paper's boxes on the crystals), per-layer parity MOLINK / PLUMED within bounds on fulda.
+- **PTP1B base code B4 = OPES reweighting ΔG (2026-11-22; user "好了继续" after the B1–B5 question, taken as "as suggested"):**
+  `python -m om_sampling.analysis.opes_dg` (final-bias reweighting, two CV-box states, blocks, n_eff, per-run averaging,
+  ΔG vs sim time / GPU-hours); `tests/analysis` 6 passed (181 CPU); `experiments/2026-11-22_opes_dg/RESULTS.md`.
+  B3 bench `python -m om_sampling.bench` (parity then rotated timing; smoke 181 Reference + fulda CUDA, a 1% kappa
+  error is stopped; `experiments/2026-11-22_bench/RESULTS.md`). B1 kind `trig`, B2 kind `cvpath` (TorchForce + MOLINK
+  module **0.8.14 candidate** `experiments/2026-11-22_ptp1b_base/build_v2`, NOT swapped into build/molink; PLUMED CUSTOM /
+  FUNCPATHGENERAL parity, tests/molink all pass on fulda, no-new-row configs bitwise = 0.8.13; contract §1.6;
+  `experiments/2026-11-22_ptp1b_base/RESULTS.md`).
+- **Module 0.8.13 (2026-11-22, swapped into `build/molink/` 09:45, user "可以 换"; default-path `tests/molink` 185 passed; build `experiments/2026-11-22_geombias/build_v2`; 0.8.10 = `experiments/2026-11-22_q6_csr/build_v5`):**
+  geomBiasKernel pow fast path for exponents 0 / 1 / 2 (40 -> 16 us) and a staged Steinhardt CSR fill (42 -> 31 us); bitwise
+  equal to 0.8.12; RTX 5090 complex workload median 500 -> 463 us/step. Since this morning (0.8.8 + dense readout,
+  ~1440 us/step average) the complex workload is ~490 us/step average (463 median + 28 readout).
+
+- **Module 0.8.12 (2026-11-22, built `experiments/2026-11-22_hyd_path/build_v5`, not swapped; `build/molink/` = 0.8.10):**
+  pathKernel one warp per path CV (bitwise); optimal-rotation quaternion by QCP with Jacobi fallback for near-degenerate
+  lowest pairs and the w' != w rotation term (user J1; rounding-level vs 0.8.10: energies 2e-16, forces 6e-16 relative;
+  eigenvector within 1.6e-13 of eigh in a CPU check); hydration split tried and dropped (user H1). RTX 5090 complex
+  workload: msdKernel 42.8 -> 15.8, pathKernel 12.6 -> 3.1 us, median 533 -> 500 us/step.
+
+- **Boundary readout (2026-11-22, `docs/design_readout.md` O1, user RO1-RO3 "可以"):** large Steinhardt blocks evaluate
+  only pairs with taper t < 1 in the value-only (no_grad) readout; same value to float64 summation order (<= 2.7e-16 rel).
+  DHFR complex workload (RTX 5090): one readout 225 -> 18 ms, amortized 361 -> 28 us/step; tests and PLUMED Steinhardt /
+  LOCAL_Q comparisons (183) pass. Only Steinhardt changed (hydration / coordination readouts measured < 0.5 ms).
+  `experiments/2026-11-22_readout/RESULTS.md`.
+
+- **Module 0.8.10 (2026-11-22, swapped into `build/molink/` 04:31, user "可以"; default-path `tests/molink` 185 passed; build `experiments/2026-11-22_q6_csr/build_v5`):** Steinhardt force / centre
+  kernels: 2 centres per warp + fused Y_lm loop; bitwise equal to 0.8.8; complex workload 634 -> 535 us/step (RTX 5090),
+  stForceKernel 170 -> 96 us, stCentreKernel 69 -> 43 us.
+- **Module 0.8.9 (2026-11-22, in `build/molink/` 04:04-04:31, user "可以"; default-path `tests/molink` 185 passed on fulda):** Steinhardt list mode walks a per-centre CSR built
+  each step from the neighbor list instead of scanning the 0.8.3 centre x neighbour bit mask (ncu 11-20: latency-bound).
+  Bitwise equal to 0.8.8 (DHFR q6 over 7023 water O, 4 frames, energies and forces); Steinhardt tests 12/16/11 passed;
+  complex workload (31 CVs, neighbor lists, RTX 5090) 1082 -> 634 us/step median, q6 745 -> ~299 us. Build
+  `experiments/2026-11-22_q6_csr/build_v2` (contains 0.8.8's S2/S6 too); 0.8.7 backup in `experiments/2026-11-22_q6_csr/build_molink_0.8.7_backup/`.
+  Also 11-20 evening: R2 (runner / worker on `molink.runtime`) implemented, see `docs/plan_r5_runtime_switch.md`.
+
+- **1120 planning record (2026-11-20):** [Project TODO list](../TODOLIST.md) records the PTP1B candidate application,
+  complex-CV scaling benchmarks, CVGraph/shared-feature execution and six extension directions, with rationale,
+  implementation routes and acceptance criteria. These are pending tasks; this record adds no implementation or simulation result.
+
+- **Paper synchronization (2026-11-20):** `paper/manuscript.md` and SI now incorporate native module 0.8.7,
+  the four new methods on both backends, Job neighbor-list keys, corrected group reconstruction/direct references,
+  and the SERT OPES record (one 1 ns timing run/configuration, shared-table bias parity, H/L 50 ns trajectories).
+  Figure 4 is embedded; references = 25, main figures = 4, SI figures = 1, SI tables = 16.
+  SERT free-energy differences and the new methods' long analytical sampling remain unresolved/unperformed as
+  stated in the manuscript. Historical timing versions are retained. `paper/Spilopelia_manuscript_and_si.md`
+  is the derived reading copy; three canonical Word files are regenerated with `paper/export_docx.py`.
+  This synchronization uses archived records and offline plotting only.
 
 - **Native module (2026-11-18):** source and `build/molink/` = `ost_geom_bias` **0.8.7** (PBMetaD combiner, swapped
   16:25; default-path `tests/molink` 171 passed with the np- build; 0.8.6 = PLUMED group chaining (11-15) backed up in
@@ -26,7 +248,8 @@ The 11-15 paper update consolidates existing records through 11-14; it adds manu
 - **Neighbour integration:** MOLINK build `np-20261110T155946` exposes the OpenMM neighbour-pair interface;
   hydration is the verified consumer. It preserves all-pairs values/forces bitwise on tested cases.
   `hydration_neighbor_list` defaults to false in the low-level PathAMolink / PathBMolink constructors;
-  `api.Job` does not yet expose it as a `run:` option. The old TorchForce screening proposal remains on hold.
+  `api.Job` exposes `run.hydration_neighbor_list` and `run.steinhardt_neighbor_list` since 11-15,
+  defaults both off, records them in `run.json`, and rejects them on the TorchForce backend. The old TorchForce screening proposal remains on hold.
 - **Latest recorded tests:** 0.8.5 + the neighbour-capable build: `tests/molink` **148 passed**;
   0.8.5 + the old default build: **127 passed, 21 skipped** (neighbour tests). Torch backend **77 passed** and
   PLUMED Steinhardt references **5 passed** are separate records. The broader runtime regression **166 passed** on
@@ -35,8 +258,9 @@ The 11-15 paper update consolidates existing records through 11-14; it adds manu
 - **Execution:** shared pair/MSD/group primitives, fixed-order force gather, and PATHMSD s/z frame reuse are
   implemented. Order-parameter forces use pair-once 64-bit fixed-point accumulation in 0.8.5. Native CUDA Graph replay
   and a general CV-graph compiler remain unimplemented experiments/designs.
-- **Application/paper:** on 11-13 the user authorised the manuscript framework and clarified that the
-  molecular application has **not been selected**. This supersedes the earlier interpretation of the 11-10 message.
+- **Application/paper history:** on 11-13 the user authorised the framework with the application unselected.
+  SERT OPES was subsequently run on 11-16/17 and is included in the 11-20 manuscript synchronization above.
+  The following dated paragraphs record the earlier writing stage. This supersedes the earlier interpretation of the 11-10 message.
   Start from `paper/manuscript.md` and `paper/author_notes.md`; the user retains final authorship decisions.
   No application-specific result or simulation is assumed by the framework.
   On 11-15, the user authorised further writing: the expanded draft includes 0.8.5 evidence, Figures 1–3,
@@ -49,20 +273,7 @@ The 11-15 paper update consolidates existing records through 11-14; it adds manu
   The paper distinguishes state recovery from trajectory identity (DHFR/PME restart is not bitwise in the recorded
   diagnostic) and excludes the two unmatched whole-protein PLUMED group cases from matched performance comparisons.
 
-### Representative performance evidence
-
-All rows below are DHFR 23,558 atoms, CUDA mixed, RTX 5090. Keep integration-loop throughput, whole `Job.run()`
-wall time and CV/bias overhead separate. Reported ranges/uncertainties live in the linked experiment reports.
-
-| Workload | Recorded result | Scope / evidence |
-|---|---|---|
-| 2D phi/psi WT-MetaD | MOLINK 1098 vs openmm-plumed (8 threads) 579 ns/day; 1.90x loop throughput | 5 rotated rounds; our loop includes Sidecar, commits and background checkpoints; whole MOLINK Job median 840 ns/day. `experiments/2026-11-05_metad_profile/RESULTS.md` |
-| 1D coordination WT-MetaD, ~1e5 pairs | MOLINK 1041 vs PLUMED (16 threads) 410 ns/day; 2.54x loop throughput | 3 rotated rounds; PLUMED stretches its switch, so definitions differ slightly. `experiments/2026-11-07_metad_coordination/RESULTS.md` |
-| OPTIMAL RMSD, 159 CA / 1268 heavy atoms | Native overhead +0.040 / +0.077 ms/step; PLUMED +0.149–0.177 | Static bias overhead, not whole-run speedup. `experiments/2026-11-08_molink_rmsd/RESULTS.md` |
-| PATHMSD, 159 CA x 5 / 20 refs; 1268 heavy x 5 | Native overhead +0.043 / +0.053 / +0.083 ms/step; 2.6–3.8x lower than the fastest tested PLUMED thread setting | Static bias, 10 paired rounds; s/z share frame calculations. `experiments/2026-11-11_molink_pathmsd/RESULTS.md` |
-| Hydration, W=7023, L=256 | All-pairs overhead +0.1419 -> neighbour +0.0581 ms/step | 2.44x lower overhead; whole-step speedup ~1.42x. At L=25 neighbours are slightly slower, so default remains off. `experiments/2026-11-11_molink_neighbor_hydration/RESULTS.md` |
-
-### Current work order
+### Work order as written 2026-11-14 / 15
 
 1. Develop the manuscript framework in `paper/`, choose the application, and consolidate release/paper
    evidence: module/base-build versions, commands, timing definitions and relevant regression scope. The latest changes are still in the working tree;
@@ -103,7 +314,7 @@ Correctness results are on 181 (2080 Ti). First performance numbers: 2026-10-28,
 | 0: versions, path A, `plumed driver`, native numerics | ✅ done | `experiments/2026-10-15_phase0_pathA/RESULTS.md` |
 | 0: G0 (mandatory gate for path B) | ✅ passed | `experiments/2026-10-15_G0/RESULTS.md` |
 | 0: performance ledger | **first end-to-end ledger 2026-10-28 on RTX 5090 (fulda), mixed**: ala2 / DHFR 23.6k / Src 56.6k; base 0.073 / 0.141 / 0.223 ms/step; native CustomCVForce +0.01–0.02 ms; **path A (graphs on) +0.32 ms/step on all three systems, nearly independent of CV work** (alpharmsd 154–271 segments +0.32–0.34, coordination 900 pairs +0.29); path B 2 CVs +0.62; graphs off ~+1.2; OPTIMAL RMSD over all CA +1.4. nsys (DHFR): of the +365 us/step under nsys, ~140 us is GPU work (182 extra tiny torch kernels/step + 13 full-array D2D copies) and ~225 us is GPU idle behind 3 cuCtxSynchronize/step that appear only with TorchForce (the openmm-torch CUDA plugin imports it). A trivial TorchForce costs +0.161 ms/step (plugin floor); our phi/psi graph adds the other ~0.16 ms (185 kernels per force call, 75 % in the autograd backward). Kernel trim in backends/torch (same values; full matrix 237 passed): phi/psi 185 -> 101 kernels, path A phi/psi +0.321 -> +0.246 ms/step, path B +0.619 -> +0.484 (DHFR) | `experiments/2026-10-28_perf_ledger/RESULTS.md` |
-| performance repair S0 (design `docs/design_performance_repair_2026-11-01.md`), 2026-11-01, 181 only, no timing | candidates (cvset POSITION batch / uncut pair; rmsd equal-weight squaring) pass value / graphs on-off / replay-new-input / mixed-vs-double / no scalar readback in a real TorchForce on DHFR; kernels per call RMSD 1099→212, PATHMSD-3 1120→234, POSITION 186→44, coord 70→55. 3 test failures were test bugs (fixed in `test_hotpaths.py`); `test_rmsd::test_rigid_motion`: known limitation, NOT fixed (contract §1.2) — after grad calls, a plain call outside no_grad on the equal-weight RMSD/PATHMSD branch returns requires_grad=True (graph executor optimization; repro scripts in the experiment dir); no force error found on the tested inputs and runtime paths; per user decision 2026-11-01 the test evaluates under no_grad and `test_alternating_grad_modes` was added (test_rmsd 7 passed). S0 correctness blocker closed; target-card timing not done; adoption of the candidates not approved. Non-target re-measure on RTX 5080 (yayoi37, DHFR, current code): base 0.182, trivial TorchForce +0.148, path A phi/psi +0.237, path B +0.461, RMSD +0.481, alpharmsd +0.304, coord +0.224, native +0.01–0.02 ms/step (location/counter-example only) | `experiments/2026-11-01_perf_S0/RESULTS.md` |
+| performance repair S0 (design `docs/archive/design_performance_repair_2026-11-01.md`), 2026-11-01, 181 only, no timing | candidates (cvset POSITION batch / uncut pair; rmsd equal-weight squaring) pass value / graphs on-off / replay-new-input / mixed-vs-double / no scalar readback in a real TorchForce on DHFR; kernels per call RMSD 1099→212, PATHMSD-3 1120→234, POSITION 186→44, coord 70→55. 3 test failures were test bugs (fixed in `test_hotpaths.py`); `test_rmsd::test_rigid_motion`: known limitation, NOT fixed (contract §1.2) — after grad calls, a plain call outside no_grad on the equal-weight RMSD/PATHMSD branch returns requires_grad=True (graph executor optimization; repro scripts in the experiment dir); no force error found on the tested inputs and runtime paths; per user decision 2026-11-01 the test evaluates under no_grad and `test_alternating_grad_modes` was added (test_rmsd 7 passed). S0 correctness blocker closed; target-card timing not done; adoption of the candidates not approved. Non-target re-measure on RTX 5080 (yayoi37, DHFR, current code): base 0.182, trivial TorchForce +0.148, path A phi/psi +0.237, path B +0.461, RMSD +0.481, alpharmsd +0.304, coord +0.224, native +0.01–0.02 ms/step (location/counter-example only) | `experiments/2026-11-01_perf_S0/RESULTS.md` |
 | hydration CV (`kind: hydration`, 2026-11-01; request from session abfe-ibs-66 for HSP90-25 OPES) | N = Σ_i [1 − Π_j (1 − S(r_ij))], compact quintic window (contract §1.4, `docs/cv_hydration.md`); unit tests pass (torch_backend 47); 3600 stored HSP90 frames vs hard count: corr 0.992, mean dev +0.12 (window 0.325/0.375); in the production 53k System on 181: graphs on = off, readout = numpy reference, path A +1.03 / path B +1.07 ms/step on 2080 Ti (base 0.647; unoptimized, 4.1e5 pairs). api OPES smoke left to the requester | `experiments/2026-11-01_hydration_cv/RESULTS.md` |
 | 2D OPES hydration × Asn41 chi1 (2026-11-02; request from session abfe-ibs-8c) | chi1 enters as d(N, CG) (mixed periodic tables refused, N3 unchanged); stored frames: −75° 0.315 ± 0.011 nm vs −170° 0.379 ± 0.006, no overlap; api smoke on 181 (4000 + resume to 6000 steps) passes, ~2.6 ms/step on 2080 Ti; Sidecar update wait grows with kernels on the 211 × 111 grid (0.011 → 0.050 s at 11 kernels) | `experiments/2026-11-02_hydration_chi1_opes/RESULTS.md` |
 | strict Sidecar wait (2026-11-02; user: "本来侧边车 理论上不应该耽误时间啊") | instrumented (`OM_ES_TIMING=1`, off by default) ala2 2D OPES, 211 × 111 table, strict, 60 updates, 181 (GPU shared with another window's job): per update ~130 ms exposed at ~43 kernels (prepare = OPES full-table rebuild 92, JSON encode 24, IPC + decode 5, MD commit 13; step(1) slack 1.2), growing linearly with kernels. **Fix:** OPES table evaluated only in each kernel's cutoff box (deterministic, kernel-order sums): 55 kernels 67.7 → 1.2 ms offline, table = old within 3.6e-15 kJ/mol, `tests/opes` 15 passed. Not fixed: JSON encode (24 ms in the run vs 7 ms offline, cause unknown), MD commit 13 ms; strict + D1 leaves only one step of slack, so the rest stays on the critical path. **Re-measured in a real run (same smoke, GPU free): at a median of 43.5 kernels wait 117.5 → 40.2 ms, prepare 91.7 → 9.0 ms (no longer grows with kernels); total wait 8.00 → 2.69 s over 60 updates.** Left: JSON encode 25, commit 13, prepare 9, decode 5.5 ms; every stage ~3x slower in the run than offline, cause unknown | `experiments/2026-11-02_perf_sidecar/RESULTS.md` |
@@ -118,6 +329,7 @@ Correctness results are on 181 (2080 Ti). First performance numbers: 2026-10-28,
 | MOLINK 2D spline coefficients faster, bitwise = OpenMM (2026-11-05 evening; user: "修一修") | `ost_spline2d_mt` in `backends/molink/ost_spline_host.cpp`: OpenMM 8.5.2 create2DSpline's code (source from GitHub tag) with axis-only quantities prefactored once per axis, -O3 -ffp-contract=off; 390 comparisons (78 random tables incl. non-uniform axes and exact zeros x 5 thread counts) bitwise equal (uint64) to OpenMM; single thread ~2.1x faster (101x101 5.38 -> 2.59 ms, 211x111 12.3 -> 5.65 ms); threads help little, default 1 (`OM_ES_SPLINE_THREADS`). MOLINK table commit (DHFR 101x101) 5.78 -> 3.83 ms (TorchForce 5.82). `tests/molink` 19 passed | `experiments/2026-11-05_spline_mt/RESULTS.md` |
 | strict WT-MetaD end-to-end profile (2026-11-05 evening; user: "准备  搞 medad 性能 先看看代码提前优化一波") | DHFR 2D phi/psi 101x101, strict, 181: per update (500 steps) readout ~2 + wait 4.9 + commit 5.7 ms (MOLINK; TorchForce similar) ~12-13 ms; checkpoint (every 20 segments) 1.85 s on NFS, 1.3 s of it two os.path.exists after removing old checkpoints -> `SegmentRunner._checkpoint` uses its own listdir (0.62 s / checkpoint in the rerun; restart+api 23 passed). Not changed: readout on CPU (1 ulp differs), Sidecar metad (0.35 ms offline). Open: async checkpoint writing (needs a decision). fulda script `run_fulda_e2e.sh` ready | `experiments/2026-11-05_metad_profile/RESULTS.md` |
 | **MetaD on RTX 5090 (fulda), 2026-11-06** (user: "fulda 上跑完了。。。 你有什么要测试的跑一波") | DHFR 23.6k atoms, 2D WT-MetaD phi/psi 101x101, pace 500, strict + Sidecar, mixed, 100k steps, one run each. Steady state (no checkpoints): **MOLINK 0.159 ms/step = 1084 ns/day (base 1220, -12.6 %)**, TorchForce 0.640 = 270 ns/day (MOLINK 4.0x faster whole-step). Per-step force overhead path B: MOLINK +0.0074, TorchForce +0.4826, native +0.0163 ms. Table commit MOLINK 1.30 / TorchForce 2.17 ms. Checkpoint every 20 segments costs ~1 s each on NFS -> MOLINK 650 ns/day (-40 %): async checkpoint (docs/design_async_checkpoint.md) pays off | `experiments/2026-11-05_metad_profile/RESULTS.md`, `experiments/2026-11-04_molink_vs_torch_5090/RESULTS.md` |
+| **CVGraph first version (2026-11-20; TODOLIST 1120-06, design `docs/design_cvgraph.md`, user CG1-CG5 "可以")** | Plan report (`om_sampling.cvgraph`, host-side request vs unique counts). S6 nested combine on both legs + module 0.8.8 (layered chain rule; non-nested configs bitwise = 0.8.7) + PLUMED input; checked against `plumed driver` (ala2, 3 levels). S1 one MOLINKForce per job (static terms in the table's module; `run.cv_sharing`; identity records `molink_merged_force` only when merged, resumes follow the identity, contradictions refused). `tests/molink/test_molink_cvgraph.py` 12 passed on fulda (5090, 0.8.8); complex DHFR workload smoke (31 CVs) merged layout + resume. S2 / S4 not done (small measured duplication, user to decide). ala2 PME api.Job runs are not reproducible even uninterrupted (step 0 after minimisation). `build/molink/` still 0.8.7 | `experiments/2026-11-20_cvgraph/RESULTS.md` |
 | **MOLINK leg for PBMetaD: native combiner, module 0.8.7 (2026-11-18, 181 2080 Ti)** (design `docs/design_pbmetad_molink.md`, user PM1-PM4 "可以") | `pb_*` families in ost_geom_bias 0.8.7 (one packed runtime table, N <= 64, bmin-shifted log-sum-exp + softmax force in geomBiasKernel), `PathBPBMolink`, api.Job accepts molink + pbmetad. `tests/molink/test_molink_pbmetad.py` 17 passed: combiner vs PathBPBMetaD within 3x its mixed-vs-double noise (N=2 periodic / non-periodic, N=4 mixed, ties, 800 kT), strict crash-resume bitwise, 10 create errors; `tests/molink` + `tests/pbmetad` 182 passed; ala2 api.Job smoke incl. resume. **`build/molink/` = 0.8.7 since 16:25** (user "可以"; 0.8.6 backup in the experiment dir), default-path `tests/molink` 171 passed. No 5090 timing | `experiments/2026-11-18_pbmetad_molink/RESULTS.md` |
 | **MOLINK leg for OPES_EXPLORE / VES / OPES_EXPANDED (2026-11-18, 181 2080 Ti)** (user: "没 大gpu 可以给你 用 你就简单对拍 一下就行了  之后有时间给你跑超长测试  主要是整体先施工好") | PathBMolink now hosts the three single-table kinds through PathBMetaD's shared spec code (`_init_table_spec` / `_clamp_limits`; VES keeps its no-stop rule); api.Job no longer refuses them; pbmetad still refused (no native combiner). `tests/molink/test_molink_new_tables.py` 4 passed: DoubleWell2D strict MD crash-resume bitwise per kind, final table vs TorchForce leg within 3x its mixed-vs-double noise (E <= 6.2e-6, F <= 5.0e-5); regression of the refactor 55 passed; ala2 api.Job smoke (molink, incl. resume) for all three. No 5090 timing, no V4 | `experiments/2026-11-18_molink_new_tables/RESULTS.md` |
 | **OPES_EXPANDED (umbrella line) first version (2026-11-18)** (user: "是的" to "照 VES 的做法……审一遍、拟定决策，然后开工吗？"; design `docs/design_opes_expanded.md`, EX1-EX6 drafted by Claude + §7) | kind / method `opes_expanded` on PathBMetaD (TorchForce leg, MOLINK refused): ECV_UMBRELLAS_LINE embedded (ADD_P0, BARRIER, SPACING, full-period dedupe), observation phase with all-zero tables, DeltaF / rct updates. EX-V1 vs `plumed driver` (1D, periodic + P0 + BARRIER, 2D + P0, obs = 1): DeltaF / rct / V / dV/ds bitwise or <= 4e-15; 4 negative controls. EX-V2 nodes 3e-13, O(h^4); EX-V3 strict == lag-1 bitwise, crash-resume bitwise (inside / after observation), outside-grid stop; ala2 CUDA smoke | contract §5.1e, `experiments/2026-11-18_opes_expanded/RESULTS.md`, `tests/opes_expanded` |
@@ -247,7 +459,7 @@ Open:
    provenance contents, V-T2 CPU share: system_loader multi-walker via the launcher, ala2 loader smoke, MetaD via
    api on the analytic double well) passed on yayoi 2026-10-27. **Open in this package: review by the user; on 181
    — A1/A2 (PLUMED driver + GPU of the 2026-10-25 CV batch), the ala2 smokes of V-T2/V-T3 (`--walkers 3`), and the
-   plumed/gpu/crash groups via `tests/run_matrix.sh`; report `docs/DELIVERY_2026-10-27_v1_tool.md`.**
+   plumed/gpu/crash groups via `tests/run_matrix.sh`; report `docs/archive/DELIVERY_2026-10-27_v1_tool.md`.**
    **2026-10-28 181 / fulda run (`experiments/2026-10-28_v1_validation/RESULTS.md`):** plumed group 45 passed,
    gpu+crash (on fulda, RTX 5090 — first sm_120 run) 44 passed + the 2 plumed-dependent ones re-run on 181 passed;
    3-walker ala2 WT-MetaD smoke passed. **Not passed:** A1-a the PLUMED input writer references bare `px`/`pg` in the
@@ -266,7 +478,7 @@ Open:
    offsets looked significant with the block SE (rms z ≈ 2.9), but **T1 offline (2026-10-22)**: the mean force at the
    logged centres shows no bias (rms z 1.15 over 32 components) and the offsets fit the force noise propagated through
    the soft normal modes (interior χ² 11.2 / 14; the block SE is ≈ 2× too small)
-   (`experiments/2026-10-21_string/RESULTS.md` S-V2 and T1). Handover: `docs/HANDOVER_2026-10-22.md`.
+   (`experiments/2026-10-21_string/RESULTS.md` S-V2 and T1). Handover: `docs/archive/handover/HANDOVER_2026-10-22.md`.
    **Todo (user plan 2026-10-22, in this order; keep the current algorithm until the S-V2 offset is explained):**
    - **T1. Locate the S-V2 offset: separate sampling from the string update.** Freeze 4 representative centres and
      measure the mean force directly against the quadrature value; first bounded budget: 4 independent seeds per
@@ -345,7 +557,7 @@ Open:
    (`2026-10-18_0152`), non-periodic tables + V6 (`2026-10-19_1844`), RMSD (`2026-10-19_2051`; `tests/metad` re-run
    2026-10-20, 45 passed). No draft yet for OPES (user 2026-10-20: commits later).
 8. **Deferred (user 2026-10-16):** walkers on several nodes (`tcp://`).
-9. **TorchForce hydration screening remains on hold.** `docs/design_neighbor_hydration.md` is the 11-02 proposal;
+9. **TorchForce hydration screening remains on hold.** `docs/archive/design_neighbor_hydration.md` is the 11-02 proposal;
    it has not been implemented. The separately authorised MOLINK neighbour integration is complete for hydration
    (11-11, 0.7.0 onward), as recorded in the current snapshot; this does not reopen the old TorchForce proposal.
 10. **MOLINK implementation:** M1, M2, pair/DRMSD, RMSD/gyrate, A1 hydration, A2 groups and A3 PATHMSD are complete
