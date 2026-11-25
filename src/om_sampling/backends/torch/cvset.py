@@ -14,11 +14,13 @@ import numpy as np
 import torch
 
 from ...cv.pairs import pair_indices
-from ...spec.cv import POSITION_COMPONENTS, SS_KINDS
+from ...cv.selection import combine_depth, combine_order, derived_rows
+from ...spec.cv import DERIVED_KINDS, POSITION_COMPONENTS, SS_KINDS
 from .geometry import angle, mic, norm, periodic_wrap, torsion
 from .hydration import HydrationBlock
 from .steinhardt import SteinhardtBlock
 from .rmsd import MSDBlock
+from .cvpath import CVPathBlock
 from .secondary import SecondaryBlock
 
 
@@ -42,6 +44,11 @@ class CVSet(torch.nn.Module):
     ss_out: List[int]
     hyd_out: List[int]
     st_out: List[int]
+    comb_r0: List[int]       # combine layers (nested combine, docs/design_cvgraph.md S6): row / combine slices
+    comb_r1: List[int]
+    comb_k0: List[int]
+    comb_k1: List[int]
+    any_trig: bool           # some derived row is a trig row (cos / sin); False keeps the combine-only expression
 
     def __init__(self, cvs: list, masses, use_pbc: bool):
         """cvs: resolved CVSpecs (om_sampling.cv.resolve); masses: per-atom masses (dalton) of the System;
@@ -78,7 +85,7 @@ class CVSet(torch.nn.Module):
         hyd_rows = []                                # hydration (docs/cv_hydration.md)
         st_rows = []                                 # q4 / q6 / local_q* (contract §1.5, design_steinhardt §6)
         for c in cvs:
-            if c.kind == "combine":
+            if c.kind in DERIVED_KINDS:
                 continue
             if c.kind == "hydration":
                 hyd_rows.append(c)
@@ -176,7 +183,7 @@ class CVSet(torch.nn.Module):
         # one geometric kind only, outputs in declaration order: s is that kind's values (no zeros + index_copy)
         geo = [k for k in ("distance", "angle", "torsion") if kinds[k]]
         only_geo = (len(geo) == 1 and not pairs and not msd_defs and not gyr_rows and not pos_rows and not ss_rows
-                    and not hyd_rows and not st_rows and not any(c.kind == "combine" for c in cvs))
+                    and not hyd_rows and not st_rows and not any(c.kind in DERIVED_KINDS for c in cvs))
         self.sole = geo[0] if only_geo and [r[2] for r in kinds[geo[0]]] == list(range(len(cvs))) else ""
         self.n_pairs = len(pairs)
         self.register_buffer("pair_pts", _long([k[:2] for k in pairs]).reshape(-1, 2))
@@ -227,11 +234,31 @@ class CVSet(torch.nn.Module):
             for c in st_rows])
         self.st_out = [slot[c.name] for c in st_rows]
         self.register_buffer("st_out_t", _long(self.st_out))
-        # ---- combinations (args are geometric CVs)
+        # ---- combinations. Since 2026-11-20 an argument may be a combine (docs/design_cvgraph.md S6): combines are
+        # evaluated layer by layer (depth 0 = only non-combine arguments); a non-nested configuration is one layer,
+        # in declaration order, i.e. exactly the former single pass.
         period = {c.name: c.period for c in cvs}
-        comb = [c for c in cvs if c.kind == "combine"]
-        rows = [(j, slot[a], co, of, pw, period[a]) for j, c in enumerate(comb)
-                for a, co, of, pw in zip(*(c.parameters[k] for k in ("args", "coefficients", "offsets", "powers")))]
+        comb = combine_order(cvs)
+        depth = combine_depth(cvs)
+        rows, c_layer, paths = [], [], []
+        self.comb_r0, self.comb_r1, self.comb_k0, self.comb_k1 = [], [], [], []
+        for L, d in enumerate(sorted({depth[c.name] for c in comb})):
+            layer = [c for c in comb if depth[c.name] == d and c.kind != "cvpath"]
+            self.comb_r0.append(len(rows))
+            self.comb_k0.append(len(c_layer))
+            for j, c in enumerate(layer):          # j: index within the layer
+                rows += [(j, slot[a], co, of, pw, period[a], fn) for a, co, of, pw, fn in derived_rows(c)]
+                c_layer.append(c)
+            self.comb_r1.append(len(rows))
+            self.comb_k1.append(len(c_layer))
+            for c in comb:                         # cvpath CVs of this depth (B2): after the layer's rows
+                if depth[c.name] == d and c.kind == "cvpath":
+                    p = c.parameters
+                    paths.append(CVPathBlock([slot[a] for a in p["args"]], p["frames"], p["coefficients"],
+                                             [period[a] for a in p["args"]], p["lambda"], p["component"], L,
+                                             slot[c.name]))
+        self.cp_blocks = torch.nn.ModuleList(paths)
+        comb = c_layer
         self.n_combine = len(comb)
         self.register_buffer("c_id", _long([r[0] for r in rows]))
         self.register_buffer("c_arg", _long([r[1] for r in rows]))
@@ -239,6 +266,12 @@ class CVSet(torch.nn.Module):
         self.register_buffer("c_off", _f64([r[3] for r in rows]))
         self.register_buffer("c_pow", _f64([r[4] for r in rows]))
         self.register_buffer("c_period", _f64([r[5] for r in rows]))
+        # trig rows (kind trig, docs/design_ptp1b_base.md §1): c * cos / sin(n * d); masks as float64 so the
+        # combine rows keep their exact value (term = combine term * 1 + 0)
+        self.any_trig = any(r[6] != 0 for r in rows)
+        self.register_buffer("c_is_pow", _f64([1.0 if r[6] == 0 else 0.0 for r in rows]))
+        self.register_buffer("c_is_cos", _f64([1.0 if r[6] == 1 else 0.0 for r in rows]))
+        self.register_buffer("c_is_sin", _f64([1.0 if r[6] == 2 else 0.0 for r in rows]))
         self.register_buffer("c_out", _long([slot[c.name] for c in comb]))
 
     def _vec(self, P: torch.Tensor, i: torch.Tensor, j: torch.Tensor, pbc: torch.Tensor, box: torch.Tensor) -> torch.Tensor:
@@ -377,9 +410,34 @@ class CVSet(torch.nn.Module):
             for blk in self.st_blocks:
                 stv.append(blk(x, box).reshape(1))
             s = s.index_copy(0, self.st_out_t, torch.cat(stv).to(s.dtype))
-        if self.n_combine > 0:
-            d = periodic_wrap(s.index_select(0, self.c_arg) - self.c_off.to(s.dtype), self.c_period.to(s.dtype))
-            term = self.c_coef.to(s.dtype) * torch.pow(d, self.c_pow.to(s.dtype))
-            comb = torch.zeros((self.n_combine,), dtype=s.dtype, device=s.device).index_add(0, self.c_id, term)
-            s = s.index_copy(0, self.c_out, comb)
+        if len(self.comb_r0) > 0:
+            for L in range(len(self.comb_r0)):      # layers in depth order (one layer unless combines are nested)
+                r0, nr = self.comb_r0[L], self.comb_r1[L] - self.comb_r0[L]
+                k0, nk = self.comb_k0[L], self.comb_k1[L] - self.comb_k0[L]
+                if nk == 0:                         # a layer of cvpath CVs only
+                    s = self._cvpaths(s, L)
+                    continue
+                d = periodic_wrap(s.index_select(0, self.c_arg.narrow(0, r0, nr)) - self.c_off.narrow(0, r0, nr).to(s.dtype),
+                                  self.c_period.narrow(0, r0, nr).to(s.dtype))
+                pw = self.c_pow.narrow(0, r0, nr).to(s.dtype)
+                if self.any_trig:
+                    ip = self.c_is_pow.narrow(0, r0, nr).to(s.dtype)
+                    # pow on 1 for trig rows: no NaN / inf (a non-integer multiplier of a negative d) whose zero
+                    # gradient would still poison the backward pass
+                    f = (torch.pow(d * ip + (1.0 - ip), pw) * ip
+                         + torch.cos(pw * d) * self.c_is_cos.narrow(0, r0, nr).to(s.dtype)
+                         + torch.sin(pw * d) * self.c_is_sin.narrow(0, r0, nr).to(s.dtype))
+                    term = self.c_coef.narrow(0, r0, nr).to(s.dtype) * f
+                else:
+                    term = self.c_coef.narrow(0, r0, nr).to(s.dtype) * torch.pow(d, pw)
+                comb = torch.zeros((nk,), dtype=s.dtype, device=s.device).index_add(0, self.c_id.narrow(0, r0, nr), term)
+                s = s.index_copy(0, self.c_out.narrow(0, k0, nk), comb)
+                s = self._cvpaths(s, L)
+        return s
+
+    def _cvpaths(self, s: torch.Tensor, L: int) -> torch.Tensor:
+        """The cvpath CVs of derived layer L (B2); s unchanged when there are none."""
+        for blk in self.cp_blocks:              # output slots are buffers: no host -> device copy (CUDA Graphs)
+            if blk.layer == L:
+                s = s.index_copy(0, blk.out_t, blk(s).reshape(1).to(s.dtype))
         return s

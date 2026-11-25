@@ -2,7 +2,12 @@
 definition that every backend must reproduce). Conventions: see om_sampling.spec.cv."""
 from __future__ import annotations
 
+import math
+
 import numpy as np
+
+from ..spec.cv import DERIVED_KINDS
+from .selection import combine_order, cvpath_value, derived_rows
 
 
 def mic(d: np.ndarray, box: np.ndarray) -> np.ndarray:
@@ -185,7 +190,7 @@ def evaluate(cvs, positions, box, masses, use_pbc: bool = True) -> dict:
     box = None if box is None else np.asarray(box, dtype=np.float64)
     out = {}
     for cv in cvs:
-        if cv.kind == "combine":
+        if cv.kind in DERIVED_KINDS:
             continue
         pbc = use_pbc and cv.pbc
         if cv.kind in ("coordination", "contacts"):
@@ -269,9 +274,14 @@ def evaluate(cvs, positions, box, masses, use_pbc: bool = True) -> dict:
             n1, n2 = np.cross(b0, b1), np.cross(b1, b2)
             out[cv.name] = float(np.arctan2(np.linalg.norm(b1) * np.dot(b0, n2), np.dot(n1, n2)))
     period = {c.name: c.period for c in cvs}
-    for cv in cvs:
-        if cv.kind == "combine":
-            p = cv.parameters
-            out[cv.name] = float(sum(c * periodic_diff(out[a], o, period[a]) ** n
-                                     for a, c, o, n in zip(p["args"], p["coefficients"], p["offsets"], p["powers"])))
+    for cv in combine_order(cvs):                       # nested combine: arguments first (docs/design_cvgraph.md S6)
+        if cv.kind == "cvpath":
+            out[cv.name] = cvpath_value(cv, [out[a] for a in cv.parameters["args"]],
+                                        [period[a] for a in cv.parameters["args"]])[0]
+            continue
+        val = 0.0
+        for a, c, o, n, fn in derived_rows(cv):          # combine rows (fn 0) / the trig row (fn 1 cos, 2 sin)
+            d = periodic_diff(out[a], o, period[a])
+            val += c * (d ** n if fn == 0 else (math.cos(n * d) if fn == 1 else math.sin(n * d)))
+        out[cv.name] = float(val)
     return {c.name: out[c.name] for c in cvs}
