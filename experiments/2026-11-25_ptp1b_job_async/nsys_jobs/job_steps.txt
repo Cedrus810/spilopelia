@@ -1,0 +1,24 @@
+== comp_sync
+steps 9999: mean 304.2 us, median 229.5, p10 225.2, p90 320.1; steps > median + 50 us: 3124 (31.2 %), their mean 471.9 us, contributing 75.7 us/step over the median
+  spacing of long steps (steps between them, count): [(3, 2164), (4, 824), (2, 74), (1, 61)]
+  median step (229.5 us): 3 MOLINK chains; memsets [(0.7, 583824), (1.1, 583824), (0.6, 583824)]
+    force 0: 3 kernels, span 17.8 us (from 95.6), kernel time 16.4 us, streams [14]
+    force 1: 6 kernels, span 34.7 us (from 114.0), kernel time 29.2 us, streams [14, 21]
+    force 2: 3 kernels, span 20.5 us (from 148.9), kernel time 19.2 us, streams [14]
+== comp_async
+steps 9999: mean 282.7 us, median 244.1, p10 189.8, p90 278.3; steps > median + 50 us: 98 (1.0 %), their mean 5219.1 us, contributing 48.8 us/step over the median
+  spacing of long steps (steps between them, count): [(1, 36), (251, 18), (245, 1), (243, 1)]
+  median step (244.1 us): 3 MOLINK chains; memsets [(3.8, 583824), (0.9, 583824), (0.6, 583824)]
+    force 0: 3 kernels, span 22.7 us (from 87.1), kernel time 17.2 us, streams [14, 21]
+    force 1: 6 kernels, span 36.8 us (from 120.6), kernel time 28.5 us, streams [14, 22, 24]
+    force 2: 3 kernels, span 49.9 us (from 165.3), kernel time 45.6 us, streams [14, 23]
+== job_sync
+steps 9999: mean 261.6 us, median 207.2, p10 204.3, p90 300.9; steps > median + 50 us: 3027 (30.3 %), their mean 389.2 us, contributing 55.1 us/step over the median
+  spacing of long steps (steps between them, count): [(3, 1907), (4, 1044), (1, 51), (2, 24)]
+  median step (207.2 us): 1 MOLINK chains; memsets [(4.3, 583824)]
+    force 0: 9 kernels, span 58.0 us (from 87.6), kernel time 63.0 us, streams [14, 21]
+== job_async
+steps 9999: mean 241.3 us, median 189.6, p10 184.3, p90 276.9; steps > median + 50 us: 3028 (30.3 %), their mean 364.3 us, contributing 52.9 us/step over the median
+  spacing of long steps (steps between them, count): [(3, 1958), (4, 1010), (1, 36), (2, 23)]
+  median step (189.6 us): 1 MOLINK chains; memsets [(7.3, 583824)]
+    force 0: 9 kernels, span 96.8 us (from 88.8), kernel time 100.2 us, streams [14, 21, 22]

@@ -1,0 +1,4 @@
+job_sync: steps > 1 ms: 79 of 9999; mean 3806 us; contribute 28.4 us/step; spacing (median) 125; with torch kernels: 19
+job_async: steps > 1 ms: 79 of 9999; mean 3743 us; contribute 28.1 us/step; spacing (median) 125; with torch kernels: 19
+comp_sync: steps > 1 ms: 79 of 9999; mean 6384 us; contribute 48.6 us/step; spacing (median) 125; with torch kernels: 19
+comp_async: steps > 1 ms: 79 of 9999; mean 6401 us; contribute 48.6 us/step; spacing (median) 125; with torch kernels: 19

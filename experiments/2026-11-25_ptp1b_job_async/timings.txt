@@ -1,0 +1,12 @@
+async_5000_r1 TIMING {"import_s": 0.06471697613596916, "from_config_s": 0.9082100186496973, "run_s": 4.474865861237049, "rc": 0, "steps": 5000}
+async_5000_r2 TIMING {"import_s": 0.06217500101774931, "from_config_s": 0.9028085097670555, "run_s": 4.45641266182065, "rc": 0, "steps": 5000}
+async_5000_r3 TIMING {"import_s": 0.09304294642060995, "from_config_s": 1.008647876791656, "run_s": 5.268880571238697, "rc": 0, "steps": 5000}
+async_55000_r1 TIMING {"import_s": 0.0652124434709549, "from_config_s": 0.9158548275008798, "run_s": 16.42970692086965, "rc": 0, "steps": 55000}
+async_55000_r2 TIMING {"import_s": 0.0642296876758337, "from_config_s": 0.9083282155916095, "run_s": 16.413155967369676, "rc": 0, "steps": 55000}
+async_55000_r3 TIMING {"import_s": 0.062100247479975224, "from_config_s": 0.9105915771797299, "run_s": 16.440454720519483, "rc": 0, "steps": 55000}
+sync_5000_r1 TIMING {"import_s": 0.4229343719780445, "from_config_s": 1.4089883929118514, "run_s": 16.072387686930597, "rc": 0, "steps": 5000}
+sync_5000_r2 TIMING {"import_s": 0.09200100973248482, "from_config_s": 0.9862836245447397, "run_s": 5.388259366154671, "rc": 0, "steps": 5000}
+sync_5000_r3 TIMING {"import_s": 0.06216787174344063, "from_config_s": 0.9062878275290132, "run_s": 4.54891568236053, "rc": 0, "steps": 5000}
+sync_55000_r1 TIMING {"import_s": 0.43172644171863794, "from_config_s": 0.9419459076598287, "run_s": 20.92457561288029, "rc": 0, "steps": 55000}
+sync_55000_r2 TIMING {"import_s": 0.06319337710738182, "from_config_s": 0.9076063316315413, "run_s": 17.5353582855314, "rc": 0, "steps": 55000}
+sync_55000_r3 TIMING {"import_s": 0.0625485759228468, "from_config_s": 1.2481070719659328, "run_s": 17.690806320868433, "rc": 0, "steps": 55000}
