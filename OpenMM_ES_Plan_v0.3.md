@@ -813,7 +813,7 @@ PLUMED RATIONAL 的 D_MAX stretch，不能直接声称数值等价。前向使�
 ## 15. 参考资料（优先官方源码和文档）
 
 1. OpenMM-Torch 官方仓库（`TorchForce`、global parameter、`useCUDAGraphs`；`PythonTorchForce` 目前只在 main 分支）：<https://github.com/openmm/openmm-torch>；v0.8 release notes 记载修复了 TorchForce 和 CustomCVForce 的兼容性问题（用户核对，2026-10-15）
-2. PLUMED 用户手册（`driver`、`METAD`、`GRID_*`）：<https://www.plumed.org/doc>；本地源码在 `/home/ruigengji/plumed-2.10.1`
+2. PLUMED 用户手册（`driver`、`METAD`、`GRID_*`）：<https://www.plumed.org/doc>；对照语义参考 PLUMED 2.10.1 上游源码
 3. mlcolvar 官方文档：<https://mlcolvar.readthedocs.io/en/release-2.0/>；本地源码在 `./mlcolvar/`
 4. NVIDIA CUDA 进程间通信：<https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/inter-process-communication.html>
 5. PyTorch `torch.multiprocessing` / 共享 CUDA tensor：<https://docs.pytorch.org/docs/stable/multiprocessing>
