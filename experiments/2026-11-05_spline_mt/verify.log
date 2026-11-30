@@ -1,4 +1,0 @@
-bitwise: 78 tables x 5 thread counts = 390 comparisons, all identical (uint64 view)
-periodic ends differ -> -2
-101x101 periodic: OpenMM create2DSpline 3.74 ms | mt1 1.68 | mt2 2.09 | mt4 2.35 | mt8 2.19 | mt16 2.96
-211x111 periodic: OpenMM create2DSpline 9.32 ms | mt1 4.36 | mt2 4.31 | mt4 3.01 | mt8 3.35 | mt16 3.52
