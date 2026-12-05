@@ -76,7 +76,7 @@ def plan(cvs, biases, use_pbc: bool) -> dict:
                 for e in c.atoms:
                     pts_req += 1
                     pts.add(_point_key(e, c.parameters.get("center", "mass"), pbc))
-            elif c.kind in ("coordination", "contacts"):
+            elif c.kind in ("coordination", "contacts", "drmsd"):
                 pl = pair_indices(c)
                 pair_req += len(pl)
                 pairs.update((min(i, j), max(i, j), pbc) for i, j in pl)
@@ -126,6 +126,8 @@ def plan(cvs, biases, use_pbc: bool) -> dict:
             if c.kind in ("coordination", "contacts"):
                 sw = (p["r0"], p["nn"], p.get("cutoff_start", 0.0) if "cutoff" in p else 0.0, p.get("cutoff", 0.0))
                 pairs.update((min(i, j), max(i, j), pbc) + sw for i, j in pair_indices(c))
+            elif c.kind == "drmsd":     # module 0.8.20: drmsd terms are never shared (pcv_fn 1, no pair_share)
+                pairs.update((min(i, j), max(i, j), pbc, "drmsd", n, k) for k, (i, j) in enumerate(pair_indices(c)))
             elif c.kind == "rmsd":
                 key = (tuple(c.atoms), pbc, p["type"], p["squared"], p["reference"], p["align"], p["displace"])
                 if key not in rmsd_seen:

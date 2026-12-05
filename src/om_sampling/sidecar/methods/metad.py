@@ -202,15 +202,17 @@ class PlumedGrid:
             value += grid * ff
         return value, der
 
-    def table_values(self) -> list:
-        """Node values for an OpenMM Continuous{1,2,3}DFunction (x fastest). Periodic axes repeat the first node."""
+    def table_values(self) -> np.ndarray:
+        """Node values for an OpenMM Continuous{1,2,3}DFunction (x fastest). Periodic axes repeat the first node.
+        2026-11-27 (1126-01, docs/design_boundary_binary.md C1): a 1-D float64 ndarray (a copy), not a Python list:
+        the molink protocol sends it as a binary frame and the MD takes it as is (the same doubles)."""
         v = self.value.reshape(self.nbin[::-1])               # C-order view of the column-major layout: [..., i1, i0]
         for ax in range(self.d):
             if self.periodic[ax]:
                 a = self.d - 1 - ax
                 first = np.take(v, [0], axis=a)
                 v = np.concatenate([v, first], axis=a)
-        return v.ravel().tolist()  # Python floats, same values as [float(t) for t in ...] (2026-11-05: faster)
+        return np.array(v.ravel(), dtype=np.float64)
 
     def table_shape(self) -> list:
         return [n + 1 if p else n for n, p in zip(self.nbin, self.periodic)]

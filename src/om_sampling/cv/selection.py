@@ -89,7 +89,7 @@ def resolve_cv(cv: CVSpec, topology=None, n_atoms: int | None = None) -> CVSpec:
         if common:
             raise ValueError(f"CV {cv.name}: atoms {common[:10]} are both solvent and solute")
     out = dataclasses.replace(cv, atoms=atoms)
-    if cv.kind in ("coordination", "contacts"):
+    if cv.kind in ("coordination", "contacts", "drmsd"):
         from .pairs import pair_indices
         if not pair_indices(out):
             raise ValueError(f"CV {cv.name}: no non-self pairs")

@@ -56,6 +56,10 @@ nothing here runs git). The runner itself writes and checks identity.json (T7/T8
 Multi-walker: `sidecar: {walkers: K}` with K > 1 makes job.run(steps) the launcher (runtime.multiwalker); the
 walker processes re-invoke `python -m om_sampling.runtime.api` with the config file, so a multi-walker Job needs
 the System from the config (a loader), not from python objects.
+Per walker (docs/design_walker_systems.md, 2026-11-25): `system: {..., walkers: {k: {loader params}}}` overrides the
+loader parameters of walker k (e.g. another system / pdb as its start; the launcher first checks that every walker's
+System resolves the CVs to walker 0's atoms, W1), and `run.walker_gpus: [g_0, ..]` starts walker k with
+CUDA_VISIBLE_DEVICES = the launcher's visible device g_k (W2). Both are recorded in run.json, neither in the identity.
 """
 from __future__ import annotations
 
@@ -75,7 +79,8 @@ from ..spec.config import Config, config_from_dict, dump_config, load_config
 
 RUN_KEYS = ("platform", "precision", "cuda_graphs", "mode", "segment_steps", "checkpoint_every", "steps",
             "temperature_K", "friction_per_ps", "timestep_ps", "seed", "minimize", "trajectory", "force_backend",
-            "async_checkpoint", "hydration_neighbor_list", "steinhardt_neighbor_list", "cv_sharing", "molink_async")
+            "async_checkpoint", "hydration_neighbor_list", "steinhardt_neighbor_list", "cv_sharing", "molink_async",
+            "walker_gpus")
 NEIGHBOR_KEYS = ("hydration_neighbor_list", "steinhardt_neighbor_list")
 
 
@@ -199,8 +204,53 @@ def _call_system_loader(spec: str, config: Config) -> dict:
     return bundle
 
 
-def _load_system(cfg: Config, ala2_dir) -> dict:
-    """The config's system: {loader: ...} block over the registry, or system_loader: "module:function" (T3)."""
+def _walker_overrides(block, walkers: int) -> dict:
+    """The system: block's optional `walkers: {k: {loader params}}` (docs/design_walker_systems.md, user "可以"
+    2026-11-25): per-walker loader parameters, e.g. another system / pdb as walker k's start. Checked here: only with
+    sidecar.walkers > 1, keys walker ids 0..K-1 (int or digit string), values dicts that do not set loader / walkers.
+    Returns {int k: dict}."""
+    raw = (block or {}).get("walkers") if isinstance(block, dict) else None
+    if raw is None:
+        return {}
+    if walkers <= 1:
+        raise ValueError("system.walkers (per-walker loader parameters) needs sidecar.walkers > 1")
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f"system.walkers must be a non-empty mapping walker id -> loader parameters, got {raw!r}")
+    out = {}
+    for key, over in raw.items():
+        try:
+            k = int(key)
+        except (TypeError, ValueError):
+            raise ValueError(f"system.walkers: key {key!r} is not a walker id") from None
+        if isinstance(key, bool) or not 0 <= k < walkers or str(k) != str(key).strip():
+            raise ValueError(f"system.walkers: key {key!r} is not a walker id in 0..{walkers - 1}")
+        if k in out:
+            raise ValueError(f"system.walkers: walker {k} given twice")
+        if not isinstance(over, dict):
+            raise ValueError(f"system.walkers.{k} must be a mapping of loader parameters, got {over!r}")
+        bad = sorted({"loader", "walkers"} & set(over))
+        if bad:
+            raise ValueError(f"system.walkers.{k}: {bad} cannot be set per walker")
+        out[k] = dict(over)
+    return out
+
+
+def _system_params(cfg: Config, walker_id=None, walkers: int = 1) -> dict | None:
+    """The loader parameters (incl. loader) this walker uses: the system: block without its walkers key, updated with
+    walkers[walker_id] if given. None without a system: block."""
+    block = cfg.extra.get("system")
+    if block is None:
+        return None
+    params = {k: v for k, v in dict(block).items() if k != "walkers"}
+    over = _walker_overrides(block, max(int(walkers), 1))
+    if walker_id is not None and int(walker_id) in over:
+        params.update(over[int(walker_id)])
+    return params
+
+
+def _load_system(cfg: Config, ala2_dir, walker_id=None, walkers: int = 1) -> dict:
+    """The config's system: {loader: ...} block over the registry, or system_loader: "module:function" (T3). With
+    system.walkers (multi-walker only), walker `walker_id` gets its own loader parameters (_system_params)."""
     block, fn_spec = cfg.extra.get("system"), cfg.extra.get("system_loader")
     if block is not None and fn_spec:
         raise ValueError("give either system: {loader: ...} or system_loader:, not both")
@@ -208,7 +258,7 @@ def _load_system(cfg: Config, ala2_dir) -> dict:
         return _call_system_loader(fn_spec, cfg)
     if block is None:
         return {}
-    params = dict(block)
+    params = _system_params(cfg, walker_id, walkers)
     name = params.pop("loader", None)
     if name is None:
         raise ValueError(f"system: {block} needs a 'loader' key (registered: {sorted(LOADERS)})")
@@ -311,6 +361,16 @@ class Job:
         if not isinstance(ma, bool):
             raise ValueError("run.molink_async must be true or false")
         run_opts["molink_async"] = ma
+        wg = run.get("walker_gpus")                 # docs/design_walker_systems.md W2 (user "可以" 2026-11-25)
+        if wg is not None:
+            if walkers <= 1:
+                raise ValueError("run.walker_gpus needs sidecar.walkers > 1")
+            if (not isinstance(wg, (list, tuple)) or len(wg) != walkers
+                    or not all(isinstance(g, int) and not isinstance(g, bool) and g >= 0 for g in wg)):
+                raise ValueError(f"run.walker_gpus must list one GPU index >= 0 per walker ({walkers}), got {wg!r}")
+            wg = [int(g) for g in wg]
+        run_opts["walker_gpus"] = wg
+        _walker_overrides(cfg.extra.get("system"), walkers)   # system.walkers checked before anything starts
         missing = [k for k in ("segment_steps", "temperature_K", "friction_per_ps", "timestep_ps")
                    if run_opts[k] is None]
         if missing:
@@ -335,7 +395,7 @@ class Job:
 
         bundle = {}
         if system is None:
-            bundle = _load_system(cfg, ala2_dir)
+            bundle = _load_system(cfg, ala2_dir, walker_id, walkers)
             system = bundle.get("system")
         if system is None:
             raise ValueError("no System: pass system= to from_config, or declare system: {loader: ...} / "
@@ -356,6 +416,9 @@ class Job:
         self.system, self.topology = system, topology
         self.positions, self.box = positions, box
         self.outdir, self.run_opts, self.walkers, self.walker_id = outdir, run_opts, walkers, walker_id
+        # 2026-11-27 (docs/design_opes_gpu_table.md): the effective force backend in the config's run block, so the
+        # Sidecar (and walker processes) apply the same OPES GPU-table rule as this MD (opes_gpu_table_on)
+        self.config.extra["run"] = dict(self.config.extra.get("run") or {}, force_backend=run_opts["force_backend"])
         self.ala2_dir, self.sidecar_work_base, self.run_id = ala2_dir, sidecar_work_base, run_id
         self.endpoint, self.resume_from, self.log = endpoint, resume_from, log
         self.allow_platform_change, self.allow_legacy_resume = allow_platform_change, allow_legacy_resume
@@ -520,9 +583,14 @@ class Job:
                        "steinhardt_neighbor_list": self.run_opts["steinhardt_neighbor_list"],
                        "cv_sharing": self.run_opts["cv_sharing"],
                        "molink_async": self.run_opts["molink_async"],
+                       "walker_gpus": self.run_opts["walker_gpus"],
+                       # 0.8.21 (docs/design_gpu_spline.md D3): where 2D non-periodic MOLINK tables are fitted; bitwise
+                       # the same coefficients either way, so recorded here, not in the identity
+                       "table_fit": os.environ.get("OM_ES_TABLE_FIT", "device"),
                        "async_checkpoint": (True if self.run_opts["async_checkpoint"] is None
                                             else self.run_opts["async_checkpoint"])},
-               "cvgraph": getattr(self, "_cvgraph", None)}
+               "cvgraph": getattr(self, "_cvgraph", None),
+               "system": _system_params(self.config, self.walker_id if self.walkers > 1 else None, self.walkers)}
         p = os.path.join(self.outdir, "run.json")
         data = json.load(open(p)) if os.path.exists(p) else {"records": []}
         data["records"].append(rec)
@@ -561,6 +629,49 @@ class Job:
         runner.run(steps)
         return 0
 
+    # ---- per-walker systems and GPUs (docs/design_walker_systems.md, user "可以" 2026-11-25)
+    def _check_walker_cvs(self) -> None:
+        """W1: with system.walkers, every walker's System must resolve the CVs to the same atoms as walker 0 (the
+        walkers share one bias). Loads each distinct walker system once in the launcher; refuses with the first
+        differing CV before any process starts."""
+        from ..cv.selection import resolve
+        if not _walker_overrides(self.config.extra.get("system"), self.walkers):
+            return
+        seen, ref = {}, None
+        for k in range(self.walkers):
+            params = _system_params(self.config, k, self.walkers)
+            key = json.dumps(params, sort_keys=True, default=str)
+            if key not in seen:
+                b = _load_system(self.config, self.ala2_dir, k, self.walkers)
+                n = b["system"].getNumParticles()
+                seen[key] = [c.to_dict() for c in resolve(self.config.cvs, b.get("topology"), n)]
+            cvs = seen[key]
+            if ref is None:
+                ref = cvs
+                continue
+            for a, c in zip(ref, cvs):
+                if a != c:
+                    raise ValueError(f"system.walkers: walker {k} resolves CV {c['name']} to {c.get('atoms')}, walker 0 "
+                                     f"to {a.get('atoms')}; walkers share one bias, so every walker's System must give "
+                                     "the same CV atoms (docs/design_walker_systems.md W1)")
+        self.log(f"system.walkers: {len(seen)} distinct walker systems, CV atoms identical for all {self.walkers} walkers")
+
+    def _walker_devices(self):
+        """W2: run.walker_gpus -> the CUDA_VISIBLE_DEVICES value of each walker process (an index into the launcher's
+        own CUDA_VISIBLE_DEVICES list when that is set, else the device number itself). None = unchanged (every walker
+        sees what the launcher sees)."""
+        wg = self.run_opts.get("walker_gpus")
+        if wg is None:
+            return None
+        vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if vis is None or not vis.strip():
+            return [str(g) for g in wg]
+        devs = [d.strip() for d in vis.split(",") if d.strip()]
+        bad = [g for g in wg if g >= len(devs)]
+        if bad:
+            raise ValueError(f"run.walker_gpus {wg}: index {bad[0]} but CUDA_VISIBLE_DEVICES={vis!r} has {len(devs)}")
+        return [devs[g] for g in wg]
+
     # ---- multi-walker launcher (T1: sidecar.walkers > 1 goes through runtime.multiwalker)
     def _launch(self, steps: int) -> int:
         from .multiwalker import common_resume_step, run_walkers
@@ -572,11 +683,14 @@ class Job:
             self.config_path = os.path.join(self.outdir, "config.launch.yaml")
             os.makedirs(self.outdir, exist_ok=True)
             dump_config(self.config, self.config_path)  # walker processes rebuild the Job from this file
+        self._check_walker_cvs()
         src = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         env = dict(os.environ, PYTHONPATH=src + os.pathsep + os.environ.get("PYTHONPATH", ""))
+        gpus = self._walker_devices()
 
         def argv(k, endpoint, resume):
-            cmd = [sys.executable, "-m", "om_sampling.runtime.api", self.config_path, "--outdir", self.outdir,
+            cmd = [] if gpus is None else ["env", f"CUDA_VISIBLE_DEVICES={gpus[k]}"]
+            cmd += [sys.executable, "-m", "om_sampling.runtime.api", self.config_path, "--outdir", self.outdir,
                    "--steps", str(steps), "--platform", self.run_opts["platform"], "--run-id", self.run_id,
                    "--walker-id", str(k), "--endpoint", endpoint]
             if self.ala2_dir:

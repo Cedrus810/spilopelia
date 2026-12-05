@@ -89,12 +89,12 @@ class _Reversed(OPESMethod):
     """The same algorithm with another rounding: the kernel sum of P(s) (and dP/ds) in reverse order."""
 
     def prob_and_derivatives(self, x):
-        saved = self.kernels
-        self.kernels = saved[::-1]
+        saved, saved_K = self.kernels, self._K
+        self.kernels, self._K = saved[::-1], saved_K[::-1]   # 2026-11-27: the C++ loops read the mirror _K
         try:
             return super().prob_and_derivatives(x)
         finally:
-            self.kernels = saved
+            self.kernels, self._K = saved, saved_K
 
 
 class _WrongKB(OPESMethod):

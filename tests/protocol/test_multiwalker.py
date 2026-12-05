@@ -18,6 +18,8 @@ import os
 import shutil
 import threading
 
+import numpy as np
+
 import pytest
 
 from conftest import OUT
@@ -133,8 +135,8 @@ def test_rounds_equal_reference(expected):
     out, proc, clients, hills, tables, _ = _run("plain")
     print(f"\n  {NW} walkers, {len(hills)} hills in {len(hills) // NW} rounds: identical to on_round in-process: "
           f"{_key(hills) == hills_ref}; every walker's last table identical: "
-          f"{all(t == table_ref for t in tables.values())}")
-    assert _key(hills) == hills_ref and all(t == table_ref for t in tables.values())
+          f"{all(np.array_equal(t, table_ref) for t in tables.values())}")
+    assert _key(hills) == hills_ref and all(np.array_equal(t, table_ref) for t in tables.values())
     assert [h["walker"] for h in hills] == list(range(NW)) * (len(hills) // NW)
 
 

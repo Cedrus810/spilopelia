@@ -193,6 +193,15 @@ def evaluate(cvs, positions, box, masses, use_pbc: bool = True) -> dict:
         if cv.kind in DERIVED_KINDS:
             continue
         pbc = use_pbc and cv.pbc
+        if cv.kind == "drmsd":                     # docs/design_drmsd.md: sqrt(mean (r - d0)^2)
+            mean_sq = 0.0                          # not "msd": that name is this module's MSD function
+            for (i, j), d0 in zip(cv.atoms, cv.parameters["reference"]):
+                d = positions[j] - positions[i]
+                r = np.linalg.norm(mic(d, box) if pbc else d)
+                mean_sq += (r - d0) ** 2
+            mean_sq /= len(cv.atoms)
+            out[cv.name] = float(mean_sq if cv.parameters["squared"] else math.sqrt(mean_sq))
+            continue
         if cv.kind in ("coordination", "contacts"):
             if cv.kind == "coordination":
                 a, b = (e if isinstance(e, tuple) else (e,) for e in cv.atoms)
