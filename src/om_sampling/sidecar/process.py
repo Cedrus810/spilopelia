@@ -3,7 +3,7 @@ molink.runtime.process (extracted from this file on 2026-11-18; the old copy is 
 (molink.runtime.worker, molink's default worker_module). The molink worker reads a plain YAML dict with the generic keys
 cv_names / cv_periods / biases and builds the method through sidecar.method_factory; WorkerConfig adds those to the
 openmm-ES Config (the Sidecar's config.yaml = Config.to_dict() + cv_names + cv_periods + sidecar.method_factory; the run's
-config.resolved.yaml is unchanged). Needs /home/ruigengji/molink on PYTHONPATH (R5-1, no fallback)."""
+config.resolved.yaml is unchanged). Needs molink on PYTHONPATH (R5-1, no fallback)."""
 from molink.runtime import process as _impl
 from molink.runtime.process import *  # noqa: F401,F403  (module-level helpers, as before)
 

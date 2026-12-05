@@ -5,7 +5,7 @@ sidecar.method_factory). Usage unchanged:
 
     rc = run_walkers(config, n_walkers, outdir, walker_argv, run_id="mw")
 
-Needs /home/ruigengji/molink on PYTHONPATH (R5-1, no fallback)."""
+Needs molink on PYTHONPATH (R5-1, no fallback)."""
 from __future__ import annotations
 
 from molink.runtime import multiwalker as _impl

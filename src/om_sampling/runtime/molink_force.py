@@ -46,7 +46,7 @@ Only the CVs used by a static bias go into the module; any other kind there is r
 TorchForce). Coordinates reach the module as float32 (MOLINK ABI), also on a double-precision Context.
 
 Environment: OM_ES_MOLINK_BUILD = molink's CUDA build directory (holding python/ with molinkforce and plugins/ with
-libOpenMMMOLINKCuda.so), e.g. /home/ruigengji/molink/projects/openmm-kokkos/build/<build>/cuda;
+libOpenMMMOLINKCuda.so), e.g. /path/to/molink/projects/openmm-kokkos/build/<build>/cuda;
 OM_ES_MOLINK_MODULES = directory of the module .so files (default <project>/build/molink).
 """
 from __future__ import annotations
@@ -70,6 +70,7 @@ POSITION = {"x": 3, "y": 4, "z": 5}
 NEED = {"distance": 2, "angle": 3, "torsion": 4, "position": 1}
 TERM_KINDS = {"harmonic": 0, "upper_wall": 1, "lower_wall": 2}
 PAIR_KINDS = ("coordination", "contacts")   # cv_kind 7 (module 0.3.0, M3)
+DRMSD_KINDS = ("drmsd",)                     # cv_kind 7 with pcv_fn 1 / pcv_sqrt (module 0.8.20, docs/design_drmsd.md)
 SS_KINDS = ("alpharmsd", "antibetarmsd")    # cv_kind 8: drmsd (module 0.3.0, M3), optimal / simple (0.8.1, A4)
 SS_TYPES = {"drmsd": 0, "optimal": 1, "simple": 2}
 MSD_KINDS = ("rmsd",)                        # cv_kind 9 (module 0.4.0, M3 R1)
@@ -120,16 +121,24 @@ def _pair_entries(cfg: dict, c, use_pbc: bool) -> None:
         cfg.setdefault(k, [])
     pairs = pair_indices(c)
     p = c.parameters
-    w = list(p["weights"]) if c.kind == "contacts" else [1.0] * len(pairs)
+    drmsd = c.kind == "drmsd"
+    w = list(p["reference"]) if drmsd else list(p["weights"]) if c.kind == "contacts" else [1.0] * len(pairs)
     cfg["pair_i"] += [int(i) for i, _ in pairs]
     cfg["pair_j"] += [int(j) for _, j in pairs]
     cfg["pair_cv"] += [ci] * len(pairs)
     cfg["pair_w"] += [float(x) for x in w]
     cfg["pcv_cv"].append(ci)
-    cfg["pcv_r0"].append(float(p["r0"]))
-    cfg["pcv_nn"].append(int(p["nn"]))
+    cfg["pcv_r0"].append(1.0 if drmsd else float(p["r0"]))       # drmsd: not used by the module (pcv_fn 1)
+    cfg["pcv_nn"].append(2 if drmsd else int(p["nn"]))
     cfg["pcv_cut_start"].append(float(p["cutoff_start"]) if "cutoff" in p else 0.0)
     cfg["pcv_cut_end"].append(float(p["cutoff"]) if "cutoff" in p else 0.0)
+    # module 0.8.20: pcv_fn / pcv_sqrt only once a drmsd CV exists (other configs stay byte-for-byte the same)
+    if drmsd and "pcv_fn" not in cfg:
+        n_before = len(cfg["pcv_cv"]) - 1
+        cfg["pcv_fn"], cfg["pcv_sqrt"] = [0] * n_before, [0] * n_before
+    if "pcv_fn" in cfg:
+        cfg["pcv_fn"].append(1 if drmsd else 0)
+        cfg["pcv_sqrt"].append(1 if drmsd and not p["squared"] else 0)
 
 
 def _ss_entries(cfg: dict, c, use_pbc: bool) -> None:
@@ -462,7 +471,7 @@ def _cv_entries(cfg: dict, names, byname, use_pbc: bool, masses=None, hyd_list: 
             combs.append(c)
             _combine_cv(cfg)
             continue
-        if c.kind in PAIR_KINDS:
+        if c.kind in PAIR_KINDS or c.kind in DRMSD_KINDS:
             _pair_entries(cfg, c, use_pbc)
             continue
         if c.kind in SS_KINDS:
@@ -485,7 +494,7 @@ def _cv_entries(cfg: dict, names, byname, use_pbc: bool, masses=None, hyd_list: 
             continue
         if c.kind not in NEED:
             raise ValueError(f"force_backend molink: CV {name} of kind {c.kind!r} has no MOLINK module yet "
-                             f"(M1: {sorted(NEED)}; M3: {list(PAIR_KINDS) + list(SS_KINDS) + list(MSD_KINDS) + list(GYRATE_KINDS)}; "
+                             f"(M1: {sorted(NEED)}; M3: {list(PAIR_KINDS) + list(DRMSD_KINDS) + list(SS_KINDS) + list(MSD_KINDS) + list(GYRATE_KINDS)}; "
                              f"A1: {list(HYD_KINDS)}; A3: {list(PATH_KINDS)}; A6: {list(ST_KINDS)}; "
                              "docs/design_molink_leg.md)")
         if len(c.atoms) != NEED[c.kind]:
@@ -613,8 +622,21 @@ def _spline_lib():
     return _SPLINE["lib"], _SPLINE["D"]
 
 
-def _spline_threads() -> int:
-    return max(1, int(os.environ.get("OM_ES_SPLINE_THREADS", "1")))
+SPLINE_MT_POINTS = 20000   # 2026-11-25: tables with at least this many nodes use SPLINE_MT_THREADS threads by default
+SPLINE_MT_THREADS = 8
+
+
+def _spline_threads(n_points: int = 0) -> int:
+    """Threads of ost_spline2d_mt (bitwise equal for any count: experiments/2026-11-05_spline_mt/RESULTS.md, 390
+    comparisons). OM_ES_SPLINE_THREADS overrides; otherwise 1 for small tables (threads did not help at 101x101 on 181)
+    and SPLINE_MT_THREADS (at most the CPU count) from SPLINE_MT_POINTS nodes on (2026-11-25, RTX 5090 host, PTP1B
+    composite 218x316: 5.87 ms with 1 thread, 3.27 ms with 8; experiments/2026-11-25_ptp1b_job_async/RESULTS.md)."""
+    env = os.environ.get("OM_ES_SPLINE_THREADS")
+    if env is not None:
+        return max(1, int(env))
+    if n_points >= SPLINE_MT_POINTS:
+        return max(1, min(SPLINE_MT_THREADS, os.cpu_count() or 1))
+    return 1
 
 
 def spline_coefficients(values, shape, limits, periodic: bool) -> np.ndarray:
@@ -630,11 +652,11 @@ def spline_coefficients(values, shape, limits, periodic: bool) -> np.ndarray:
         out = np.concatenate([v, d])
     elif len(shape) == 2:
         # ost_spline2d_mt: OpenMM's create2DSpline arithmetic with per-axis prefactoring, bitwise equal to it and ~2x
-        # faster single-threaded (experiments/2026-11-05_spline_mt/RESULTS.md); threads help little at these sizes, so
-        # 1 unless OM_ES_SPLINE_THREADS says otherwise. rc -2 = OpenMM's own refusal (e.g. periodic ends differ).
+        # faster single-threaded (experiments/2026-11-05_spline_mt/RESULTS.md); threads: _spline_threads (2026-11-25:
+        # 8 from 20,000 nodes on). rc -2 = OpenMM's own refusal (e.g. periodic ends differ).
         out = np.zeros(16 * (shape[0] - 1) * (shape[1] - 1))
         rc = lib.ost_spline2d_mt(shape[0], shape[1], ptr(axes[0]), ptr(axes[1]), ptr(v), int(periodic), ptr(out),
-                                 _spline_threads())
+                                 _spline_threads(shape[0] * shape[1]))
         if rc == -2:
             raise ValueError("spline coefficients: OpenMM refused the table (periodic: first and last nodes must be equal)")
     else:
@@ -644,6 +666,17 @@ def spline_coefficients(values, shape, limits, periodic: bool) -> np.ndarray:
     if rc != 0:
         raise ValueError(f"spline coefficients: bad table shape {shape}")
     return out
+
+
+def table_fit_on(shape, periodic) -> bool:
+    """0.8.21 (docs/design_gpu_spline.md, user "走起" 2026-11-27; D3 / D4): a PathBMolink table is fitted on the device
+    (module table_fit 1: only the node values are uploaded) when it is 2D and non-periodic, unless OM_ES_TABLE_FIT=host.
+    The coefficients are bitwise those of spline_coefficients (V1), so the choice is recorded in run.json, not in the
+    run identity."""
+    mode = os.environ.get("OM_ES_TABLE_FIT", "device")
+    if mode not in ("device", "host"):
+        raise ValueError(f"OM_ES_TABLE_FIT must be 'device' or 'host', got {mode!r}")
+    return mode == "device" and len(shape) == 2 and not any(periodic)
 
 
 def _table_array(coeffs) -> np.ndarray:
@@ -658,7 +691,7 @@ def set_pair_share(cfg: dict, on: bool) -> None:
     """CVGraph S2 (docs/design_cvgraph.md; module 0.8.8): pair terms with the same atoms, PBC flag and switch are
     evaluated once (same numbers as without sharing). Only sent when the module has pair CVs and sharing is on, so
     other configurations are byte-for-byte the 0.8.7 ones."""
-    if on and cfg.get("pair_i"):
+    if on and cfg.get("pair_i") and not any(cfg.get("pcv_fn", [])):   # 0.8.20: no sharing with drmsd terms
         cfg["pair_share"] = [1]
 
 
@@ -711,29 +744,131 @@ class PathBMolink(PathBMetaD):
                     "table_max": [float(p["grid_max"][i]) for i in range(len(self.cv_names))],
                     "table_periodic": [1 if all(self.periodic) else 0],
                     "table_lo": [lh[0] for lh in lo_hi], "table_hi": [lh[1] for lh in lo_hi]})
+        # 0.8.21: 2D non-periodic tables are fitted on the device (table_fit_on): `tables` = node values, the module
+        # refits when the global <name>_mlk_table_seq changes (set_values bumps it); its slot follows the merged
+        # static biases' globals (_merged_globals adds those first)
+        self.table_fit = table_fit_on(self.grid_shape, self.periodic)
+        self.table_seq_name, self.table_seq = f"{self.name}_mlk_table_seq", 0
+        if self.table_fit:
+            lims = self._limits()
+            cfg.update({"table_fit": [1],
+                        "table_seq": [len(pa.param_names) if getattr(pa, "merged", False) else 0],
+                        "table_x": [float(v) for a, n in enumerate(self.grid_shape)
+                                    for v in np.linspace(lims[2 * a], lims[2 * a + 1], n)]})
+        # 0.8.22 (docs/design_opes_gpu_table.md): an OPES table is computed on the device from the Sidecar's kernels
+        # (the Sidecar applies the same rule, sidecar.methods.opes.opes_gpu_table_on); `tables` = [n, zed, kdenorm,
+        # 5 x capacity kernel rows], the kernel count in the global <name>_mlk_opes_n (-1 = the all-zero table)
+        from ..sidecar.methods.opes import OPES_GPU_KINDS, opes_gpu_table_env
+        self.opes_gpu = (self.table_fit and spec.kind in OPES_GPU_KINDS and len(self.cv_names) == 2
+                         and opes_gpu_table_env())
+        self.opes_n_name = f"{self.name}_mlk_opes_n"
+        if self.opes_gpu:
+            self._opes_config(cfg, spec, pa)
         self.module_config = cfg
-        coeffs = self._coefficients(self.values)
+        if self.opes_gpu:
+            self._opes_buf = np.zeros(3 + 5 * self.opes_cap)
+            self._opes_buf[:3] = (-1.0, 1.0, 1.0)
+            table = self._opes_buf
+            self.values = {"kernels": np.zeros((0, 5)), "zed": 1.0, "kdenorm": 1.0, "n": -1}
+        else:
+            table = _table_array(self.values) if self.table_fit else _table_array(self._coefficients(self.values))
         f = molinkforce().MOLINKForce("abi.module")
         f.setModuleLibrary(module_library("ost_geom_bias"))
         f.setModuleConfig(json.dumps(cfg))
-        self.table_index = f.addTable("bias", [len(coeffs)])
-        f.setTableValues(self.table_index, _table_array(coeffs))
+        self.table_index = f.addTable("bias", [len(table)])
+        f.setTableValues(self.table_index, table)
         _attach_lists(f, lists)
         _merged_globals(f, pa)
+        if self.table_fit:
+            f.addGlobalParameter(self.table_seq_name, 0.0)
+        if self.opes_gpu:
+            f.addGlobalParameter(self.opes_n_name, -1.0)
         if force_group is not None:
             f.setForceGroup(force_group)
         self.cvforce = self.force = f
         self.force_index = system.addForce(f)
+
+    OPES_KERNEL_CAPACITY = 65536   # design_opes_gpu_table.md D2 (OM_ES_OPES_KERNEL_CAP overrides)
+
+    def _opes_config(self, cfg: dict, spec, pa) -> None:
+        """The module keys of table_src 1: the Sidecar method's constants (the same functions), its grid's nodes
+        (PlumedGrid.axes, the coordinates grid_values uses) and spacings, the kernel capacity and the n slot."""
+        from ..sidecar.methods.metad import PlumedGrid
+        p = spec.parameters
+        if spec.kind == "opes_explore":
+            from ..sidecar.methods.opes_explore import opes_explore_constants as consts
+        else:
+            from ..sidecar.methods.opes import opes_constants as consts
+        c = consts(p)
+        g = PlumedGrid(list(p["grid_min"]), list(p["grid_max"]), [int(n) for n in p["grid_bin"]], list(self.periodic))
+        if [int(n) for n in g.nbin] != [int(n) for n in self.grid_shape]:
+            raise ValueError(f"opes {self.name}: Sidecar grid {g.nbin} != table shape {self.grid_shape}")
+        self.opes_cap = int(os.environ.get("OM_ES_OPES_KERNEL_CAP", self.OPES_KERNEL_CAPACITY))
+        if self.opes_cap < 1:
+            raise ValueError("OM_ES_OPES_KERNEL_CAP must be >= 1")
+        seq_slot = cfg["table_seq"][0]
+        cfg.update({"table_src": [1], "opes_scale": [float(c["kbt"] * c["prefactor"])], "opes_eps": [float(c["epsilon"])],
+                    "opes_cut2": [float(c["cutoff2"])], "opes_vac": [float(c["val_at_cutoff"])],
+                    "opes_cap": [self.opes_cap], "opes_n": [seq_slot + 1],
+                    "opes_x": [float(v) for a in range(2) for v in g.axes[a]],
+                    "opes_dx": [float(g.dx[0]), float(g.dx[1])]})
+
+    def _set_opes(self, context: mm.Context, values) -> None:
+        """design_opes_gpu_table.md B5: the Sidecar's {"kernels", "zed", "kdenorm"} (or a stored state with "n": -1)
+        into the `tables` buffer, the kernel count into its global, then the version bump of 0.8.21."""
+        if not isinstance(values, dict) or "kernels" not in values:
+            raise ValueError(f"opes {self.name}: the MD computes this OPES table on the GPU and expects the Sidecar's "
+                             f"kernels, got a {type(values).__name__} (Sidecar and MD disagree on OM_ES_OPES_TABLE / "
+                             "OM_ES_TABLE_FIT / run.force_backend)")
+        K = np.asarray(values["kernels"], dtype=np.float64).reshape(-1, 5)
+        n = int(values.get("n", len(K)))
+        if n > self.opes_cap:
+            raise ValueError(f"opes {self.name}: {n} kernels exceed the GPU table capacity {self.opes_cap}; "
+                             "rerun with a larger OM_ES_OPES_KERNEL_CAP (design_opes_gpu_table.md D2)")
+        buf = self._opes_buf
+        buf[0], buf[1], buf[2] = float(n), float(values["zed"]), float(values["kdenorm"])
+        if n > 0:
+            buf[3:3 + 5 * n] = K.ravel()
+        if hasattr(self.force, "setTableValuesRange"):
+            # molink B6 (build b6-20261127T102558): write only the header and the kernels in use; the plugin uploads
+            # only the range that changed. Older builds: the whole capacity.
+            self.force.setTableValuesRange(self.table_index, 0, buf[:3 + 5 * max(n, 0)])
+        else:
+            self.force.setTableValues(self.table_index, buf)
+        context.setParameter(self.opes_n_name, float(n))
+        self.values = {"kernels": np.array(K), "zed": float(values["zed"]), "kdenorm": float(values["kdenorm"])}
+        if n < 0:
+            self.values["n"] = -1
 
     def _coefficients(self, values):
         return spline_coefficients(values, self.grid_shape, self._limits(), all(self.periodic))
 
     def set_values(self, context: mm.Context, values) -> None:
         """Commit a new table (only between step() calls): host coefficients, then one upload."""
+        if self.opes_gpu:
+            self._set_opes(context, values)
+            self.table_seq = max(self.table_seq, int(context.getParameter(self.table_seq_name))) + 1
+            context.setParameter(self.table_seq_name, float(self.table_seq))
+            self.force.updateParametersInContext(context)
+            return
+        if isinstance(values, dict):
+            raise ValueError(f"metad {self.name}: got OPES kernels but this table is computed on the host "
+                             "(Sidecar and MD disagree on OM_ES_OPES_TABLE / OM_ES_TABLE_FIT / run.force_backend)")
         if len(values) != len(self.values):
             raise ValueError(f"metad {self.name}: table has {len(values)} values, expected {len(self.values)}")
-        vals = [float(v) for v in values]
-        self.force.setTableValues(self.table_index, _table_array(self._coefficients(vals)))
+        # 2026-11-27 (1126-01, docs/design_boundary_binary.md C1): a float64 ndarray copy (a decoded RESULT table is a
+        # read-only np.frombuffer; a list is converted), no Python float list; the same doubles
+        vals = np.array(values, dtype=np.float64)
+        if vals.ndim != 1:
+            raise ValueError(f"metad {self.name}: table must be 1-D, got shape {vals.shape}")
+        if self.table_fit:   # 0.8.21: node values only; the new version makes the module refit before its next use
+            self.force.setTableValues(self.table_index, _table_array(vals))
+            # strictly above every value this Force has set and the Context's current value (a checkpoint restores
+            # it): the module refits whenever the value differs from its last fit, so it must never come back
+            self.table_seq = max(self.table_seq, int(context.getParameter(self.table_seq_name))) + 1
+            context.setParameter(self.table_seq_name, float(self.table_seq))
+        else:
+            self.force.setTableValues(self.table_index, _table_array(self._coefficients(vals)))
         self.force.updateParametersInContext(context)
         self.values = vals
 

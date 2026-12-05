@@ -11,9 +11,18 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-ALA2_DATA = os.environ.get("OM_ES_ALA2_DIR",
-                           "/home/ruigengji/miniforge3/envs/openmm_dev/lib/python3.12/site-packages/openmmtools/"
-                           "data/alanine-dipeptide-explicit")
+ALA2_DATA = os.environ.get(
+    "OM_ES_ALA2_DIR",
+    os.path.join(
+        sys.prefix,
+        "lib",
+        f"python{sys.version_info.major}.{sys.version_info.minor}",
+        "site-packages",
+        "openmmtools",
+        "data",
+        "alanine-dipeptide-explicit",
+    ),
+)
 EPS64 = float(np.finfo(np.float64).eps)
 # scratch outputs of test runs (plumed driver files, restart dirs); OM_ES_TEST_OUT overrides it so two runs of the same
 # tests (e.g. two windows / machines) do not share directories (2026-11-20, HANDOVER_2026-11-20 §4)

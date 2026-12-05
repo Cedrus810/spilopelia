@@ -349,7 +349,7 @@ def test_wiring_fail_closed(tmp_path):
                         positions=POS, outdir=str(tmp_path / "x4"))
     with pytest.raises(ValueError, match="system:/system_loader"):
         Job.from_config(_cfg(_raw()), system=sys3, positions=POS, outdir=str(tmp_path / "x5"), walkers=2)
-    with pytest.raises(ValueError, match="only sidecar methods 'metad' and 'opes' run"):
+    with pytest.raises(ValueError, match="only sidecar methods 'metad', 'opes' and 'composite' run"):
         Job.from_config(_cfg({**_raw(), "system_loader": "walker_case:make_system",
                               "sidecar": {"method": "schedule", "walkers": 2}}), outdir=str(tmp_path / "x5b"))
     with pytest.raises(ValueError, match="unknown system loader"):
@@ -414,3 +414,118 @@ def test_run_json_records_code_version_env(tmp_path, monkeypatch):
     _job(_cfg(_raw(steps=10)), d).run()
     rec = json.load(open(os.path.join(d, "run.json")))["records"][0]
     assert rec["code"]["OM_ES_CODE_VERSION"] == "test-tag"
+
+
+# ---- per-walker systems and GPUs (docs/design_walker_systems.md, user "可以" 2026-11-25; PTP1B P1: closed / open starts)
+def _mw_raw(system, **run_over):
+    raw = {"system": system,
+           "cvs": [{"name": "x", "kind": "position", "atoms": [0], "component": "x"}],
+           "biases": [{"name": "m", "kind": "metad", "cvs": ["x"], "sigma": 0.1, "height": 1.0, "pace": 10,
+                       "grid_min": -1.5, "grid_max": 1.5, "grid_bin": 60}],
+           "sidecar": {"method": "metad", "update_stride": 1, "walkers": 2},
+           "run": {"steps": 20, "segment_steps": 10, "checkpoint_every": 1, "platform": "Reference",
+                   "temperature_K": 300.0, "friction_per_ps": 10.0, "timestep_ps": 0.001, "seed": SEED}}
+    raw["run"].update(run_over)
+    return raw
+
+
+def test_walker_systems_start_positions(tmp_path, monkeypatch):
+    # walker 1 gets its own start through system.walkers; walker 0 keeps the block's parameters. The step-0 readout
+    # row of each walker's colvar is its own start; run.json records the loader parameters each walker used.
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(
+        [os.path.abspath(os.path.join(HERE, "..", "..", "src")), HERE, os.environ.get("PYTHONPATH", "")]))
+    raw = _mw_raw({"loader": "analytic", "model": "doublewell", "positions": [[-0.5, 0, 0]],
+                   "walkers": {1: {"positions": [[0.5, 0, 0]]}}})
+    d = tmp_path / "mws"
+    from om_sampling.runtime.api import Job
+    assert Job.from_config(_cfg(raw), outdir=str(d)).run() == 0
+    for k, x0 in ((0, -0.5), (1, 0.5)):
+        wd = os.path.join(str(d), f"w{k}")
+        assert _step(wd) == 20
+        rows = [l.split() for l in open(os.path.join(wd, "colvar.dat")) if not l.startswith("#")]
+        assert int(rows[0][0]) == 0 and float(rows[0][-1]) == x0, rows[0]
+        rec = json.load(open(os.path.join(wd, "run.json")))["records"][0]
+        assert rec["system"]["positions"] == [[x0, 0, 0]] and "walkers" not in rec["system"]
+    sc = os.path.join(str(d), "sidecar")
+    files = [f for f in os.listdir(sc) if f.startswith("hills") and f.endswith(".jsonl")]
+    assert len(files) == 1, os.listdir(sc)
+    hills = [json.loads(l) for l in open(os.path.join(sc, files[0]))]
+    assert sorted({h["walker"] for h in hills}) == [0, 1]
+
+
+def _two_res_loader(params, config):
+    """Two residues (atoms N, CA each) on four free particles; swap: true lists CA before N in each residue."""
+    import openmm as mm
+    import openmm.app as app
+    top = app.Topology()
+    chain = top.addChain()
+    for r in (0, 1):
+        res = top.addResidue("ALA", chain, id=str(r))
+        for name in (("CA", "N") if params.get("swap") else ("N", "CA")):
+            top.addAtom(name, app.Element.getBySymbol("C"), res)
+    system = mm.System()
+    for _ in range(4):
+        system.addParticle(12.0)
+    return {"system": system, "topology": top, "positions": [[0, 0, 0], [0.1, 0, 0], [0.3, 0, 0], [0.4, 0, 0]],
+            "box": None}
+
+
+def test_walker_systems_cv_atoms_must_match(tmp_path):
+    # W1: walker 1's System resolves 0:CA / 1:CA to other particles -> refused in the launcher, before any process
+    from om_sampling.runtime import api
+    api.register_loader("two_res_test")(_two_res_loader)
+    raw = _mw_raw({"loader": "two_res_test", "walkers": {1: {"swap": True}}})
+    raw["cvs"] = [{"name": "x", "kind": "distance", "atoms": ["0:CA", "1:CA"], "pbc": False}]
+    raw["biases"][0].update(grid_min=0.0, grid_max=1.0)
+    d = tmp_path / "w1"
+    with pytest.raises(ValueError, match=r"walker 1 resolves CV x to \[0, 2\], walker 0 to \[1, 3\]"):
+        api.Job.from_config(_cfg(raw), outdir=str(d)).run()
+    assert not os.path.exists(os.path.join(str(d), "sidecar")) and not os.path.exists(os.path.join(str(d), "w0"))
+    raw["system"]["walkers"] = {1: {"swap": False}}     # same atoms: passes the check (stopped before the launch)
+    job = api.Job.from_config(_cfg(raw), outdir=str(tmp_path / "w1ok"))
+    job._check_walker_cvs()
+
+
+def test_walker_systems_and_gpus_refused(tmp_path):
+    from om_sampling.runtime.api import Job
+    sysblk = {"loader": "analytic", "model": "doublewell"}
+    cases = [
+        (dict(sysblk, walkers={2: {"positions": [[0.5, 0, 0]]}}), {}, r"key '2' is not a walker id in 0\.\.1"),
+        (dict(sysblk, walkers={1: {"loader": "ala2"}}), {}, r"system\.walkers\.1: \['loader'\] cannot be set"),
+        (dict(sysblk, walkers={1: [0.5]}), {}, r"system\.walkers\.1 must be a mapping"),
+        (sysblk, {"walker_gpus": [0]}, r"run\.walker_gpus must list one GPU index >= 0 per walker \(2\)"),
+        (sysblk, {"walker_gpus": [0, -1]}, r"run\.walker_gpus must list"),
+    ]
+    for i, (s, ro, msg) in enumerate(cases):
+        with pytest.raises(ValueError, match=msg):
+            Job.from_config(_cfg(_mw_raw(s, **ro)), outdir=str(tmp_path / f"r{i}"))
+    one = _mw_raw(dict(sysblk, walkers={0: {"positions": [[0.5, 0, 0]]}}))
+    one["sidecar"]["walkers"] = 1
+    with pytest.raises(ValueError, match=r"system\.walkers .*needs sidecar\.walkers > 1"):
+        Job.from_config(_cfg(one), outdir=str(tmp_path / "one"))
+    one = _mw_raw(sysblk, walker_gpus=[0])
+    one["sidecar"]["walkers"] = 1
+    with pytest.raises(ValueError, match=r"run\.walker_gpus needs sidecar\.walkers > 1"):
+        Job.from_config(_cfg(one), outdir=str(tmp_path / "one_g"))
+
+
+def test_walker_gpus_argv(tmp_path, monkeypatch):
+    # W2: each walker process starts as `env CUDA_VISIBLE_DEVICES=<dev> python -m om_sampling.runtime.api ...`, dev
+    # taken from the launcher's own CUDA_VISIBLE_DEVICES list; without walker_gpus the argv is unchanged
+    from om_sampling.runtime import multiwalker
+    from om_sampling.runtime.api import Job
+    seen = {}
+
+    def fake_run_walkers(config, n, outdir, argv, **kw):
+        seen["argv"] = [argv(k, "ipc://@x", None) for k in range(n)]
+        return 0
+    monkeypatch.setattr(multiwalker, "run_walkers", fake_run_walkers)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+    sysblk = {"loader": "analytic", "model": "doublewell"}
+    Job.from_config(_cfg(_mw_raw(sysblk, walker_gpus=[1, 0])), outdir=str(tmp_path / "g")).run()
+    assert [a[:2] for a in seen["argv"]] == [["env", "CUDA_VISIBLE_DEVICES=5"], ["env", "CUDA_VISIBLE_DEVICES=4"]]
+    assert seen["argv"][0][2] == sys.executable
+    Job.from_config(_cfg(_mw_raw(sysblk)), outdir=str(tmp_path / "n")).run()
+    assert all(a[0] == sys.executable for a in seen["argv"])
+    with pytest.raises(ValueError, match=r"index 2 but CUDA_VISIBLE_DEVICES='4,5' has 2"):
+        Job.from_config(_cfg(_mw_raw(sysblk, walker_gpus=[2, 0])), outdir=str(tmp_path / "b")).run()

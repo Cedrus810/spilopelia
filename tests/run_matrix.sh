@@ -10,7 +10,7 @@
 #   crash — crash-recovery / fault injection
 #   all   — every test, no marker filter
 # Run inside an environment with openmm + openmm-torch (openmm_dev), or point PYTHON at it:
-#   PYTHON=/home/ruigengji/miniforge3/envs/openmm_dev/bin/python tests/run_matrix.sh cpu
+#   PYTHON=/path/to/openmm_dev/bin/python tests/run_matrix.sh cpu
 # The run log lands in tests/_out/matrix_<date>_<group>.log. The plumed group needs
 # LD_LIBRARY_PATH=<repo>/plumed4dev/lib (set here, appended to what the caller had).
 set -euo pipefail

@@ -1,6 +1,6 @@
 """Same-configuration performance benchmark of the force backends (docs/design_ptp1b_base.md §3, B3; TODOLIST 1120-04).
 
-    PYTHONPATH=src:/home/ruigengji/molink python -m om_sampling.bench CONFIG --outdir DIR \
+    PYTHONPATH=src:/path/to/molink python -m om_sampling.bench CONFIG --outdir DIR \
         [--backends openmm,torch,molink,plumed] [--steps N] [--warmup W] [--rounds R] [--chunk C] \
         [--plumed-threads 1,4,8,16] [--skip-parity]
 

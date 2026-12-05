@@ -13,7 +13,7 @@ for method composite), CUDA mixed, DeterministicForces. Components: "op" = OPES_
   3. walker 1's MD crashes after its checkpoint, the same command resumes both walkers: bitwise == 1;
   4. a frozen component (sidecar.frozen_after_step) takes no walker's samples after its step (CompositeMethod.on_round
      on synthetic rounds; no GPU);
-  5. the same with op frozen after step 300 in the real multi-walker run (user 2026-11-25 "直接 fulda 验收吧"): strict ==
+  5. the same with op frozen after step 300 in the real multi-walker run (RTX 5090 acceptance): strict ==
      the local reference with the same freeze, bitwise; walker crash + resume of the frozen run bitwise; async: every
      (step, walker) deposits once in each component (op only up to 300), every commit produced <= activation - 1.
 The api / MOLINK multi-walker Jobs: tests/api/test_api.py, tests/molink/test_molink_composite.py.

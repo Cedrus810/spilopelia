@@ -217,7 +217,7 @@ def test_table_layout_and_interpolation(ref):
     m = MetaDMethod(cfg, {})
     hl = [[h["step"], h["time_ps"], h["center"], h["height"]] for h in _jsonl(os.path.join(ref["dir"], "sidecar", "hills.jsonl"))]
     m.load({"hills": hl[:-1]})  # the hill of the last step (TOTAL) is pending for TOTAL + 1, not committed
-    assert m.grid.table_values() == ref["table"], "the MD's committed table is the Sidecar grid without the last hill"
+    assert np.array_equal(m.grid.table_values(), np.asarray(ref["table"])), "the MD's committed table is the Sidecar grid without the last hill"
     m.load({"hills": hl})
     vals = m.grid.table_values()
     nx, ny = m.grid.table_shape()

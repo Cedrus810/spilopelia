@@ -30,16 +30,17 @@ from dataclasses import dataclass, field
 
 GEOMETRIC_KINDS = {"distance": 2, "angle": 3, "torsion": 4}
 PAIR_KINDS = ("coordination", "contacts")
+DRMSD_KINDS = ("drmsd",)      # 2026-11-26, docs/design_drmsd.md
 RMSD_KINDS = ("rmsd", "pathmsd")
 SS_KINDS = ("alpharmsd", "antibetarmsd")
 STEINHARDT_KINDS = ("q4", "q6", "local_q4", "local_q6")
 LOCAL_Q_KINDS = ("local_q4", "local_q6")
 DERIVED_KINDS = ("combine", "trig", "cvpath")
 TRIG_FUNCTIONS = ("cos", "sin")
-KINDS = (tuple(GEOMETRIC_KINDS) + PAIR_KINDS + RMSD_KINDS + SS_KINDS + ("gyrate", "position", "hydration")
+KINDS = (tuple(GEOMETRIC_KINDS) + PAIR_KINDS + DRMSD_KINDS + RMSD_KINDS + SS_KINDS + ("gyrate", "position", "hydration")
          + DERIVED_KINDS + STEINHARDT_KINDS)
 DEFAULT_UNITS = {"distance": "nm", "angle": "rad", "torsion": "rad", "combine": "", "trig": "", "cvpath": "",
-                 "coordination": "", "contacts": "", "rmsd": "nm", "pathmsd": "",
+                 "coordination": "", "contacts": "", "drmsd": "nm", "rmsd": "nm", "pathmsd": "",
                  "gyrate": "nm", "position": "nm", "alpharmsd": "", "antibetarmsd": "", "hydration": "",
                  "q4": "", "q6": "", "local_q4": "", "local_q6": ""}
 RMSD_TYPES = ("optimal", "simple")
@@ -69,6 +70,10 @@ class CVSpec:
         contacts -> atoms=((a,b),...), explicit unique unordered pairs, optional per-pair "weights".
         Both pair kinds take "r0" (nm), "nn" (even integer, default 6), and optionally both "cutoff_start"/"cutoff".
         Switch = 1/(1+(r/r0)^nn), optionally multiplied by a quintic taper in squared distance. Dimensionless.
+        drmsd -> distance RMSD (docs/design_drmsd.md, 2026-11-26): atoms = ((a,b),...) explicit unique unordered pairs
+            (as contacts); "reference" = one reference distance d0 > 0 (nm) per pair; "squared" (default False).
+            DRMSD = sqrt((1/N) sum_k (r_k - d0_k)^2) (PLUMED DRMSD; SQUARED gives the mean); r_k minimum-imaged if
+            pbc. Gradient defined 0 where the mean is exactly 0. nm (nm^2 if squared).
         rmsd -> PLUMED RMSD (docs/rmsd_path.md): atoms = single atoms (order = PLUMED's whole-molecule chaining order);
             "type" (required: "optimal" | "simple"), "squared" (default False), and either "reference" (n x 3, nm) with
             optional "align" / "displace" weights (default 1), or "reference_pdb" (PLUMED format; then atoms come from
@@ -178,6 +183,9 @@ class CVSpec:
             unknown = set(p) - {"args", "frames", "coefficients", "lambda", "component"}
         elif self.kind in PAIR_KINDS:
             self._init_pairs()
+            return
+        elif self.kind in DRMSD_KINDS:
+            self._init_drmsd()
             return
         elif self.kind in RMSD_KINDS:
             self._init_rmsd()
@@ -306,6 +314,30 @@ class CVSpec:
             if len(weights) != len(self.atoms) or not all(math.isfinite(w) for w in weights):
                 raise ValueError(f"CV {self.name}: one finite weight per contact required")
             p["weights"] = weights
+
+    def _init_drmsd(self):
+        """docs/design_drmsd.md D1 / D2: explicit pairs, one reference distance each, optional squared."""
+        p = self.parameters
+        if set(p) - {"reference", "squared"}:
+            raise ValueError(f"CV {self.name}: unknown parameters {sorted(set(p) - {'reference', 'squared'})}")
+        if isinstance(self.atoms, str) or not self.atoms:
+            raise ValueError(f"CV {self.name}: drmsd needs explicit two-atom pairs")
+        if any(not isinstance(e, tuple) or len(e) != 2 for e in self.atoms):
+            raise ValueError(f"CV {self.name}: drmsd needs explicit two-atom pairs")
+        ref = p.get("reference")
+        if ref is None or isinstance(ref, (str, bytes)):
+            raise ValueError(f"CV {self.name}: drmsd needs parameters['reference'] (one distance per pair, nm)")
+        ref = tuple(float(x) for x in ref)
+        if len(ref) != len(self.atoms) or not all(math.isfinite(x) and x > 0 for x in ref):
+            raise ValueError(f"CV {self.name}: one finite reference distance > 0 (nm) per pair required "
+                             f"({len(self.atoms)} pairs, {len(ref)} distances)")
+        p["reference"] = ref
+        sq = p.get("squared", False)
+        if not isinstance(sq, bool):
+            raise ValueError(f"CV {self.name}: squared must be true or false")
+        p["squared"] = sq
+        if sq and self.units == "nm":
+            object.__setattr__(self, "units", "nm^2")
 
     def _init_rmsd(self):
         """Reference structures, weights and options of rmsd / pathmsd (docs/rmsd_path.md). Inline arrays win over

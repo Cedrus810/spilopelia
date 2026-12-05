@@ -64,10 +64,10 @@ def test_v2_write_failure(ref):
     pa, mt, ctx = C.setup(ref["cfg"])
 
     class R(SidecarRunner):
-        def _write_checkpoint(self, step, name, data, text):
+        def _write_checkpoint(self, step, name, data, text, *rest):  # 2026-11-27: C2 adds arrays
             if step == 300:
                 raise OSError(28, "No space left on device (injected)")
-            super()._write_checkpoint(step, name, data, text)
+            super()._write_checkpoint(step, name, data, text, *rest)
 
     with pytest.raises(RuntimeError, match="writing checkpoint 300 in the background failed") as ei:
         C.runner(R, ctx, pa, mt, d, ref["cfg"]).run(C.TOTAL)
@@ -89,9 +89,9 @@ from om_sampling.runtime.openmm_torchforce import SidecarRunner
 marker = {marker!r}
 
 class R(SidecarRunner):
-    def _write_checkpoint(self, step, name, data, text):
+    def _write_checkpoint(self, step, name, data, text, *rest):  # 2026-11-27: C2 adds arrays
         if step != 300:
-            return super()._write_checkpoint(step, name, data, text)
+            return super()._write_checkpoint(step, name, data, text, *rest)
         with open(os.path.join(self.outdir, name + ".tmp"), "wb") as fh:
             fh.write(data)
         os.replace(os.path.join(self.outdir, name + ".tmp"), os.path.join(self.outdir, name))
@@ -143,10 +143,10 @@ def test_v4_snapshot_isolation(ref):
     class R(SidecarRunner):
         gate = threading.Event()
 
-        def _write_checkpoint(self, step, name, data, text):
+        def _write_checkpoint(self, step, name, data, text, *rest):  # 2026-11-27: C2 adds arrays
             if step == 300:
                 assert self.gate.wait(60)
-            super()._write_checkpoint(step, name, data, text)
+            super()._write_checkpoint(step, name, data, text, *rest)
 
         def _checkpoint(self, step):
             super()._checkpoint(step)

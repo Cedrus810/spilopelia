@@ -27,7 +27,7 @@ import math
 import numpy as np
 
 from .metad import KB_PLUMED, PlumedGrid
-from .opes import OPESMethod
+from .opes import OPESMethod, opes_gpu_table_on
 
 
 def opes_explore_constants(p: dict) -> dict:
@@ -95,6 +95,8 @@ class OPESExploreMethod(OPESMethod):
         self.grid_args = (list(p["grid_min"]), list(p["grid_max"]), [int(n) for n in p["grid_bin"]], self.periodic)
         self.grid = PlumedGrid(*self.grid_args)
         self.track_decisions = bool((options or {}).get("track_decisions", False))  # tests: merge-decision margins
+        self._init_impl()   # 1126-03: C++ loops (OPESMethod)
+        self._gpu_table = opes_gpu_table_on(config, b)   # design_opes_gpu_table.md
         self._reset()
 
     def _reset(self) -> None:
@@ -126,25 +128,7 @@ class OPESExploreMethod(OPESMethod):
             height *= (self.sigma0[i] / sigma[i])
         merges = self._add_kernel(height, center, sigma)
         if not self.no_zed:
-            ks, ds = len(self.kernels), len(self.delta)
-            if ks * ks < (3 * ks * ds + 2 * ds * ds * 1 + 100):  # few_kernels (NumParallel_ = 1)
-                sum_uprob = 0.0
-                for k in range(ks):
-                    ck = self.kernels[k][1]
-                    for kk in range(ks):
-                        sum_uprob += self._kernel(self.kernels[kk], ck)
-            else:
-                delta_sum_uprob = 0.0
-                for k in range(ks):
-                    for dk in self.delta:
-                        sign = -1 if dk[0] < 0 else 1
-                        delta_sum_uprob += self._kernel(dk, self.kernels[k][1]) + sign * self._kernel(self.kernels[k], dk[1])
-                for dk in self.delta:
-                    sign = -1 if dk[0] < 0 else 1
-                    for ddk in self.delta:
-                        delta_sum_uprob -= sign * self._kernel(ddk, dk[1])
-                sum_uprob = self.zed * old_kdenorm * old_nker + delta_sum_uprob
-            self.zed = sum_uprob / self.kdenorm / len(self.kernels)
+            self.zed = self._zed_sum(old_kdenorm, old_nker) / self.kdenorm / len(self.kernels)
         self.last = {"step": step, "bias": bias, "rct": self.kbt * math.log(self.sum_weights / self.counter),
                      "zed": self.zed, "neff": neff, "nker": len(self.kernels), "merges": merges,
                      "decision_margin": min(self._margins, default=None)}

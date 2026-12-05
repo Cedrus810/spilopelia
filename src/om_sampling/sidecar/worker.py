@@ -3,7 +3,7 @@ Sidecar worker is molink.runtime.worker (extracted from this file on 2026-11-18,
 copy is in git). This module IS that module (same object). The worker builds the openmm-ES methods through
 `sidecar.method_factory: "om_sampling.sidecar.methods:make_method"` and reads the generic keys cv_names / cv_periods /
 biases; sidecar.process.WorkerConfig writes them into the Sidecar's config.yaml. `python -m om_sampling.sidecar.worker`
-still works for such a config. Needs /home/ruigengji/molink on PYTHONPATH (R5-1, no fallback)."""
+still works for such a config. Needs molink on PYTHONPATH (R5-1, no fallback)."""
 import sys
 
 from molink.runtime import worker as _impl

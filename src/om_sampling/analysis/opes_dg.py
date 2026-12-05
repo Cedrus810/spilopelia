@@ -1,6 +1,6 @@
 """Two-state ΔG of OPES runs by final-bias reweighting (docs/design_ptp1b_base.md §4, TODOLIST 1120-05).
 
-    PYTHONPATH=src:/home/ruigengji/molink python -m om_sampling.analysis.opes_dg RUN_DIR [RUN_DIR ...] \
+    PYTHONPATH=src:/path/to/molink python -m om_sampling.analysis.opes_dg RUN_DIR [RUN_DIR ...] \
         --state "closed:wpd=0.6,0.9" --state "open:wpd=1.1,1.6" [--discard 0.2] [--blocks 4] \
         [--ns-per-day X] [--points 10] [--out dg.json]
 
@@ -53,6 +53,7 @@ CHUNK = 1 << 22            # frames x kernels per numpy block (~100 MB of float6
 
 
 # --------------------------------------------------------------------------------------------- reading a run
+
 def read_colvar(path: str):
     """(names, data[n_frames, n_fields]) of a colvar.dat (#! FIELDS header)."""
     names = None
@@ -75,7 +76,10 @@ def load_method(run_dir: str):
     from ..sidecar.methods import make_method
     from ..spec.config import load_config
     cfg = load_config(os.path.join(run_dir, "config.resolved.yaml"))
-    st = json.load(open(os.path.join(run_dir, "state.json")))
+    # 2026-11-27 (C2 / C3): the tables and kernel arrays of a newer state.json live in tables_<step>.npz; molink's reader
+    # puts them back (an older state.json is returned as is)
+    from molink.runtime.sidecar_runner import read_checkpoint_state
+    st = read_checkpoint_state(os.path.join(run_dir, "state.json"))
     if "sidecar" not in st:
         raise ValueError(f"{run_dir}/state.json: no Sidecar block (not a Sidecar run)")
     sc = st["sidecar"]["state"]

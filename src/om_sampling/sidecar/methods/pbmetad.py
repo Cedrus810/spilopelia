@@ -35,6 +35,8 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
+
 from ._logs import HillsLog
 from .metad import KB_PLUMED, PlumedGrid
 
@@ -120,10 +122,8 @@ class PBMetaDMethod(HillsLog):
 
     def prepare(self, step: int) -> dict:
         """The N family tables concatenated in CV order; the runtime splits them by the per-family node counts."""
-        out = []
-        for g in self.grids:
-            out += g.table_values()
-        return {self.bias.name: out}
+        # 2026-11-27 (C1): one float64 ndarray (the families' tables back to back, as before)
+        return {self.bias.name: np.concatenate([g.table_values() for g in self.grids])}
 
     def summary(self, target: dict) -> dict:
         """What the results log keeps instead of the full concatenated table."""

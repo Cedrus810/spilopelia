@@ -86,7 +86,8 @@ def _write_run(d, cfg, name, m, x, cv_cols, step_every=50, dt_ps=0.002):
     st = {"run_id": "synthetic", "step": (n - 1) * step_every, "start_step": 0, "written": "2026-11-22 12:00:00",
           "sidecar": {"ckpt_step": (n - 1) * step_every,
                       "state": {"method_name": name, "lanes": {"method": {"method": m.state()}}}}}
-    json.dump(st, open(os.path.join(d, "state.json"), "w"))
+    # 2026-11-27 C3: state() gives the kernels as an ndarray; this hand-written state.json keeps the list form
+    json.dump(st, open(os.path.join(d, "state.json"), "w"), default=lambda o: o.tolist())
     json.dump({"records": [{"event": "start", "time": "2026-11-22 11:00:00"}]}, open(os.path.join(d, "run.json"), "w"))
     steps = np.arange(n) * step_every
     with open(os.path.join(d, "colvar.dat"), "w") as fh:

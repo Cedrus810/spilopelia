@@ -829,6 +829,12 @@ class _BiasIdentity:
         out = {b.name: _bias_identity(b) for b in biases}
         for name, n in self.frozen.items():
             out[name] = dict(out[name], frozen_after_step=n)
+        # design_opes_gpu_table.md D3: an OPES table computed on the GPU (rounding-level different from the host one)
+        # is part of the identity; recorded only when on, so other identities are unchanged
+        if self.metad is not None:
+            for m in (getattr(self.metad, "components", None) or [self.metad]):
+                if getattr(m, "opes_gpu", False):
+                    out[m.name] = dict(out[m.name], gpu_table=True)
         return {"cvs": {c.name: _cv_identity(c) for c in self.bias.cvs}, "biases": out}
 
 

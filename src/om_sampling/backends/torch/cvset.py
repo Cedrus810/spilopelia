@@ -84,6 +84,7 @@ class CVSet(torch.nn.Module):
         gyr_rows, pos_rows, ss_rows = [], [], []     # gyrate / position / secondary structure
         hyd_rows = []                                # hydration (docs/cv_hydration.md)
         st_rows = []                                 # q4 / q6 / local_q* (contract §1.5, design_steinhardt §6)
+        dr_pairs, dr_rows = [], []                   # drmsd (docs/design_drmsd.md): pair terms, CVs
         for c in cvs:
             if c.kind in DERIVED_KINDS:
                 continue
@@ -109,6 +110,12 @@ class CVSet(torch.nn.Module):
                 continue
             if c.kind in SS_KINDS:
                 ss_rows.append(c)
+                continue
+            if c.kind == "drmsd":
+                pbc = use_pbc and c.pbc
+                for (a, b), d0 in zip(pair_indices(c), c.parameters["reference"]):
+                    dr_pairs.append((point_id(a, "mass", False), point_id(b, "mass", False), pbc, d0, len(dr_rows)))
+                dr_rows.append((slot[c.name], 1.0 / len(c.atoms), c.parameters["squared"]))
                 continue
             pbc = use_pbc and c.pbc
             if c.kind == "gyrate":
@@ -183,7 +190,7 @@ class CVSet(torch.nn.Module):
         # one geometric kind only, outputs in declaration order: s is that kind's values (no zeros + index_copy)
         geo = [k for k in ("distance", "angle", "torsion") if kinds[k]]
         only_geo = (len(geo) == 1 and not pairs and not msd_defs and not gyr_rows and not pos_rows and not ss_rows
-                    and not hyd_rows and not st_rows and not any(c.kind in DERIVED_KINDS for c in cvs))
+                    and not hyd_rows and not st_rows and not dr_rows and not any(c.kind in DERIVED_KINDS for c in cvs))
         self.sole = geo[0] if only_geo and [r[2] for r in kinds[geo[0]]] == list(range(len(cvs))) else ""
         self.n_pairs = len(pairs)
         self.register_buffer("pair_pts", _long([k[:2] for k in pairs]).reshape(-1, 2))
@@ -196,6 +203,14 @@ class CVSet(torch.nn.Module):
         self.register_buffer("t_cut", torch.tensor([t[6] for t in terms], dtype=torch.bool))
         self.any_cutoff = any(t[6] for t in terms)
         self.pair_identity = [t[0] for t in terms] == list(range(len(pairs)))
+        self.n_drmsd = len(dr_rows)
+        self.register_buffer("dr_pts", _long([d[:2] for d in dr_pairs]).reshape(-1, 2))
+        self.register_buffer("dr_pbc", torch.tensor([d[2] for d in dr_pairs], dtype=torch.bool).reshape(-1, 1))
+        self.register_buffer("dr_d0", _f64([d[3] for d in dr_pairs]))
+        self.register_buffer("dr_cv", _long([d[4] for d in dr_pairs]))
+        self.register_buffer("dr_scale", _f64([r[1] for r in dr_rows]))
+        self.register_buffer("dr_sq", torch.tensor([r[2] for r in dr_rows], dtype=torch.bool))
+        self.register_buffer("dr_out", _long([r[0] for r in dr_rows]))
         # ---- gyrate / position / secondary structure (docs/cv_gyrate_position_secondary.md)
         self.n_gyrate = len(gyr_rows)
         self.register_buffer("g_entry", _long([e for (_, e0, en, _) in gyr_rows for e in range(e0, e0 + en)]))
@@ -360,6 +375,17 @@ class CVSet(torch.nn.Module):
             else:
                 switch = 1.0 / (1.0 + torch.pow(r2 / r02, power))
             s = s.index_add(0, self.t_out, switch * weight)
+        if self.n_drmsd > 0:                # docs/design_drmsd.md: sqrt(mean (r - d0)^2), float64 sums
+            p = self.dr_pts
+            r = norm(self._vec(P, p[:, 0], p[:, 1], self.dr_pbc, box)).to(torch.float64)
+            dd = r - self.dr_d0
+            msd = torch.zeros((self.n_drmsd,), dtype=torch.float64, device=r.device).index_add(0, self.dr_cv, dd * dd)
+            msd = msd * self.dr_scale
+            pos = msd > 0.0
+            # sqrt of 1 where msd == 0: no inf * 0 in the backward pass; value and gradient 0 there (contract)
+            root = torch.sqrt(torch.where(pos, msd, torch.ones_like(msd)))
+            val = torch.where(self.dr_sq, msd, torch.where(pos, root, torch.zeros_like(msd)))
+            s = s.index_copy(0, self.dr_out, val.to(s.dtype))
         if self.n_msd > 0:
             parts: List[torch.Tensor] = []
             for blk in self.msd_blocks:

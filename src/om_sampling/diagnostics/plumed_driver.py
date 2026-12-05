@@ -98,6 +98,18 @@ def plumed_input(cvs, biases, params: dict | None = None, use_pbc: bool = True, 
                                  for k, ((i, j), w) in enumerate(zip(cv.atoms, p["weights"])))
                 lines.append(f"{cv.name}: CONTACTMAP {parts} {swk} SUM{nopbc}")
             continue
+        if cv.kind == "drmsd":     # docs/design_drmsd.md: what PLUMED's DRMSD shortcut expands to (colvar/DRMSD.cpp:
+            p = cv.parameters      # DISTANCE vector, CONSTANT references, CUSTOM (x-y)^2, SUM, CUSTOM /N and sqrt)
+            nopbc = "" if (use_pbc and cv.pbc) else " NOPBC"
+            atoms = " ".join(f"ATOMS{k + 1}={i + 1},{j + 1}" for k, (i, j) in enumerate(cv.atoms))
+            n = len(cv.atoms)
+            lines += [f"{cv.name}_d: DISTANCE {atoms}{nopbc}",
+                      f"{cv.name}_ref: CONSTANT VALUES={','.join(repr(float(x)) for x in p['reference'])}",
+                      f"{cv.name}_diffs: CUSTOM ARG={cv.name}_d,{cv.name}_ref FUNC=(x-y)*(x-y) PERIODIC=NO",
+                      f"{cv.name}_u: SUM ARG={cv.name}_diffs PERIODIC=NO",
+                      f"{cv.name}: CUSTOM ARG={cv.name}_u FUNC={'x' if p['squared'] else 'sqrt(x'}/{n}"
+                      f"{'' if p['squared'] else ')'} PERIODIC=NO"]
+            continue
         if cv.kind == "gyrate":
             line = f"{cv.name}: GYRATION_FAST ATOMS={','.join(str(a + 1) for a in cv.atoms)}"
             if cv.parameters.get("center", "geometric") == "mass":
