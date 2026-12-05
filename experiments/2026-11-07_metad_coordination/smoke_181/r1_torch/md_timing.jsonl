@@ -1,3 +1,0 @@
-{"step": 500, "sample_sent": 340715.099217707, "step1_returned": 340715.100328734, "wait_start": 340715.100335239, "result_in": 340715.101340156, "committed": 340715.101601779}
-{"step": 1000, "sample_sent": 340715.598517654, "step1_returned": 340715.599687679, "wait_start": 340715.599693174, "result_in": 340715.60021988, "committed": 340715.60055408}
-{"step": 1500, "sample_sent": 340716.096432289, "step1_returned": 340716.097509214, "wait_start": 340716.097512342, "result_in": 340716.098277811, "committed": 340716.098538998}

@@ -1,2 +1,0 @@
-MOLINK (160000 coefficients, [101, 101]): coeffs 2.626, tolist_comp 10.650, tolist_np 2.380, setTable_list 4.626, setTable_ndarray 0.265, update 0.610, getState 0.609, total_set_values 3.828
-TorchForce PathBMetaD: set_values 4.184, getState 1.722, total 5.819

@@ -1,6 +1,0 @@
-2026-11-03T16:28:36+09:00
-kasuga01
-NVIDIA GeForce RTX 2080 Ti, 580.178.04
--rwxr-xr-x 1 3072 700 1384208 11月 3日 16:24 /home/ruigengji/molink/projects/openmm-kokkos/build/ldr-20261103T162122/cuda/plugins/libOpenMMMOLINKCuda.so
--rwxr-xr-x 1 3072 700  137096 11月 3日 16:23 /home/ruigengji/molink/projects/openmm-kokkos/build/ldr-20261103T162122/cuda/python/_molinkforce.so
-done

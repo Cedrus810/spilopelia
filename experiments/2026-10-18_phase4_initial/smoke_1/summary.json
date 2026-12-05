@@ -1,6 +1,0 @@
-{
-  "harmonic_distance": "0->80 equals 0->40 + fresh-process resume to 80: colvar, versions, checkpoint bytes identical",
-  "sidecar_restart": "0->80 equals 0->40 + fresh-process resume to 80: colvar, versions, checkpoint bytes identical",
-  "harmonic": "100 Reference steps, positions.dat + exact_fes_x.dat written; no ensemble claim",
-  "doublewell": "100 Reference steps, positions.dat + exact_fes_x.dat written; no ensemble claim"
-}

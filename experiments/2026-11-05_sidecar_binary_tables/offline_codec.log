@@ -1,4 +1,0 @@
-10201 points: JSON encode 5.15 decode 2.91 ms (198377 B) | frames encode 0.41 decode 0.16 ms (81861 B, 2 frames); round trip identical
-23421 points: JSON encode 12.07 decode 6.70 ms (455247 B) | frames encode 0.89 decode 0.36 ms (187621 B, 2 frames); round trip identical
-NaN refused: Out of range float values are not JSON compliant
-single frame: True

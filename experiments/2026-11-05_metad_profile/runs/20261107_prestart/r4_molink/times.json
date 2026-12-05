@@ -1,9 +1,0 @@
-{
- "backend": "molink",
- "steps": 20000,
- "checkpoint_every": 20,
- "async_checkpoint": "async",
- "profiled": false,
- "setup_s": 0.25519704818725586,
- "run_s": 6.1670002937316895
-}

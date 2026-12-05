@@ -1,7 +1,0 @@
-{
- "backend": "torch",
- "steps": 100000,
- "checkpoint_every": 20,
- "setup_s": 0.38900232315063477,
- "run_s": 79.48517870903015
-}
