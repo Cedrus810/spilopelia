@@ -18,6 +18,7 @@
 #include <functional>
 #include <thread>
 #include <vector>
+#include "ost_spline_axis.h"
 using OpenMM::SplineFitter;
 
 extern "C" {
@@ -73,108 +74,7 @@ static void parallel_for(int n, int nthreads, const std::function<void(int, int)
         if (e) std::rethrow_exception(e);
 }
 
-// One axis of the 2D spline, prefactored. OpenMM's createNaturalSpline / createPeriodicSpline / solveTridiagonalMatrix
-// / evaluateSplineDerivative (SplineFitter.cpp 8.5.2) with every quantity that depends only on the axis (the matrix,
-// its LU sweep factors gamma[i] and beta[i], and the Sherman-Morrison vector z) computed once instead of once per line:
-// the same operations on the same operands, so the same doubles. The node derivative keeps OpenMM's binary search and
-// expression. Throws OpenMM::OpenMMException like OpenMM for unequal periodic ends.
-struct Axis1D {
-    int n, m;                      // nodes; size of the (reduced) tridiagonal system
-    bool periodic;
-    std::vector<double> x, a, b, c, g, beta_i, z;
-    double sm_beta = 0, sm_gamma = 0, sm_den = 0;  // Sherman-Morrison: beta, gamma, 1 + z[0] + beta z[m-1] / gamma
-
-    Axis1D(const std::vector<double>& X, bool per) : n((int) X.size()), periodic(per), x(X) {
-        if (!periodic) {
-            m = n;
-            a.assign(n, 0.0); b.assign(n, 0.0); c.assign(n, 0.0);
-            a[0] = 0.0; b[0] = 1.0; c[0] = 0.0;
-            for (int i = 1; i < n - 1; i++) {
-                a[i] = x[i] - x[i - 1];
-                b[i] = 2.0 * (x[i + 1] - x[i - 1]);
-                c[i] = x[i + 1] - x[i];
-            }
-            a[n - 1] = 0.0; b[n - 1] = 1.0; c[n - 1] = 0.0;
-        } else {
-            m = n - 1;
-            a.assign(m, 0.0); b.assign(m, 0.0); c.assign(m, 0.0);
-            a[0] = x[n - 1] - x[n - 2];
-            b[0] = 2.0 * (x[1] - x[0] + x[n - 1] - x[n - 2]);
-            c[0] = x[1] - x[0];
-            for (int i = 1; i < n - 1; i++) {
-                a[i] = x[i] - x[i - 1];
-                b[i] = 2.0 * (x[i + 1] - x[i - 1]);
-                c[i] = x[i + 1] - x[i];
-            }
-            double beta = a[0], alpha = c[m - 1], gamma = -b[0];
-            b[0] -= gamma;
-            b[m - 1] -= alpha * beta / gamma;
-            sm_beta = beta; sm_gamma = gamma;
-            factor();
-            std::vector<double> u(m, 0.0);
-            u[0] = gamma;
-            u[m - 1] = alpha;
-            z.assign(m, 0.0);
-            solve(u.data(), z.data());
-            sm_den = 1.0 + z[0] + beta * z[m - 1] / gamma;
-            return;
-        }
-        factor();
-    }
-    void factor() {  // solveTridiagonalMatrix's sweep quantities that do not depend on rhs
-        g.assign(m, 0.0); beta_i.assign(m, 0.0);
-        beta_i[0] = b[0];
-        double beta = b[0];
-        for (int i = 1; i < m; i++) {
-            g[i] = c[i - 1] / beta;
-            beta = b[i] - a[i] * g[i];
-            beta_i[i] = beta;
-        }
-    }
-    void solve(const double* rhs, double* sol) const {  // = solveTridiagonalMatrix(a, b, c, rhs, sol)
-        sol[0] = rhs[0] / b[0];
-        for (int i = 1; i < m; i++)
-            sol[i] = (rhs[i] - a[i] * sol[i - 1]) / beta_i[i];
-        for (int i = m - 2; i >= 0; i--)
-            sol[i] -= g[i + 1] * sol[i + 1];
-    }
-    // y: n node values; deriv, w: scratch of n; out[stride * j] = dy/dx at node j (OpenMM's evaluateSplineDerivative)
-    void node_derivatives(const double* y, double* deriv, double* w, double* out, int stride) const {
-        if (!periodic) {
-            w[0] = 0.0;
-            for (int i = 1; i < n - 1; i++)
-                w[i] = 6.0 * ((y[i + 1] - y[i]) / (x[i + 1] - x[i]) - (y[i] - y[i - 1]) / (x[i] - x[i - 1]));
-            w[n - 1] = 0.0;
-            solve(w, deriv);
-        } else {
-            if (std::fabs(y[0] - y[n - 1]) > 1e-15 + 1e-15 * std::fabs(y[n - 1]))  // OpenMM's notEqual
-                throw OpenMM::OpenMMException("createPeriodicSpline: the first and last points must have the same value");
-            w[0] = 6.0 * ((y[1] - y[0]) / (x[1] - x[0]) - (y[n - 1] - y[n - 2]) / (x[n - 1] - x[n - 2]));
-            for (int i = 1; i < n - 1; i++)
-                w[i] = 6.0 * ((y[i + 1] - y[i]) / (x[i + 1] - x[i]) - (y[i] - y[i - 1]) / (x[i] - x[i - 1]));
-            solve(w, deriv);
-            double scale = (deriv[0] + sm_beta * deriv[m - 1] / sm_gamma) / sm_den;
-            for (int i = 0; i < m; i++)
-                deriv[i] -= scale * z[i];
-            deriv[m] = deriv[0];
-        }
-        for (int j = 0; j < n; j++) {
-            double t = x[j];
-            int lower = 0, upper = n - 1;
-            while (upper - lower > 1) {
-                int middle = (upper + lower) / 2;
-                if (x[middle] > t) upper = middle;
-                else lower = middle;
-            }
-            double dx = x[upper] - x[lower];
-            double aa = (x[upper] - t) / dx;
-            double bb = 1.0 - aa;
-            double dadx = -1.0 / dx;
-            out[(size_t) stride * j] = dadx * y[lower] - dadx * y[upper] +
-                                       ((1.0 - 3.0 * aa * aa) * deriv[lower] + (3.0 * bb * bb - 1.0) * deriv[upper]) * dx / 6.0;
-        }
-    }
-};
+// One axis of the 2D spline (Axis1D): ost_spline_axis.h (0.8.21: shared with the device fit of ost_geom_bias.cu).
 
 int ost_spline2d_mt(int nx, int ny, const double* x, const double* y, const double* values, int periodic,
                     double* c_out, int nthreads) {
@@ -187,10 +87,9 @@ int ost_spline2d_mt(int nx, int ny, const double* x, const double* y, const doub
         const Axis1D ax(X, per), ay(Y, per);
         // derivatives with respect to x (rows) and y (columns): independent, one parallel pass each
         parallel_for(ysize, nthreads, [&](int lo, int hi) {
-            std::vector<double> t(xsize), deriv(xsize), w(xsize);
+            std::vector<double> deriv(xsize), w(xsize);
             for (int i = lo; i < hi; i++) {
-                for (int j = 0; j < xsize; j++) t[j] = values[j + xsize * i];
-                ax.node_derivatives(t.data(), deriv.data(), w.data(), d1.data() + xsize * i, 1);
+                ax.node_derivatives(values + xsize * i, deriv.data(), w.data(), d1.data() + xsize * i, 1);
             }
         });
         parallel_for(xsize, nthreads, [&](int lo, int hi) {

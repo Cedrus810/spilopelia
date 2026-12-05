@@ -56,6 +56,23 @@
  *   geomBiasKernel    as before; reads the pair CVs' s, writes their dE/ds;
  *   pairForceKernel   one warp per atom in a pair: lanes take its pairs strided (fixed), then a fixed shuffle tree;
  *                     -sum of dE/ds * +-grad, added to the forces geomBiasKernel wrote.
+ * 0.8.22 (docs/design_opes_gpu_table.md, user "可" 2026-11-27): optional table_src (one flag) with opes_scale (kT prefactor),
+ * opes_eps, opes_cut2, opes_vac, opes_cap (kernel capacity), opes_n (a "globals" index: kernels in use, -1 = all-zero
+ * table), opes_x (the Sidecar grid's node coordinates, nx + ny), opes_dx (its spacings). table_src 1 (needs table_fit 1):
+ * `tables` = [n, zed, kdenorm, 5 x opes_cap kernel rows]; at a refit the module computes V at the nodes from the kernels
+ * (OpesTableHost, OPESMethod.grid_values up to rounding) and fits them as 0.8.21. Absent keys: 0.8.21 input unchanged.
+ * 0.8.21 (docs/design_gpu_spline.md, user "走起" 2026-11-27): optional table_fit (one flag), table_seq (one "globals" index),
+ * table_x (nx + ny node coordinates, = numpy.linspace(table_min, table_max, table_n) of the runtime). table_fit 1 (2D,
+ * non-periodic tables only): `tables` holds the nx * ny node values (x fastest) and the module fits the 16 coefficients
+ * per cell on the device (SplineFitHost: ost_spline2d_mt's arithmetic with explicit round-to-nearest intrinsics, so the
+ * same doubles; ost_spline2d_gpu exposes it for tests) into module-owned memory, on the module's stream before
+ * geomBiasKernel, at the first enqueue and whenever globals[table_seq] changed. Absent keys: 0.8.20 input unchanged.
+ * 0.8.20 (docs/design_drmsd.md, user "走起" 2026-11-26): optional pcv_fn / pcv_sqrt (one per pair CV; absent = 0, so
+ * older configs are byte-for-byte the same input). pcv_fn 1 = distance-RMSD terms: that CV's pair_w entry is the
+ * reference distance d0 (nm, > 0), the term is (r - d0)^2 with weight 1 / (number of its pairs) (its pcv_r0 / pcv_nn are
+ * not used, pcv_cut_* must be 0), so s = MSD; pcv_sqrt 1 (only with pcv_fn 1) makes geomBias read s = sqrt(MSD) (0 at
+ * MSD = 0) and pass dE/dMSD = dE/ds / (2 s) (0 at s = 0) to pairForceKernel. A padding pair (0, 0) has d0 = 0 and r = 0:
+ * term 0, gradient 0. pair_share is refused together with pcv_fn 1.
  * cv_kind 8 = ALPHARMSD / ANTIBETARMSD with TYPE=DRMSD (contract §1.3, backends/torch/secondary.py): sum over
  * 30-atom segments of the RATIONAL switch of the segment's DRMSD to an ideal reference; alpha chains the segment
  * (minimum-image steps if cv_pbc), antibeta translates the second strand (CA 6 / 21, always; optional strands cutoff).
@@ -190,7 +207,7 @@
  * each centre / row is the left-to-right sum of its pairs in gather order (no shuffle tree), so list == all pairs bit
  * for bit still, but the rounding differs from v4. Y_lm and the pair gradient are templated on l (4 / 6): no local
  * memory. Still all double.
- * Tuned on the RTX 5090 (fulda nsys, DHFR q6 over 2000 water oxygens, experiments/2026-11-13_steinhardt RESULTS): one
+ * Tuned on the RTX 5090 (nsys, DHFR q6 over 2000 water oxygens, experiments/2026-11-13_steinhardt RESULTS): one
  * centre / force row per warp (kStCPW = kStRPW = 1) is fastest; batching several centres per warp loses warps (8 per
  * warp: 2x slower than v4's 1) and unrolling the gather (kStUnroll) gave nothing. The sums do not depend on these
  * constants (left-to-right in gather order).
@@ -323,6 +340,7 @@
 #include "molink/abi.h"
 
 #include <cuda_runtime.h>
+#include <cub/cub.cuh>   // 0.8.22: stable radix sort of the OPES kernels by coarse cell
 #include <math.h>
 
 #include <algorithm>
@@ -337,6 +355,8 @@
 #include <string>
 #include <tuple>
 #include <vector>
+
+#include "ost_spline_axis.h"   // 0.8.21: Axis1D for the device fit (table_fit)
 
 namespace {
 
@@ -394,6 +414,7 @@ struct GeomParams {                   // passed by value (CUDA >= 12.1 allows 32
     unsigned char fa_ca[kMaxCV * 4];
     int n_tors;                       // 0.8.16: torsion CVs (kind 2), in CV order, for the gradient tasks
     unsigned char tors_cv[kMaxCV];
+    unsigned char cv_sqrt[kMaxCV];          // 0.8.20: kind 7 value = sqrt of the pair sum (drmsd); 0 elsewhere
 };
 static_assert(sizeof(GeomParams) <= 32764, "GeomParams is a kernel parameter: at most 32764 bytes (CUDA >= 12.1)");
 
@@ -453,6 +474,8 @@ struct PairParams {                   // passed by value to the pair / secondary
     const double* pair_dEds;          // device scratch, n_cv
     int cv_pbc[kMaxCV], cv_cut[kMaxCV], cv_m[kMaxCV];
     double cv_r02[kMaxCV], cv_start2[kMaxCV], cv_end2[kMaxCV];
+    int cv_fn[kMaxCV];                      // 0.8.20: 0 switch, 1 (r - d0)^2 with d0 = pair_w (drmsd)
+    double cv_scale[kMaxCV];                // 0.8.20: pcv_fn 1: 1 / number of the CV's pairs
     int ss_alpha[kMaxCV], ss_np[kMaxCV], ss_poff[kMaxCV], ss_apoff[kMaxCV], ss_nn[kMaxCV], ss_mm[kMaxCV];
     int ss_type[kMaxCV], ss_xoff[kMaxCV];   // 0.8.1: 0 drmsd, 1 optimal, 2 simple; centred reference at ss_ref[xoff]
     int ss_any_drmsd, ss_any_rmsd;          // 0.8.1: which segment kernels to launch
@@ -617,15 +640,24 @@ __global__ void pairValueKernel(const float* __restrict__ pos, const PairParams 
     __shared__ double part[kReduceThreads];
     const int p = blockIdx.x * kReduceThreads + threadIdx.x;   // n_pairs is a multiple of kReduceThreads (padding)
     double v[3], f, dfdr2;
-    if (q.pair_share) {                               // 0.8.8: the same numbers, read from the shared evaluation
+    double w = q.pair_w[p];
+    const int c = q.pair_cv[p];
+    if (q.cv_fn[c] == 1) {                            // 0.8.20 drmsd: pair_w = d0, term (r - d0)^2, weight 1 / N
+        const int i = q.pair_i[p], j = q.pair_j[p];
+        for (int k = 0; k < 3; k++) v[k] = (double) pos[3 * j + k] - (double) pos[3 * i + k];
+        if (q.cv_pbc[c]) mic(v, q.box);
+        const double r = sqrt(dot3(v, v)), dd = r - w;
+        f = dd * dd;
+        dfdr2 = r > 0.0 ? dd / r : 0.0;              // d (r - d0)^2 / d r^2; padding pairs (r = 0, d0 = 0): 0
+        w = q.cv_scale[c];
+    } else if (q.pair_share) {                        // 0.8.8: the same numbers, read from the shared evaluation
         const int u = q.pair_u[p];
         f = q.pu_f[u];
         dfdr2 = q.pu_g[4 * u];
         for (int k = 0; k < 3; k++) v[k] = q.pu_g[4 * u + 1 + k];
     } else {
-        pairSwitch(pos, q, q.pair_i[p], q.pair_j[p], q.pair_cv[p], v, f, dfdr2);
+        pairSwitch(pos, q, q.pair_i[p], q.pair_j[p], c, v, f, dfdr2);
     }
-    const double w = q.pair_w[p];
     for (int k = 0; k < 3; k++) q.pair_grad[3 * p + k] = w * dfdr2 * 2.0 * v[k];   // d(w f) / d x_j
     const int t = threadIdx.x;
     part[t] = w * f;
@@ -2415,6 +2447,7 @@ __global__ void geomBiasKernel(const float* __restrict__ pos, const GeomParams p
             s[c] = atan2(sqrt(dot3(b1, b1)) * dot3(b0, n2), dot3(n1, n2));   // gradient: the tasks above
         } else if ((k >= 7 && k <= 10) || k == 12 || k == 13) {   // sum / path / Steinhardt CVs: s precomputed
             s[c] = p.pair_s[c];
+            if (p.cv_sqrt[c]) s[c] = s[c] > 0.0 ? sqrt(s[c]) : 0.0;   // 0.8.20 drmsd: DRMSD = sqrt(MSD)
         } else if (k == 11) {                             // COMBINE: after every other CV (below)
             s[c] = 0.0;
             continue;
@@ -2730,7 +2763,7 @@ __global__ void geomBiasKernel(const float* __restrict__ pos, const GeomParams p
     if (p.pair_dEds != nullptr)
         for (int c = 0; c < p.n_cv; c++)
             if ((p.cv_kind[c] >= 7 && p.cv_kind[c] <= 10) || p.cv_kind[c] == 12 || p.cv_kind[c] == 13)
-                p.pair_dEds[c] = dEds[c];
+                p.pair_dEds[c] = !p.cv_sqrt[c] ? dEds[c] : (s[c] > 0.0 ? dEds[c] / (2.0 * s[c]) : 0.0);   // 0.8.20
         *energy = e_sh;
     }
     __syncthreads();
@@ -2750,6 +2783,405 @@ __global__ void geomBiasKernel(const float* __restrict__ pos, const GeomParams p
 
 thread_local std::string g_create_error;
 
+// ---- 0.8.21: 2D table fitted on the device (table_fit 1; docs/design_gpu_spline.md, user "走起" 2026-11-27) ----------
+// ost_spline2d_mt (ost_spline_host.cpp, non-periodic) on the GPU with the same operations on the same operands in the same
+// order: every add / subtract / multiply is an explicit round-to-nearest intrinsic (no FMA contraction, whatever the
+// compiler flags of the rest of this module), divisions are __ddiv_rn (IEEE). The axis-only quantities come from the same
+// Axis1D code (ost_spline_axis.h) on the host. One thread per line for the three derivative passes (a line's sweep is
+// sequential, as on the host; lines are independent; build_v2 splits rhs / sweep / node derivatives), one thread per
+// cell for the 16 coefficients.
+struct SplineAxisDev {                // device pointers; non-periodic axis (m = n)
+    int n;
+    const double *x, *a, *beta_i, *g;           // nodes; Axis1D's a, beta_i, g (n each)
+    const double *dx, *dadx, *wl, *wu;          // per node: Axis1D::Node dx, dadx, weight_lower, weight_upper
+    const int *lower, *upper;
+};
+
+__constant__ int kSplineWt[256] = {   // OpenMM's create2DSpline weights (ost_spline_host.cpp, same order)
+    1, 0, -3, 2, 0, 0, 0, 0, -3, 0, 9, -6, 2, 0, -6, 4,
+    0, 0, 0, 0, 0, 0, 0, 0, 3, 0, -9, 6, -2, 0, 6, -4,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, -6, 0, 0, -6, 4,
+    0, 0, 3, -2, 0, 0, 0, 0, 0, 0, -9, 6, 0, 0, 6, -4,
+    0, 0, 0, 0, 1, 0, -3, 2, -2, 0, 6, -4, 1, 0, -3, 2,
+    0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 3, -2, 1, 0, -3, 2,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -3, 2, 0, 0, 3, -2,
+    0, 0, 0, 0, 0, 0, 3, -2, 0, 0, -6, 4, 0, 0, 3, -2,
+    0, 1, -2, 1, 0, 0, 0, 0, 0, -3, 6, -3, 0, 2, -4, 2,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 3, -6, 3, 0, -2, 4, -2,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -3, 3, 0, 0, 2, -2,
+    0, 0, -1, 1, 0, 0, 0, 0, 0, 0, 3, -3, 0, 0, -2, 2,
+    0, 0, 0, 0, 0, 1, -2, 1, 0, -2, 4, -2, 0, 1, -2, 1,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 2, -1, 0, 1, -2, 1,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, -1, 0, 0, -1, 1,
+    0, 0, 0, 0, 0, 0, -1, 1, 0, 0, 2, -2, 0, 0, -1, 1
+};
+
+// Axis1D::node_derivatives (non-periodic), split into three kernels (build_v2): the rhs w and the node derivatives are
+// independent per node (one thread per (line, node)); only the tridiagonal sweep is sequential (one thread per line).
+// Same operations on the same operands as the host. Lines: t < n0 read y0 + t * y_line and write o0 + t * o_line, the
+// rest read y1 / write o1 (lets the x-rows of the values and of d2 run in one launch). Element k of a line at
+// y[k * y_elem] / o[k * o_elem]; scratch w / d thread-interleaved: element k of line t at k * nlines + t.
+struct SplineLines {
+    const double* y0;
+    const double* y1;
+    double* o0;
+    double* o1;
+    long long y_line, y_elem, o_line, o_elem;
+    int n0, nlines;
+};
+
+__device__ __forceinline__ const double* lineY(const SplineLines& L, int t) {
+    return t < L.n0 ? L.y0 + t * L.y_line : L.y1 + (t - L.n0) * L.y_line;
+}
+
+__global__ void splineRhsKernel(const SplineAxisDev A, const SplineLines L, double* __restrict__ w) {
+    const long long g = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (g >= static_cast<long long>(L.nlines) * A.n) return;
+    const int t = static_cast<int>(g % L.nlines), i = static_cast<int>(g / L.nlines);
+    if (i == 0 || i == A.n - 1) {
+        w[g] = 0.0;
+        return;
+    }
+    const double* y = lineY(L, t);
+    const double* x = A.x;
+    const long long e = L.y_elem;
+    w[g] = __dmul_rn(6.0, __dsub_rn(__ddiv_rn(__dsub_rn(y[(i + 1) * e], y[i * e]), __dsub_rn(x[i + 1], x[i])),
+                                    __ddiv_rn(__dsub_rn(y[i * e], y[(i - 1) * e]), __dsub_rn(x[i], x[i - 1]))));
+}
+
+__global__ void splineSweepKernel(const SplineAxisDev A, int nlines, const double* __restrict__ w, double* __restrict__ d) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= nlines) return;
+    const long long ld = nlines;
+    const int n = A.n;
+    double prev = __ddiv_rn(w[t], A.beta_i[0]);
+    d[t] = prev;
+    for (int i = 1; i < n; i++) {
+        prev = __ddiv_rn(__dsub_rn(w[i * ld + t], __dmul_rn(A.a[i], prev)), A.beta_i[i]);
+        d[i * ld + t] = prev;
+    }
+    for (int i = n - 2; i >= 0; i--) {
+        prev = __dsub_rn(d[i * ld + t], __dmul_rn(A.g[i + 1], prev));
+        d[i * ld + t] = prev;
+    }
+}
+
+__global__ void splineNodeKernel(const SplineAxisDev A, const SplineLines L, const double* __restrict__ d) {
+    const long long g = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (g >= static_cast<long long>(L.nlines) * A.n) return;
+    const int t = static_cast<int>(g % L.nlines), j = static_cast<int>(g / L.nlines);
+    const double* y = lineY(L, t);
+    double* out = t < L.n0 ? L.o0 + t * L.o_line : L.o1 + (t - L.n0) * L.o_line;
+    const long long ld = L.nlines, e = L.y_elem;
+    const int lo = A.lower[j], up = A.upper[j];
+    const double t1 = __dsub_rn(__dmul_rn(A.dadx[j], y[lo * e]), __dmul_rn(A.dadx[j], y[up * e]));
+    const double t2 = __dadd_rn(__dmul_rn(A.wl[j], d[lo * ld + t]), __dmul_rn(A.wu[j], d[up * ld + t]));
+    out[j * L.o_elem] = __dadd_rn(t1, __ddiv_rn(__dmul_rn(t2, A.dx[j]), 6.0));
+}
+
+// one direction: rhs, sweep, node derivatives for every line of L (scratch 2 * nlines * A.n doubles)
+inline void splineLines(const SplineAxisDev& A, const SplineLines& L, double* scratch, cudaStream_t cs) {
+    const long long nn = static_cast<long long>(L.nlines) * A.n;
+    double* w = scratch;
+    double* d = scratch + nn;
+    const unsigned nb = static_cast<unsigned>((nn + 255) / 256);
+    splineRhsKernel<<<nb, 256, 0, cs>>>(A, L, w);
+    splineSweepKernel<<<(L.nlines + 31) / 32, 32, 0, cs>>>(A, L.nlines, w, d);
+    splineNodeKernel<<<nb, 256, 0, cs>>>(A, L, d);
+}
+
+// ost_spline2d_mt's coefficient loop, one thread per cell (i, j) at i + (nx - 1) j
+__global__ void splineCoefKernel(const double* __restrict__ v, const double* __restrict__ d1,
+                                 const double* __restrict__ d2, const double* __restrict__ d12,
+                                 const double* __restrict__ X, const double* __restrict__ Y, int nx, int ny,
+                                 double* __restrict__ c_out) {
+    const long long cell = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (cell >= static_cast<long long>(nx - 1) * (ny - 1)) return;
+    const int i = static_cast<int>(cell % (nx - 1)), j = static_cast<int>(cell / (nx - 1));
+    const int ni = i + 1, nj = j + 1;
+    const double deltax = __dsub_rn(X[ni], X[i]), deltay = __dsub_rn(Y[nj], Y[j]);
+    const long long k0 = i + static_cast<long long>(j) * nx, k1 = ni + static_cast<long long>(j) * nx,
+                    k2 = ni + static_cast<long long>(nj) * nx, k3 = i + static_cast<long long>(nj) * nx;
+    const long long kk[4] = {k0, k1, k2, k3};
+    double rhs[16];
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        rhs[k] = v[kk[k]];
+        rhs[k + 4] = __dmul_rn(d1[kk[k]], deltax);
+        rhs[k + 8] = __dmul_rn(d2[kk[k]], deltay);
+        rhs[k + 12] = __dmul_rn(__dmul_rn(d12[kk[k]], deltax), deltay);
+    }
+    double* c = c_out + 16 * cell;
+#pragma unroll
+    for (int k = 0; k < 16; k++) {
+        double sum = 0.0;
+#pragma unroll
+        for (int m = 0; m < 16; m++) sum = __dadd_rn(sum, __dmul_rn(static_cast<double>(kSplineWt[k + 16 * m]), rhs[m]));
+        c[k] = sum;
+    }
+}
+
+// Host side of the fit: the axis quantities (Axis1D, non-periodic) packed for the device, and the launch sequence.
+struct SplineFitHost {
+    int nx = 0, ny = 0;
+    std::vector<double> dbl;              // per axis: x, a, beta_i, g, dx, dadx, wl, wu (8 n)
+    std::vector<int> ints;                // per axis: lower, upper (2 n)
+    size_t ax_dbl_off[2] = {0, 0}, ax_int_off[2] = {0, 0};
+    // device: one double block = [axis dbl | coefficients 16 cells | d1 | d2 | d12 | scratch 2 nx ny], one int block
+    double* d_dbl = nullptr;
+    int* d_int = nullptr;
+    size_t coef_off = 0, d1_off = 0, d2_off = 0, d12_off = 0, scr_off = 0, total = 0;
+
+    void prepare(const std::vector<double>& X, const std::vector<double>& Y) {
+        nx = static_cast<int>(X.size());
+        ny = static_cast<int>(Y.size());
+        dbl.clear();
+        ints.clear();
+        const std::vector<double>* axes[2] = {&X, &Y};
+        for (int a = 0; a < 2; a++) {
+            const Axis1D ax(*axes[a], false);
+            ax_dbl_off[a] = dbl.size();
+            ax_int_off[a] = ints.size();
+            dbl.insert(dbl.end(), ax.x.begin(), ax.x.end());
+            dbl.insert(dbl.end(), ax.a.begin(), ax.a.end());
+            dbl.insert(dbl.end(), ax.beta_i.begin(), ax.beta_i.end());
+            dbl.insert(dbl.end(), ax.g.begin(), ax.g.end());
+            for (const auto& nd : ax.nodes) dbl.push_back(nd.dx);
+            for (const auto& nd : ax.nodes) dbl.push_back(nd.dadx);
+            for (const auto& nd : ax.nodes) dbl.push_back(nd.weight_lower);
+            for (const auto& nd : ax.nodes) dbl.push_back(nd.weight_upper);
+            for (const auto& nd : ax.nodes) ints.push_back(nd.lower);
+            for (const auto& nd : ax.nodes) ints.push_back(nd.upper);
+        }
+        const size_t nn = static_cast<size_t>(nx) * ny, cells = static_cast<size_t>(nx - 1) * (ny - 1);
+        coef_off = dbl.size();
+        d1_off = coef_off + 16 * cells;
+        d2_off = d1_off + nn;
+        d12_off = d2_off + nn;
+        scr_off = d12_off + nn;
+        total = scr_off + 4 * nn;      // w and d of the merged x-row pass (2 ny lines)
+    }
+    SplineAxisDev axis(int a) const {
+        const int n = a == 0 ? nx : ny;
+        const double* b = d_dbl + ax_dbl_off[a];
+        const int* bi = d_int + ax_int_off[a];
+        return SplineAxisDev{n, b, b + n, b + 2 * n, b + 3 * n, b + 4 * n, b + 5 * n, b + 6 * n, b + 7 * n, bi, bi + n};
+    }
+    const double* coefficients() const { return d_dbl + coef_off; }
+    // allocate once (in the current CUDA context) and upload the axis quantities on `cs`
+    cudaError_t ensure(cudaStream_t cs) {
+        if (d_dbl) return cudaSuccess;
+        cudaError_t e = cudaMalloc(&d_dbl, total * sizeof(double));
+        if (e == cudaSuccess) e = cudaMalloc(&d_int, ints.size() * sizeof(int));
+        if (e == cudaSuccess) e = cudaMemcpyAsync(d_dbl, dbl.data(), dbl.size() * sizeof(double), cudaMemcpyHostToDevice, cs);
+        if (e == cudaSuccess) e = cudaMemcpyAsync(d_int, ints.data(), ints.size() * sizeof(int), cudaMemcpyHostToDevice, cs);
+        if (e != cudaSuccess) release();
+        return e;
+    }
+    // node values v (device, nx * ny, x fastest) -> coefficients(): rows (d1), columns (d2), rows of d2 (d12), cells
+    cudaError_t fit(const double* v, cudaStream_t cs) const {
+        const SplineAxisDev ax = axis(0), ay = axis(1);
+        double* d1 = d_dbl + d1_off;
+        double* d2 = d_dbl + d2_off;
+        double* d12 = d_dbl + d12_off;
+        double* scr = d_dbl + scr_off;
+        // y-columns of the values -> d2 (line = column i, elements strided by nx)
+        splineLines(ay, SplineLines{v, v, d2, d2, 1, nx, 1, nx, nx, nx}, scr, cs);
+        // x-rows of the values -> d1 and x-rows of d2 -> d12 in one launch (2 ny lines; independent, as on the host)
+        splineLines(ax, SplineLines{v, d2, d1, d12, nx, 1, nx, 1, ny, 2 * ny}, scr, cs);
+        const long long cells = static_cast<long long>(nx - 1) * (ny - 1);
+        splineCoefKernel<<<static_cast<unsigned>((cells + 127) / 128), 128, 0, cs>>>(v, d1, d2, d12, ax.x, ay.x, nx, ny,
+                                                                                      d_dbl + coef_off);
+        return cudaGetLastError();
+    }
+    void release() {
+        if (d_dbl) cudaFree(d_dbl);
+        if (d_int) cudaFree(d_int);
+        d_dbl = nullptr;
+        d_int = nullptr;
+    }
+};
+
+// ---- 0.8.22: OPES table from the kernels on the device (table_src 1; docs/design_opes_gpu_table.md, user "可" 2026-11-27)
+// `tables` = [n_kernels, zed, kdenorm, kernel rows x capacity]; the kernel count also comes in globals[opes_n_slot]
+// (host-visible: launch sizes; -1 = the all-zero table before the first commit, as the host path's initial table). A row =
+// [height, centre (2), sigma (2)] in the Sidecar's (PLUMED's) kernel order. V at node (i0, i1) (i0 fastest) =
+// scale log(P / kdenorm / zed + eps), P = sum of h (exp(-norm2 / 2) - val_at_cutoff) over the kernels with norm2 < cut2,
+// norm2 = sum_i ((x_i - c_i) / s_i)^2 (non-periodic axes; x = the Sidecar grid's nodes, opes_x). As OPESMethod.grid_values
+// up to rounding: the kernels are grouped by coarse cells (stable radix sort by cell, so by index inside a cell) and
+// each node sums the 3 x 3 neighbouring cells in a fixed order (deterministic; another grouping than the CPU's blocks,
+// and the device's exp / log). The node values then go through the 0.8.21 fit (SplineFitHost).
+struct OpesTableParams {
+    int nx, ny, cap, n;           // n: kernels in use (-1: the all-zero table)
+    double scale, eps, cut2, vac;
+    double dx[2], xmin[2];
+    const double* x;              // device: nx node coordinates of axis 0, then ny of axis 1
+    const double* tab;            // device: the `tables` buffer
+    double* nodes;                // device: nx * ny node values (output)
+    int* cell;                    // device, cap: coarse cell of each kernel
+    int* order;                   // device, cap: kernel indices sorted by cell (stable)
+    int* cell_key_sorted;         // device, cap
+    int* idx_in;                  // device, cap: 0 .. n-1
+    int* cstart;                  // device, nx * ny: first position of a coarse cell in `order` (-1: empty)
+    int* cend;                    // device, nx * ny
+    int* geo;                     // device, 4: coarse size and count per axis
+};
+
+__device__ __forceinline__ int floordiv(int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
+
+// one block: n kernels, max sigma per axis -> coarse cell size = ceil(cut * max sigma / dx) per axis (>= 1)
+__global__ void opesGeoKernel(const OpesTableParams q) {
+    __shared__ double m0[256], m1[256];
+    const int n = q.n;
+    double a = 0.0, b = 0.0;
+    for (int k = threadIdx.x; k < n; k += blockDim.x) {
+        const double* r = q.tab + 3 + 5 * static_cast<long long>(k);
+        a = fmax(a, r[3]);
+        b = fmax(b, r[4]);
+    }
+    m0[threadIdx.x] = a;
+    m1[threadIdx.x] = b;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            m0[threadIdx.x] = fmax(m0[threadIdx.x], m0[threadIdx.x + s]);
+            m1[threadIdx.x] = fmax(m1[threadIdx.x], m1[threadIdx.x + s]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        const double cut = sqrt(q.cut2);
+        const double ms[2] = {m0[0], m1[0]};
+        const int nn[2] = {q.nx, q.ny};
+        for (int i = 0; i < 2; i++) {
+            int c = static_cast<int>(ceil(cut * ms[i] / q.dx[i]));
+            c = c < 1 ? 1 : (c > nn[i] ? nn[i] : c);
+            q.geo[i] = c;
+            q.geo[2 + i] = (nn[i] + c - 1) / c;
+        }
+    }
+}
+
+__global__ void opesCellKernel(const OpesTableParams q) {
+    const int n = q.n;
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= n) return;
+    const double* r = q.tab + 3 + 5 * static_cast<long long>(k);
+    int cc[2];
+    for (int i = 0; i < 2; i++) {
+        const int ci = static_cast<int>(floor((r[1 + i] - q.xmin[i]) / q.dx[i]));
+        int c = floordiv(ci, q.geo[i]);
+        c = c < 0 ? 0 : (c >= q.geo[2 + i] ? q.geo[2 + i] - 1 : c);
+        cc[i] = c;
+    }
+    q.cell[k] = cc[0] + q.geo[2] * cc[1];
+    q.idx_in[k] = k;
+}
+
+__global__ void opesCellRangeKernel(const OpesTableParams q) {
+    const int n = q.n;
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= n) return;
+    const int c = q.cell_key_sorted[p];
+    if (p == 0 || q.cell_key_sorted[p - 1] != c) q.cstart[c] = p;
+    if (p == n - 1 || q.cell_key_sorted[p + 1] != c) q.cend[c] = p + 1;
+}
+
+__global__ void opesNodeKernel(const OpesTableParams q) {
+    const long long g = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (g >= static_cast<long long>(q.nx) * q.ny) return;
+    const int n = q.n;
+    if (n < 0) {                  // before the first commit: the all-zero table (as the host path's initial table)
+        q.nodes[g] = 0.0;
+        return;
+    }
+    const double zed = q.tab[1], kdenorm = q.tab[2];
+    const int i0 = static_cast<int>(g % q.nx), i1 = static_cast<int>(g / q.nx);
+    const double x0 = q.x[i0], x1 = q.x[q.nx + i1];
+    const int C0 = q.geo[0], C1 = q.geo[1], N0 = q.geo[2], N1 = q.geo[3];
+    const int I0 = i0 / C0, I1 = i1 / C1;
+    double p = 0.0;
+    if (n > 0) {
+        for (int d1 = -1; d1 <= 1; d1++) {
+            const int J1 = I1 + d1;
+            if (J1 < 0 || J1 >= N1) continue;
+            for (int d0 = -1; d0 <= 1; d0++) {
+                const int J0 = I0 + d0;
+                if (J0 < 0 || J0 >= N0) continue;
+                const int c = J0 + N0 * J1;
+                const int s = q.cstart[c];
+                if (s < 0) continue;
+                const int e = q.cend[c];
+                for (int t = s; t < e; t++) {
+                    const double* r = q.tab + 3 + 5 * static_cast<long long>(q.order[t]);
+                    const double a = (x0 - r[1]) / r[3], b = (x1 - r[2]) / r[4];
+                    const double norm2 = a * a + b * b;
+                    if (norm2 < q.cut2) p += r[0] * (exp(-0.5 * norm2) - q.vac);
+                }
+            }
+        }
+    }
+    q.nodes[g] = q.scale * log(p / kdenorm / zed + q.eps);
+}
+
+struct OpesTableHost {
+    OpesTableParams q{};
+    std::vector<double> x;        // nx + ny node coordinates (opes_x)
+    void* d_dbl = nullptr;        // x, nodes
+    void* d_int = nullptr;        // cell, order, cell_key_sorted, idx_in, cstart, cend, geo
+    void* d_tmp = nullptr;        // CUB temporary storage
+    size_t tmp_bytes = 0;
+
+    cudaError_t ensure(cudaStream_t cs) {
+        if (d_dbl) return cudaSuccess;
+        const size_t nn = static_cast<size_t>(q.nx) * q.ny, cap = static_cast<size_t>(q.cap);
+        cudaError_t e = cudaMalloc(&d_dbl, (x.size() + nn) * sizeof(double));
+        if (e == cudaSuccess) e = cudaMalloc(&d_int, (4 * cap + 2 * nn + 4) * sizeof(int));
+        if (e == cudaSuccess) {
+            double* dd = static_cast<double*>(d_dbl);
+            int* di = static_cast<int*>(d_int);
+            q.x = dd;
+            q.nodes = dd + x.size();
+            q.cell = di;
+            q.order = di + cap;
+            q.cell_key_sorted = di + 2 * cap;
+            q.idx_in = di + 3 * cap;
+            q.cstart = di + 4 * cap;
+            q.cend = di + 4 * cap + nn;
+            q.geo = di + 4 * cap + 2 * nn;
+            e = cudaMemcpyAsync(dd, x.data(), x.size() * sizeof(double), cudaMemcpyHostToDevice, cs);
+        }
+        if (e == cudaSuccess)
+            e = cub::DeviceRadixSort::SortPairs(nullptr, tmp_bytes, q.cell, q.cell_key_sorted, q.idx_in, q.order, q.cap);
+        if (e == cudaSuccess) e = cudaMalloc(&d_tmp, tmp_bytes > 0 ? tmp_bytes : 1);
+        if (e != cudaSuccess) release();
+        return e;
+    }
+    // tab: the device `tables` buffer; n_host: the kernel count from globals[opes_n_slot]
+    cudaError_t compute(const double* tab, int n_host, cudaStream_t cs) {
+        q.tab = tab;
+        q.n = n_host;
+        const long long nn = static_cast<long long>(q.nx) * q.ny;
+        opesGeoKernel<<<1, 256, 0, cs>>>(q);
+        cudaError_t e = cudaMemsetAsync(q.cstart, 0xff, nn * sizeof(int), cs);    // -1: empty cell
+        if (e == cudaSuccess && n_host > 0) {
+            opesCellKernel<<<(n_host + 255) / 256, 256, 0, cs>>>(q);
+            size_t tb = tmp_bytes;
+            e = cub::DeviceRadixSort::SortPairs(d_tmp, tb, q.cell, q.cell_key_sorted, q.idx_in, q.order, n_host, 0,
+                                                32, cs);
+            if (e == cudaSuccess) opesCellRangeKernel<<<(n_host + 255) / 256, 256, 0, cs>>>(q);
+        }
+        if (e == cudaSuccess) opesNodeKernel<<<static_cast<unsigned>((nn + 127) / 128), 128, 0, cs>>>(q);
+        return e == cudaSuccess ? cudaGetLastError() : e;
+    }
+    void release() {
+        if (d_dbl) cudaFree(d_dbl);
+        if (d_int) cudaFree(d_int);
+        if (d_tmp) cudaFree(d_tmp);
+        d_dbl = d_int = d_tmp = nullptr;
+    }
+};
+
 struct Slot {
     void* ptr = nullptr;
     size_t nbytes = 0;
@@ -2761,6 +3193,16 @@ struct GeomModule {
     GeomParams p;                         // static part filled at create; kappa / at filled at enqueue
     std::vector<int> term_kappa_slot, term_at_slot, spring_kappa_slot;
     size_t table_len = 0;                 // doubles expected in `tables` (0: no table)
+    // 0.8.21: table_fit 1 = `tables` holds the 2D node values, the coefficients are fitted on the device (SplineFitHost)
+    // whenever globals[table_seq_slot] differs from the value of the last fit (and at the first enqueue)
+    int table_fit = 0, table_seq_slot = -1;
+    bool fit_valid = false;
+    double fit_seq = 0.0;
+    SplineFitHost fit;
+    // 0.8.22: table_src 1 = the node values come from OPES kernels in `tables` (OpesTableHost), kernel count in
+    // globals[opes_n_slot]
+    int table_src = 0, opes_n_slot = -1;
+    OpesTableHost opes;
     std::vector<std::string> global_names;
     bool any_pbc = false;
     std::string describe_json, last_error;
@@ -2821,6 +3263,8 @@ struct GeomModule {
         if (d_scsr) cudaFree(d_scsr);
         if (d_scrow) cudaFree(d_scrow);
         if (d_sstage) cudaFree(d_sstage);
+        fit.release();
+        opes.release();
     }
 };
 
@@ -2914,6 +3358,7 @@ std::string parse_pairs(const std::string& config, GeomModule* s) {
     PairParams& Q = s->q;
     std::memset(&Q, 0, sizeof(Q));
     std::vector<double> pi, pj, pc, pw, qcv, qr0, qnn, qcs, qce, pshare;   // pshare: 0.8.8 pair_share
+    std::vector<double> qfn, qsqrt;                                          // 0.8.20: pcv_fn, pcv_sqrt (drmsd)
     std::vector<double> scv, salpha, sr0, sd0, snn, smm, sbond, scut, sref, sgcv, sgat, stype;
     std::vector<double> mcv, mopt, msq, mwhole, mn, mat, mref, mal, mdi;
     std::vector<double> hcv, hon, hoff, hnw, hnl, hsolv, hsolu, hlist;
@@ -2928,13 +3373,13 @@ std::string parse_pairs(const std::string& config, GeomModule* s) {
                           "path_lambda", "path_z", "pblk_n", "pblk_nf", "pblk_whole", "pblk_atoms", "pblk_ref",
                           "pblk_align", "pblk_displace", "ss_type", "st_cv", "st_l", "st_r0", "st_nn", "st_start",
                           "st_end", "st_na", "st_nb", "st_centres", "st_neigh", "st_list", "st_local", "st_lr0",
-                          "st_lnn", "st_lstart", "st_lend", "pair_share"};
+                          "st_lnn", "st_lstart", "st_lend", "pair_share", "pcv_fn", "pcv_sqrt"};
     std::vector<double>* lists[] = {&pi, &pj, &pc, &pw, &qcv, &qr0, &qnn, &qcs, &qce, &scv, &salpha, &sr0, &sd0,
                                     &snn, &smm, &sbond, &scut, &sref, &sgcv, &sgat, &mcv, &mopt, &msq, &mwhole, &mn,
                                     &mat, &mref, &mal, &mdi, &hcv, &hon, &hoff, &hnw, &hnl, &hsolv, &hsolu, &hlist,
                                     &tcv, &tblk, &tlam, &tz, &bn, &bnf, &bwhole, &bat, &bref, &bal, &bdi, &stype,
                                     &qcv_, &ql, &qr0_, &qnn_, &qst, &qen, &qna, &qnb, &qcen, &qnei, &qlist,
-                                    &qloc, &qlr0, &qlnn, &qlst, &qlen, &pshare};
+                                    &qloc, &qlr0, &qlnn, &qlst, &qlen, &pshare, &qfn, &qsqrt};
     static_assert(sizeof(keys) / sizeof(keys[0]) == sizeof(lists) / sizeof(lists[0]), "keys / lists");
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         const std::string pr = optional_list(config, keys[i], *lists[i]);
@@ -2944,6 +3389,10 @@ std::string parse_pairs(const std::string& config, GeomModule* s) {
         if (l->size() != pi.size()) return "every pair_* list must hold one entry per pair";
     for (auto* l : {&qr0, &qnn, &qcs, &qce})
         if (l->size() != qcv.size()) return "every pcv_* list must hold one entry per pair CV";
+    if (qfn.empty()) qfn.assign(qcv.size(), 0.0);                 // 0.8.20: absent = all switch CVs
+    if (qsqrt.empty()) qsqrt.assign(qcv.size(), 0.0);
+    if (qfn.size() != qcv.size() || qsqrt.size() != qcv.size())
+        return "pcv_fn / pcv_sqrt must hold one entry per pair CV";
     for (auto* l : {&salpha, &sr0, &sd0, &snn, &smm, &sbond, &scut})
         if (l->size() != scv.size()) return "every ss_* list (except ss_ref, ss_seg_*) must hold one entry per SS CV";
     if (sref.size() != 90 * scv.size()) return "ss_ref must hold 90 numbers (30 atoms x 3, nm) per SS CV";
@@ -2962,6 +3411,16 @@ std::string parse_pairs(const std::string& config, GeomModule* s) {
         if (qcv[k] != c || c < 0 || c >= n_cv || P.cv_kind[c] != 7) return where + "pcv_cv must index a CV of kind 7";
         if (pcv_of[c] >= 0) return where + "CV " + std::to_string(c) + " is listed twice in pcv_cv";
         pcv_of[c] = k;
+        if (!(qfn[k] == 0 || qfn[k] == 1)) return where + "pcv_fn must be 0 (switch) or 1 (drmsd)";
+        if (!(qsqrt[k] == 0 || qsqrt[k] == 1) || (qsqrt[k] == 1 && qfn[k] != 1))
+            return where + "pcv_sqrt must be 0 or 1, and 1 only with pcv_fn 1";
+        Q.cv_fn[c] = static_cast<int>(qfn[k]);
+        P.cv_sqrt[c] = static_cast<unsigned char>(qsqrt[k]);
+        Q.cv_pbc[c] = P.cv_pbc[c];
+        if (qfn[k] == 1) {                            // 0.8.20 drmsd: no switch parameters; scale set from the pairs
+            if (qcs[k] != 0 || qce[k] != 0) return where + "pcv_fn 1 takes no cutoff (pcv_cut_start / end 0)";
+            continue;
+        }
         if (!(std::isfinite(qr0[k]) && qr0[k] > 0)) return where + "r0 must be finite and > 0";
         const int nn = static_cast<int>(qnn[k]);
         if (qnn[k] != nn || nn < 2 || nn % 2) return where + "nn must be an even integer >= 2";
@@ -3475,8 +3934,15 @@ std::string parse_pairs(const std::string& config, GeomModule* s) {
         if (a == b) return where + "self pair (" + std::to_string(a) + ", " + std::to_string(a) + ")";
         if (pc[p] != c || c < 0 || c >= n_cv || P.cv_kind[c] != 7) return where + "pair_cv must index a CV of kind 7";
         if (!std::isfinite(pw[p])) return where + "pair_w must be finite";
+        if (Q.cv_fn[c] == 1 && !(pw[p] > 0)) return where + "drmsd reference distance (pair_w) must be > 0";
+        if (Q.cv_fn[c] == 1) Q.cv_scale[c] += 1.0;   // count; inverted below
         prs.push_back({static_cast<int>(std::min(a, b)), static_cast<int>(std::max(a, b)), c, pw[p]});
     }
+    for (int c = 0; c < n_cv; c++)                     // 0.8.20: drmsd weight 1 / N
+        if (Q.cv_fn[c] == 1) {
+            if (Q.cv_scale[c] == 0) return "drmsd CV " + std::to_string(c) + " has no pairs";
+            Q.cv_scale[c] = 1.0 / Q.cv_scale[c];
+        }
     std::stable_sort(prs.begin(), prs.end(), [&](const Pair& x, const Pair& y) { return pcv_of[x.c] < pcv_of[y.c]; });
     {
         std::vector<long long> key(prs.size());
@@ -3656,6 +4122,8 @@ std::string parse_pairs(const std::string& config, GeomModule* s) {
     if (pshare.size() > 1 || (pshare.size() == 1 && pshare[0] != 0 && pshare[0] != 1))
         return "pair_share must be [0] or [1]";
     Q.pair_share = (pshare.size() == 1 && pshare[0] == 1 && np > 0) ? 1 : 0;
+    for (int c = 0; c < n_cv; c++)
+        if (Q.pair_share && Q.cv_fn[c] == 1) return "pair_share cannot be used with a drmsd pair CV (pcv_fn 1)";
     {
         std::vector<int> a_u, u_i, u_j, u_c;
         if (Q.pair_share) {
@@ -3990,14 +4458,19 @@ std::string parse_create(const std::string& json, GeomModule* s) {
     std::vector<double> kind, atoms, pbc, tcv, tkind, texp, teps, toff, tper, tk, ta, cgrp;
     std::vector<double> sa, sb, sk, sper, tbcv, tbmin, tbmax, tbn, tbper, tblo, tbhi;
     std::vector<double> pbcv, pbn, pbmin, pbmax, pbper, pblo, pbhi, pbkbt;   // 0.8.7 PBMetaD families
+    std::vector<double> tbfit, tbseq, tbx;                                  // 0.8.21 device fit of a 2D table
+    std::vector<double> tbsrc, oscale, oeps, ocut2, ovac, ocap, ox, odx, on; // 0.8.22 OPES table from kernels
     const char* keys[] = {"cv_kind", "cv_atoms", "cv_pbc", "term_cv", "term_kind", "term_exp", "term_eps",
                           "term_offset", "term_period", "term_kappa", "term_at", "spring_a", "spring_b",
                           "spring_kappa", "spring_period", "table_cv", "table_min", "table_max", "table_n",
                           "table_periodic", "table_lo", "table_hi", "pb_cv", "pb_n", "pb_min", "pb_max",
-                          "pb_periodic", "pb_lo", "pb_hi", "pb_kbt"};
+                          "pb_periodic", "pb_lo", "pb_hi", "pb_kbt", "table_fit", "table_seq", "table_x",
+                          "table_src", "opes_scale", "opes_eps", "opes_cut2", "opes_vac", "opes_cap", "opes_x",
+                          "opes_dx", "opes_n"};
     std::vector<double>* lists[] = {&kind, &atoms, &pbc, &tcv, &tkind, &texp, &teps, &toff, &tper, &tk, &ta,
                                     &sa, &sb, &sk, &sper, &tbcv, &tbmin, &tbmax, &tbn, &tbper, &tblo, &tbhi,
-                                    &pbcv, &pbn, &pbmin, &pbmax, &pbper, &pblo, &pbhi, &pbkbt};
+                                    &pbcv, &pbn, &pbmin, &pbmax, &pbper, &pblo, &pbhi, &pbkbt, &tbfit, &tbseq, &tbx,
+                                    &tbsrc, &oscale, &oeps, &ocut2, &ovac, &ocap, &ox, &odx, &on};
     static_assert(sizeof(keys) / sizeof(keys[0]) == sizeof(lists) / sizeof(lists[0]), "keys / lists");
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         std::string pr = i < 3 ? number_list(config, keys[i], *lists[i]) : optional_list(config, keys[i], *lists[i]);
@@ -4290,6 +4763,67 @@ std::string parse_create(const std::string& json, GeomModule* s) {
         }
         s->table_len = n_tb == 1 ? 2 * static_cast<size_t>(P.table_n[0]) : (n_tb == 2 ? 16 * cells : 64 * cells);
     }
+    if (!tbfit.empty() || !tbseq.empty() || !tbx.empty()) {   // 0.8.21 (docs/design_gpu_spline.md)
+        if (tbfit.size() != 1 || (tbfit[0] != 0 && tbfit[0] != 1)) return "table_fit must hold one flag (0 or 1)";
+        if (tbfit[0] == 1) {
+            if (n_tb != 2) return "table_fit 1 needs a 2D table (table_cv with two axes)";
+            if (P.table_periodic) return "table_fit 1 needs a non-periodic table (periodic 2D tables are fitted on the host)";
+            const int nx = P.table_n[0], ny = P.table_n[1];
+            if (tbseq.size() != 1 || tbseq[0] != static_cast<int>(tbseq[0]) || tbseq[0] < 0 ||
+                tbseq[0] >= static_cast<double>(s->global_names.size()))
+                return "table_fit 1 needs table_seq: one index into \"globals\" (the table's version)";
+            if (static_cast<int>(tbx.size()) != nx + ny) return "table_fit 1 needs table_x: the nodes of both axes (nx + ny)";
+            std::vector<double> X(tbx.begin(), tbx.begin() + nx), Y(tbx.begin() + nx, tbx.end());
+            const std::vector<double>* ax[2] = {&X, &Y};
+            for (int a = 0; a < 2; a++) {
+                const std::vector<double>& v = *ax[a];
+                if (v.front() != P.table_min[a] || v.back() != P.table_max[a])
+                    return "table axis " + std::to_string(a) + ": table_x must start at table_min and end at table_max";
+                for (size_t k = 1; k < v.size(); k++)
+                    if (!(v[k] > v[k - 1])) return "table axis " + std::to_string(a) + ": table_x must increase";
+            }
+            s->table_fit = 1;
+            s->table_seq_slot = static_cast<int>(tbseq[0]);
+            s->table_len = static_cast<size_t>(nx) * ny;
+            s->fit.prepare(X, Y);
+        } else if (!tbseq.empty() || !tbx.empty()) {
+            return "table_seq / table_x are only used with table_fit 1";
+        }
+    }
+    if (!tbsrc.empty()) {                                     // 0.8.22 (docs/design_opes_gpu_table.md)
+        if (tbsrc.size() != 1 || (tbsrc[0] != 0 && tbsrc[0] != 1)) return "table_src must hold one flag (0 or 1)";
+        if (tbsrc[0] == 1) {
+            if (s->table_fit != 1) return "table_src 1 needs table_fit 1 (a 2D non-periodic table fitted on the device)";
+            for (auto* l : {&oscale, &oeps, &ocut2, &ovac, &ocap, &on})
+                if (l->size() != 1) return "table_src 1 needs one value each of opes_scale, opes_eps, opes_cut2, opes_vac, "
+                                           "opes_cap, opes_n";
+            const int nx = P.table_n[0], ny = P.table_n[1];
+            if (static_cast<int>(ox.size()) != nx + ny) return "table_src 1 needs opes_x: the Sidecar grid nodes of both axes";
+            if (odx.size() != 2 || !(odx[0] > 0) || !(odx[1] > 0)) return "table_src 1 needs opes_dx: two grid spacings > 0";
+            const int cap = static_cast<int>(ocap[0]), ns = static_cast<int>(on[0]);
+            if (ocap[0] != cap || cap < 1) return "opes_cap must be an integer >= 1";
+            if (on[0] != ns || ns < 0 || ns >= static_cast<double>(s->global_names.size()))
+                return "opes_n must index \"globals\" (the kernel count)";
+            if (!(ocut2[0] > 0) || !(oscale[0] == oscale[0]) || !(oeps[0] > 0)) return "bad OPES constants";
+            s->table_src = 1;
+            s->opes_n_slot = ns;
+            OpesTableParams& q = s->opes.q;
+            q.nx = nx;
+            q.ny = ny;
+            q.cap = cap;
+            q.n = -1;
+            q.scale = oscale[0];
+            q.eps = oeps[0];
+            q.cut2 = ocut2[0];
+            q.vac = ovac[0];
+            q.dx[0] = odx[0];
+            q.dx[1] = odx[1];
+            q.xmin[0] = ox[0];
+            q.xmin[1] = ox[nx];
+            s->opes.x = ox;
+            s->table_len = 3 + 5 * static_cast<size_t>(cap);
+        }
+    }
     P.n_pb = n_pb;                                        // 0.8.7: PBMetaD families (docs/design_pbmetad_molink.md §2)
     if (n_pb > 0) {
         for (auto* l : {&pbn, &pbmin, &pbmax, &pbper, &pblo, &pbhi})
@@ -4390,12 +4924,12 @@ molink_status molink_module_create(const molink_manifest_desc* desc, molink_modu
         delete s;
         return MOLINK_ERR_INVALID_ARG;
     }
-    s->describe_json = "{\"name\":\"ost_geom_bias\",\"version\":\"0.8.19\",\"variant\":\"native_cuda\",\"abi\":\"0.1\","
+    s->describe_json = "{\"name\":\"ost_geom_bias\",\"version\":\"0.8.22\",\"variant\":\"native_cuda\",\"abi\":\"0.1\","
                        "\"n_atoms\":" + std::to_string(s->n_atoms) + ",\"n_cv\":" + std::to_string(s->p.n_cv) +
                        ",\"n_terms\":" + std::to_string(s->p.n_terms) + ",\"n_globals\":" +
                        std::to_string(s->global_names.size()) + ",\"pbc\":" + (s->any_pbc ? "true" : "false") + ",\"n_springs\":" +
                        std::to_string(s->p.n_springs) + ",\"table_dim\":" + std::to_string(s->p.table_dim) +
-                       ",\"n_pb\":" + std::to_string(s->p.n_pb) + ",\"table_len\":" + std::to_string(s->table_len) + ",\"n_pair_cv\":" +
+                       ",\"n_pb\":" + std::to_string(s->p.n_pb) + ",\"table_fit\":" + std::to_string(s->table_fit) + ",\"table_src\":" + std::to_string(s->table_src) + ",\"table_len\":" + std::to_string(s->table_len) + ",\"n_pair_cv\":" +
                        std::to_string(s->q.n_pcv) + ",\"n_pairs\":" + std::to_string(s->q.n_pairs) + ",\"n_unique_pairs\":" + std::to_string(s->q.n_pu) + ",\"n_rmsd\":" +
                        std::to_string(s->q.fent0) + ",\"n_path\":" + std::to_string(s->q.n_path) + ",\"n_path_frames\":" +
                        std::to_string(s->q.n_fent) + ",\"n_steinhardt\":" + std::to_string(s->q.n_st) + ",\"n_hydration\":" + std::to_string(s->q.n_hyd) +
@@ -4482,7 +5016,7 @@ molink_status molink_module_bind_buffers(molink_module* m, const molink_buffer_m
         bad = "buffer slot 'neighbor_pairs' / 'neighbor_counts' size does not match the neighbor lists";
     else if (s->table_len > 0 && s->tables.nbytes != s->table_len * sizeof(double))
         bad = "buffer slot 'tables' nbytes " + std::to_string(s->tables.nbytes) + " != " + std::to_string(s->table_len) +
-              " doubles (the table's spline coefficients)";
+              (s->table_fit ? " doubles (the table's node values, table_fit 1)" : " doubles (the table's spline coefficients)");
     else if (s->pos.nbytes != 3 * sizeof(float) * static_cast<size_t>(s->n_atoms))
         bad = "buffer slot 'positions' nbytes " + std::to_string(s->pos.nbytes) + " != 3 * sizeof(float) * n_atoms";
     else if (s->forces.nbytes != s->pos.nbytes) bad = "buffer slot 'forces' nbytes != positions";
@@ -4692,6 +5226,29 @@ molink_status molink_module_enqueue(molink_module* m, molink_stream stream, cons
                 groupKernel<<<G.n_grp, kReduceThreads, 0, cs>>>(pos, G);
                 err = cudaGetLastError();
             }
+            if (err == cudaSuccess && s->table_fit) {     // 0.8.21: refit the 2D table on cs if its version changed
+                const double seq = gl[s->table_seq_slot];
+                if (!s->fit_valid || seq != s->fit_seq) {
+                    err = s->fit.ensure(cs);
+                    const double* v = static_cast<const double*>(s->tables.ptr);
+                    if (err == cudaSuccess && s->table_src == 1) {   // 0.8.22: node values from the OPES kernels
+                        const double nk = gl[s->opes_n_slot];
+                        if (!(nk >= -1 && nk <= s->opes.q.cap)) {
+                            err = cudaErrorInvalidValue;
+                            s->last_error = "OPES kernel count " + std::to_string(nk) + " outside [-1, opes_cap]";
+                        }
+                        if (err == cudaSuccess) err = s->opes.ensure(cs);
+                        if (err == cudaSuccess) err = s->opes.compute(v, static_cast<int>(nk), cs);
+                        v = s->opes.q.nodes;
+                    }
+                    if (err == cudaSuccess) err = s->fit.fit(v, cs);
+                    if (err == cudaSuccess) {
+                        s->fit_valid = true;
+                        s->fit_seq = seq;
+                    }
+                }
+                P.table = s->fit.coefficients();
+            }
             if (err == cudaSuccess) {
                 geomBiasKernel<<<1, kGeomThreads, 0, cs>>>(pos, P, frc, static_cast<double*>(s->energy.ptr), static_cast<double*>(s->cv.ptr));
                 err = cudaGetLastError();
@@ -4722,6 +5279,51 @@ molink_status molink_module_enqueue(molink_module* m, molink_stream stream, cons
     }
     clear_binding(s);
     return status;
+}
+
+// 0.8.22, tests only (docs/design_opes_gpu_table.md): the OPES node table of n kernels (rows of 5) on the default
+// stream, copied back (nx * ny, axis 0 fastest). Returns 0; -1 bad arguments; -4 CUDA error.
+int ost_opes_table_gpu(int nx, int ny, const double* x, const double* dx, const double* kernels, int n, double zed,
+                       double kdenorm, double scale, double eps, double cut2, double vac, double* out) {
+    if (nx < 2 || ny < 2 || n < -1 || !x || !dx || !out || (n > 0 && !kernels)) return -1;
+    OpesTableHost h;
+    OpesTableParams& q = h.q;
+    q.nx = nx; q.ny = ny; q.cap = n > 0 ? n : 1;
+    q.scale = scale; q.eps = eps; q.cut2 = cut2; q.vac = vac;
+    q.dx[0] = dx[0]; q.dx[1] = dx[1]; q.xmin[0] = x[0]; q.xmin[1] = x[nx];
+    h.x.assign(x, x + nx + ny);
+    std::vector<double> tab(3 + 5 * static_cast<size_t>(q.cap), 0.0);
+    tab[0] = n; tab[1] = zed; tab[2] = kdenorm;
+    if (n > 0) std::memcpy(tab.data() + 3, kernels, 5 * static_cast<size_t>(n) * sizeof(double));
+    double* dt = nullptr;
+    cudaError_t e = cudaMalloc(&dt, tab.size() * sizeof(double));
+    if (e == cudaSuccess) e = cudaMemcpy(dt, tab.data(), tab.size() * sizeof(double), cudaMemcpyHostToDevice);
+    if (e == cudaSuccess) e = h.ensure(0);
+    if (e == cudaSuccess) e = h.compute(dt, n, 0);
+    if (e == cudaSuccess) e = cudaMemcpy(out, h.q.nodes, static_cast<size_t>(nx) * ny * sizeof(double), cudaMemcpyDeviceToHost);
+    if (dt) cudaFree(dt);
+    h.release();
+    return e == cudaSuccess ? 0 : -4;
+}
+
+// 0.8.21, tests only (docs/design_gpu_spline.md V1): the device fit of a non-periodic 2D table on the default stream,
+// coefficients copied back (layout of ost_spline2d_mt). Returns 0; -1 bad arguments; -3 periodic (not fitted on the
+// device); -4 CUDA error.
+int ost_spline2d_gpu(int nx, int ny, const double* x, const double* y, const double* values, int periodic, double* c_out) {
+    if (nx < 3 || ny < 3 || !x || !y || !values || !c_out) return -1;
+    if (periodic) return -3;
+    SplineFitHost f;
+    f.prepare(std::vector<double>(x, x + nx), std::vector<double>(y, y + ny));
+    double* dv = nullptr;
+    const size_t nn = static_cast<size_t>(nx) * ny, nc = 16 * static_cast<size_t>(nx - 1) * (ny - 1);
+    cudaError_t e = cudaMalloc(&dv, nn * sizeof(double));
+    if (e == cudaSuccess) e = cudaMemcpy(dv, values, nn * sizeof(double), cudaMemcpyHostToDevice);
+    if (e == cudaSuccess) e = f.ensure(0);
+    if (e == cudaSuccess) e = f.fit(dv, 0);
+    if (e == cudaSuccess) e = cudaMemcpy(c_out, f.coefficients(), nc * sizeof(double), cudaMemcpyDeviceToHost);
+    if (dv) cudaFree(dv);
+    f.release();
+    return e == cudaSuccess ? 0 : -4;
 }
 
 molink_status molink_module_validate(molink_module* m, const molink_reference* ref, molink_report** out) {
