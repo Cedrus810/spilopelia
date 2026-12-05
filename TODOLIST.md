@@ -228,6 +228,50 @@ PTP1B 的早期试验可用已有 CV 与单 walker OPES 推进；CVGraph 的价�
 
   **完成标准：** `paper/manuscript.md` / SI / author notes 与实际结果一致；只有已验收能力进入功能和性能主张，候选路线继续留在待办。保留现有 SERT 证据及其收敛边界。
 
+### 1126｜段边界性能压缩（用户 2026-11-26："我们这边 主要压缩性能 你给写一个todo 和state"）
+
+来由：
+- 三组 CV 同卡实测（`experiments/2026-11-26_ptp1b_cv_arms/PLAN.md` §9，5090）：G0 / G1 / G2 = 251 / 291 / 311 µs/步，纯 OpenMM 209，PLUMED 467–474。比纯 OpenMM 多出 42 / 82 / 102 µs，随 OPES 表格变大而变大。
+- 用户贴了一段外部评论（逐字内容在 11-26 对话里），认为多出的部分九成在每 500 步一次的段边界，主要是 2D 样条换表那条链路。
+- 评论里点名的代码事实 Claude 已核对，属实：
+  - `ost_spline_host.cpp:57-74` 每次调用都现建 `std::thread`；
+  - `molink_force.py` 每次换表都 `np.zeros(16 × 格点数)`；
+  - `sidecar/methods/metad.py:213` `.tolist()` 加上 `molink_force.py:757` `[float(v) ...]`，表值在 Python list 里来回拆装；
+  - TorchScript 的 `HydrationBlock` 读数没有预筛。
+- 评论里的分项数字（"积分步约 213 µs，边界 19 / 39 / 48.5 ms"）是推算，没实测。
+
+完成标准：
+- G2 配置在 5090 上 ≤ 240 µs/步，且三组都不再"表格越大越慢"。
+- 每一刀都是逐位不变（或已说明的舍入级变化），过现有测试。
+- 每一刀前后都在同一张卡上实测。
+
+- [x] **1126-00｜先实测拆账（只读诊断，约十几分钟 fulda）。** 照 11-25 的 `boundary_timing.py` 对 G0 / G1 / G2 各计一次边界各项（读数、等 Sidecar、样条系数、`setTableValues`、`updateParametersInContext`），再各跑一次 nsys 量每步的 GPU 时间。用实测数替换评论里的推算，再定 1126-01～04 的先后。
+  - **2026-11-27 做完**，见 `experiments/2026-11-27_boundary_perf/RESULTS.md`。
+  - 比纯 OpenMM 多出的时间基本全在边界：nsys 边界空档 G0 46、G2 108 µs/步，普通步三组一样（MOLINK 在旁路 stream 上并行，墙钟上看不到）。
+  - G2 每个边界 47 ms（跑到 50 ns 时 70 ms），分项：
+    - 换表 27：样条 11、`setTableValues` 6.7、`updateParametersInContext` 6.0、Python 拆装 3.1；
+    - 等 Sidecar 13（50 ns 时 30）；
+    - checkpoint 摊下来 4（50 ns 时 12）；
+    - 读数 2.5。
+  - 排序：
+    1. 02(b) 样条上 GPU、只传节点值，约 −44 µs/步；
+    2. 03 Sidecar（跑得越久越大，先在 Sidecar 侧拆开量）；
+    3. 01；
+    4. checkpoint（新发现，未列项）；
+    5. 04。
+- [x] **1126-01｜表值走二进制、不经 Python list（逐位不变）。** 已随 1126 全栈与 molink `b6-20261127T102558` 于 2026-11-27 21:17 合入线上。
+- [x] **1126-02｜样条系数搬上 GPU（0.8.21）。** 设计稿 `docs/design_gpu_spline.md`（D1–D5 已定），已随 0.8.22 于 2026-11-27 21:17 合入线上（`experiments/2026-11-27_gpu_spline/RESULTS.md`）。
+- [x] **1126-03｜Sidecar 表尾（支撑盒 + OPES 循环改 C++）。** `grid_values` 支撑盒与 `ost_opes_host.cpp`（逐位相同）已于 2026-11-27 21:17 合入线上。
+- [ ] **1126-04｜边界读数减负（float64 合同不变）。** 保留至 `docs/ROADMAP_v2_2026-11-29.md` v1.1（V1.1-4）：目前 G2 读数约 2.1 ms（摊到每步 ~4 µs）；后续可只把 CVSet 用到的原子传上 GPU 或做轻量读数路径。
+- [x] **1126-全栈（2026-11-27 合入）**：1126-01（C1）、1126-03（支撑盒 + OPES C++）、1126-06（C2/C3 二进制 checkpoint）与 0.8.21/0.8.22 已于 2026-11-27 21:17 同步合入线上（commit 草稿 `.commit_drafts/2026-11-28_1250_boundary_perf_merge.md`）。
+- [x] **1126-07｜OPES 的表在 GPU 上由 kernel 算（方案 B，0.8.22）。** 设计稿 `docs/design_opes_gpu_table.md`（D1–D6 已定），已与 molink `b6-20261127T102558` 于 2026-11-27 21:17 合入线上。5090 实测：G2 从头跑 225 µs/步（2026-11-29 同场对 `openmm-plumed` 1 线程 **2.11×**，`experiments/2026-11-29_g2_plumed_speed/RESULTS.md`）；50 ns 偏置态摊销 **~357 → ~228 µs/步**。1D/3D、周期边界与 `OPES_EXPLORE` 泛化转入 `docs/ROADMAP_v2_2026-11-29.md` v1.1。
+- [x] **1126-06｜checkpoint 里的 JSON（C2/C3 二进制化）。** 已于 2026-11-27 21:17 合入线上；5090 上 G2 50 ns checkpoint 238 → **4.7 ms**，state.json 8.15 MB → 6.6 KB（`experiments/2026-11-27_boundary_perf/RESULTS.md`）。
+- [x] **1126-05｜（建模，不是工程）f 的 sigma 与三组 900 ns 正式运行。** 调整 `sigma0(f) = 0.0317`、`sigma_min = [0, 0.0116]` 后，G1/G2 共 12 条（fulda 5090 8 条 + PBS 4090 4 条）与 G0 6 条全部跑满 50 ns、零 NaN；双盐桥状态访问与离线结构复核完成（`experiments/2026-11-26_ptp1b_cv_arms/analysis/RESULTS.md`），已写入预印本正文 §3.7 与 SI §S9.10。
+
+> **2026-11-29 收口**：1126 段边界压缩与预印本 v1 Markdown 对齐已完成；下一阶段（v1.1 → v2.0 → v3.0：MTS、重原语、原生特征→冻结 Neural CV、方法生态）统一按 [`docs/ROADMAP_v2_2026-11-29.md`](docs/ROADMAP_v2_2026-11-29.md) 推进。
+- 不做（评论里提到的）：`run.mode: async` 不用于三组对照，因为它会改变偏置生效的时机，轨迹和 strict 不同。
+- 论文主图 2（横轴 GPU 小时）：正式作业跑的是 0.8.20 现有的代码；最后用优化后的代码在同一张卡上按每组实测 µs/步来换算，正文写明。
+
 ### 启动时的第一批交付
 
 1. 先完成 1120-01 的参考核验与 1120-02/03 的体系、CV 定义，确定首个可比较工作负载。

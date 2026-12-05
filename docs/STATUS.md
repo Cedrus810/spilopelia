@@ -1,15 +1,15 @@
-# openmm-ES status (snapshot 2026-11-23)
+# openmm-ES status (snapshot 2026-11-29)
 
 Design baseline: `OpenMM_ES_Plan_v0.3.md`; physics and timing: `docs/physics_contract.md` and `docs/protocol.md`.
-Latest handover: `docs/HANDOVER_2026-11-24.md`; all handovers are indexed (newest first) in "Handover index" below.
+Latest handover: `docs/HANDOVER_2026-11-27.md` (updated 2026-11-28; boundary patches C1–C3 + 0.8.21/0.8.22 + molink b6 merged live 2026-11-27 21:17, G2 310.5 → 226.3 µs/step fresh / ~357 → ~228 µs/step at 50 ns on 5090; hang ruled out; 18 × 50 ns three-arm production completed and analyzed); all handovers are indexed (newest first) in "Handover index" below.
 Long-term CV map: `spilopelia_GPU_CV_Atlas_2026-11-10.md`; MOLINK implementation order: `docs/design_molink_leg.md`;
-open tasks: `TODOLIST.md` (1120 / 1122) and `CODE_GAPS_2026-11-20.md`.
+open tasks: `TODOLIST.md` (1120 / 1122 / 1126) and `CODE_GAPS_2026-11-20.md`.
 This snapshot supersedes present-tense statements in older dated records, older handovers and the "Snapshot history"
 section (the per-version snapshots 0.8.5 → 0.8.15 and the 11-14 work order were moved there on 2026-11-23, unchanged).
 
-## Current snapshot (2026-11-23)
+## Current snapshot (2026-11-29)
 
-- **Native module:** source and `build/molink/` = `ost_geom_bias` **0.8.19** (= build_v9, swapped 2026-11-25, user "可以";
+- **Native module:** source and `build/molink/` = `ost_geom_bias` **0.8.22** (0.8.21 GPU 2D spline fitting + 0.8.22 GPU OPES table construction + C++ `ost_opes_host.so` + C1–C3 binary transport/checkpoints with MOLINK `b6-20261127T102558`, merged 2026-11-27 21:17; 0.8.20 backup `experiments/2026-11-27_gpu_spline/live_before_merge/build_molink_0.8.20_backup/`; 0.8.19 backup `experiments/2026-11-26_drmsd/build_molink_0.8.19_backup/`; 0.8.19 = build_v9, swapped 2026-11-25, user "可以";
   0.8.18 backup `experiments/2026-11-24_layer_streams/build_molink_0.8.18_backup/`; 0.8.17 backup `experiments/2026-11-24_layer_streams/build_molink_0.8.17_backup/`; 0.8.16 backup `experiments/2026-11-24_layer_streams/build_molink_0.8.16_backup/`; 0.8.15 backup
   `experiments/2026-11-23_c2_torsion_perf/build_molink_0.8.15_backup/`; 0.8.13 backup
   `experiments/2026-11-22_geombias_split/build_molink_0.8.13_backup/`). What each of 0.8.8–0.8.15 changed is
@@ -20,6 +20,7 @@ section (the per-version snapshots 0.8.5 → 0.8.15 and the 11-14 work order wer
   48.6k atoms), CV ladder C1–C5 and two-state boxes (`docs/design_ptp1b_cv.md`); base code B1 `trig`, B2 `cvpath`,
   B3 `om_sampling.bench`, B4 `om_sampling.analysis.opes_dg` done (`docs/design_ptp1b_base.md`). Model without α7
   (the user can rebuild α7 with MODELLER).
+- **G2 same-session speed, module 0.8.22 vs openmm-plumed (2026-11-29, fulda RTX 5090, user "你补一波"):** cfg_nfs G2_closed_s1, 200,000 steps from a fresh start, 2 rounds: ours 4,434 / 4,449 steps/s (≈ 225 µs/step), PLUMED best (1 thread) 2,127 / 2,085, 8 threads 1,769 ⇒ **2.11×** (rounds 2.08 / 2.13; 11-26 with 0.8.20 was 1.50×). Fresh-start state only; no PLUMED number at the 50 ns bias state. `experiments/2026-11-29_g2_plumed_speed/RESULTS.md`.
 - **1120-04 benchmark (fulda RTX 5090, module 0.8.15, ms/step):** OpenMM 0.209; MOLINK C1–C5 0.226 / 0.248 / 0.260 /
   0.272 / 0.315; PLUMED best 0.404 / 0.515 / 0.725 / 0.768 / unsupported (hydration); TorchForce 0.648 → 1.409. Full
   adaptive job (C3 + OPES): MOLINK ≈ 0.29, PLUMED 0.714, TorchForce ≈ 1.53. `experiments/2026-11-22_bench_ptp1b_v2/`.
@@ -38,7 +39,7 @@ section (the per-version snapshots 0.8.5 → 0.8.15 and the 11-14 work order wer
     spikes up to 73,330 kJ/mol/nm on Phe182 N only when z is large and s jumps between path ends
     (`experiments/2026-11-23_ptp1b_nan/RESULTS.md`); FD check (183): forces match to 1e-3 near the path; far from the path (z ~ 6.5) FD only
     starts converging at h = 1e-5 nm (bias extremely stiff), H2 not excluded. Closed here per the user's direction.
-  - `opes_dg` analysis of round 2 not run yet. `experiments/2026-11-23_ptp1b_pilot2/` (PLAN.md, RESULTS.md, `opes/*.log`).
+  - `opes_dg` of group A (2026-11-26, 181): only open_s3 visits both boxes after the 20 % discard (2 open frames), ΔG +35.1 kJ/mol, not usable (paper −10.9). `experiments/2026-11-23_ptp1b_pilot2/` (PLAN.md, RESULTS.md, `opes/*.log`).
 - **1120-08 multi-bias / multi-walker (2026-11-23; design_multibias §5 suggestions, built after the user's "你负责 继续干
   openmm-ES 部分的代码 工作"):** multi-walker OPES_METAD (`on_round`, code from 11-22 evening) accepted: vs PLUMED
   WALKERS_MPI 4 passed, 2-walker ala2 runner (strict bitwise, crash / relaunch bitwise, async once) 4 passed.
@@ -79,10 +80,28 @@ section (the per-version snapshots 0.8.5 → 0.8.15 and the 11-14 work order wer
   throughput), Job.run() 55k steps 17.6 -> 16.4 s (`experiments/2026-11-25_ptp1b_job_async/`).
   Composite job (2 OPES tables + wall): 307.2 -> 272.8 us/step. PLUMED (best, 1 thread): C3 + OPES 708 us/step
   (MOLINK async 2.92x faster), composite 473 us/step (1.73x).
+  Segment boundary (11-25 pm): the Sidecar's full OPES table rebuild grew with the kernels (37-86 ms at the 50 ns
+  pilot's 2,390 kernels, on the MD's critical path in strict mode) -> cached per-block node sums, 2.8-4.9 ms per update
+  (rounding-level change, rebuild == cache bitwise); 2D spline coefficients 8 threads from 20k nodes (bitwise).
+  Segment boundary (2026-11-25 pm, user "修一修"): OPES table now block-cached and rebuilt incrementally (pilot end state,
+  2,390 kernels: 37-86 ms -> 2.8-4.9 ms per update; rounding-level change, cached == rebuilt bitwise); 2-D spline
+  coefficients 8 threads by default from 20,000 nodes (bitwise). tests: opes / opes_explore / analysis / molink tables 81 passed.
+  Pilot resumed at 50 ns (2,390 kernels, fulda 5090, strict): 2688 -> ~3282 steps/s (+22%), MD wait per update 43.7 -> 8.7 ms.
   Also unanswered: sync cudaMemset in ensure_device ->
   cudaMemsetAsync on the given stream (molink async execution uses a non-blocking stream); C1 / C2 +1 us = within
   noise (single runs; user "这俩是误差"). Remaining MOLINK critical path at C5 ~100 us:
   hydration chain ~37, geomBias 24, pairForce 14.6, serial with computeNonbonded 53 (plugin-level overlap = molink).
+- **1120-05 production plan (2026-11-25, `experiments/2026-11-25_ptp1b_production/PLAN.md`):** P2 short trial (composite OPES(dwpd, rwpd) + OPES(s_PDFG) + dwpd wall + cvpath z wall at 5.0; yayoi32 RTX 4080 SUPER, MOLINK async, 2,537 steps/s): 2 of 4 runs NaN (closed_s1 at 0.12 ns, closed_s2 at 1.55 ns with z = 0.14), the 2 open starts 20 ns with 0 round trips (`p2/RESULTS.md`). The z wall does not stop the NaN. P1 needs per-walker start structures (closed / open systems differ by 18 atoms). Next scheme waiting for the user. P1 prerequisite done 2026-11-25 (user "可以" = `docs/design_walker_systems.md` W1-W3): `system.walkers` per-walker loader parameters, CV-atom check before launch, `run.walker_gpus`; tests/api 28 passed; 181 smoke closed + open walkers sharing one OPES clean (`experiments/2026-11-25_ptp1b_production/p1/RESULTS.md`). P1 short trial waits for a node.
+- **PTP1B three CV arms (2026-11-26, `experiments/2026-11-26_ptp1b_cv_arms/PLAN.md`):** G0 OPES(dwpd, rwpd), G1 OPES(dwpd, f), G2 OPES(drx, f) (drx = new drmsd CV, 112 WPD x P-loop CA pairs vs 1SUG; f = flip coordinate of D181 psi / F182 phi); state criterion = the two salt bridges (not biased). Formal run: 18 x 50 ns (3 arms x closed / open x 3 seeds) submitted on PBS yayoi15 (RTX 4090) 2026-11-26, PBS job 33940, running at 2,819 steps/s (~2.5 h per run, ~44 h total; node clock ~14 h behind). Same-card speed (5090, §9): ours 251 / 291 / 311 us/step vs PLUMED 467-474 (1.87x / 1.63x / 1.50x). Next work = TODOLIST 1126 (segment-boundary cost grows with the OPES table).
+  1126-00 measured (2026-11-27, 5090, `experiments/2026-11-27_boundary_perf/RESULTS.md`): the overhead over OpenMM is
+  ~all at the 500-step boundary (nsys: G0 46, G2 108 us/step; ordinary steps identical across arms, MOLINK overlapped on
+  side streams). G2 per boundary 47 ms (70 ms at 50 ns): table commit 27 (host spline 11, setTableValues 6.7,
+  updateParametersInContext 6.0), Sidecar wait 13 (30 at 50 ns), checkpoint 4 (12 at 50 ns), readout 2.5. Biggest cut:
+  1126-02(b) GPU spline / node-only upload (~-44 us/step), needs a design doc.
+  1126-02(b) done as candidate 0.8.21 (2026-11-27, user "走起"; `docs/design_gpu_spline.md`, `experiments/2026-11-27_gpu_spline/`):
+  2D non-periodic tables fitted on the GPU, bitwise = 0.8.20 (coefficients, forces, 2,000-step trajectory, resume);
+  5090 G0 / G1 / G2 252.6 / 289.5 / 310.5 -> 236.8 / 263.2 / 273.7 us/step. NOT merged: src/ and build/molink untouched
+  while the yayoi15 production (reads them live from NFS) runs; merge + swap after it ends and the user says "可以".
 - **Machines (user 2026-11-23 "别 183  跑  181"):** tests and GPU checks on 181, not 183.
 - **molink sync (11-23, molink-72 reply, not verified here):** nothing blocks molink on openmm-ES. M-D stage 2
   (KERNELCRAFT operators) base D1–D6 done (molink `experiments/2026-11-22_md2_foundation/`), not scheduled: on the
@@ -134,6 +153,9 @@ These are priorities, not new authorisation to launch compute, rebuild dependenc
 
 | File | Content |
 |---|---|
+| `docs/HANDOVER_2026-11-27.md` | 11-27: 1126 boundary work (0.8.21 GPU spline, 0.8.22 OPES GPU table, C1-C3 binary tables/state with molink, OPES C++ loops), bitwise acceptance, 5090 timings, NaN in the f arms, a test hang under the patch stack |
+| `docs/HANDOVER_2026-11-26.md` | 11-25 pm / 11-26: P1 / P2 short trials (no round trips), per-walker systems in api, three-CV-arm plan, new CV drmsd (module 0.8.20 swapped), same-card speed vs PLUMED, production on yayoi15, TODOLIST 1126 |
+| `docs/HANDOVER_2026-11-25.md` | 11-24 eve / 11-25: 0.8.17-0.8.19 swapped, MOLINK async (run.molink_async), 1120-08 closed (frozen components, multi-walker composite, fulda acceptance), PTP1B job timing vs PLUMED, OPES table block cache, pilot-2 group A analysis, production plan draft |
 | `docs/HANDOVER_2026-11-24.md` | 11-23 / 11-24: docs cleanup, NaN parked, 1120-08 (multi-walker OPES, composite), module 0.8.16 (swapped), 0.8.17 candidate v3 (streams, hydration, pairForce), molink async request, 13:00 regression |
 | `docs/HANDOVER_2026-11-22_pm.md` | B1–B4, PTP1B system / CV ladder, 0.8.15 swapped in, 1120-04 benchmark incl. PLUMED, 1120-07 ablation, PTP1B OPES short trial, 1120-08 design pending |
 | `docs/HANDOVER_2026-11-22.md` | R2, modules 0.8.9–0.8.13, boundary readout speed-up, hydration / q6 ncu |

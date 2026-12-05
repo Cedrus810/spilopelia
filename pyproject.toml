@@ -16,7 +16,7 @@ where = ["src"]
 testpaths = ["tests"]
 markers = [
   "cpu: quick CPU-only correctness (Reference platform; no plumed4dev, no GPU)",
-  "plumed: needs plumed4dev + mpirun (181 only; docs/VALIDATION.md 'plumed' column)",
-  "gpu: needs a CUDA GPU (181; docs/VALIDATION.md 'gpu' column)",
+  "plumed: needs plumed4dev + mpirun (docs/VALIDATION.md 'plumed' column)",
+  "gpu: needs a CUDA GPU (docs/VALIDATION.md 'gpu' column)",
   "crash: crash-recovery / fault injection (docs/VALIDATION.md 'crash' column)",
 ]

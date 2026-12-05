@@ -6,10 +6,12 @@ CLAUDE.md 只留规则和入口；版本表、专题设计稿、PLUMED 构建细
 
 ## 原生模块版本（`ost_geom_bias`）
 
-源码 = **`build/molink/` = 0.8.19**（2026-11-25 换入，用户"可以"；0.8.18 / 0.8.17 / 0.8.16 备份 `experiments/2026-11-24_layer_streams/build_molink_0.8.1{8,7,6}_backup/`）。版本号升小数点后第二位（`docs/design_molink_leg.md`）。
+源码 = **`build/molink/` = 0.8.22**（2026-11-27 21:17 换入，用户"a. 现在就把加速补丁（0.8.22 和两边的改动）合进线上 √"；0.8.20 备份 `experiments/2026-11-27_gpu_spline/live_before_merge/build_molink_0.8.20_backup/`；0.8.20 当初是 2026-11-26 换入、用户"可以"；0.8.19 备份 `experiments/2026-11-26_drmsd/build_molink_0.8.19_backup/`；0.8.18 / 0.8.17 / 0.8.16 备份 `experiments/2026-11-24_layer_streams/build_molink_0.8.1{8,7,6}_backup/`）。版本号升小数点后第二位（`docs/design_molink_leg.md`）。
 
 | 版本 | 改了什么 | 构建 / 证据 |
 |---|---|---|
+| 0.8.22（2026-11-27 换入） | 0.8.21：二维非周期表的样条在 GPU 上拟合（`docs/design_gpu_spline.md`）；0.8.22：OPES 表在 GPU 上由 kernel 算（`docs/design_opes_gpu_table.md`），加 `libost_opes_host.so`（OPES 循环改 C++）。逐位验收见 `experiments/2026-11-27_gpu_spline/RESULTS.md` | `experiments/2026-11-27_gpu_spline/build_v3` |
+| 0.8.20（2026-11-26 换入，用户"可以"） | pair 求和加 `pcv_fn` / `pcv_sqrt`：新 CV `drmsd`（`docs/design_drmsd.md`）。不含 drmsd 的配置输入逐字节不变，10 个 PTP1B 变体和 0.8.16 逐位相同（181）；tests/molink 231 passed（181） | `experiments/2026-11-26_drmsd/build_v1` |
 | 0.8.19 | geomBiasKernel：cvpath 的折返差只算一次；dE/ds、combine 的正向求和和反向链式法则都改成按接收的 CV 分线程（各自按原顺序累加）。与 0.8.16 逐位相同（10 个 PTP1B 变体，181），tests/molink 209 passed / 2 skipped（fulda）；5090 C5 开异步 201.8 → 198.5 µs/步 | `experiments/2026-11-24_layer_streams/build_v9` |
 | 0.8.18 | 分支流用设备最高优先级建；力缓冲的清零从 fork 之前挪到 fork 之后（分支不用再等它）。与 0.8.16 逐位相同（10 个 PTP1B 变体，181），tests/molink 208 passed（fulda）；配 molink 异步执行（构建 async-20261124T204854），5090 PTP1B C5 每步 201.7 µs、C3 188.6 µs | `experiments/2026-11-24_layer_streams/build_v8` |
 | 0.8.17 | 模块内分流（msd / 水合 / Steinhardt 各一条流，事件分叉、汇合）；hydKernel 加 float 预筛并跳过 tile；pairForce 把单条目的行改成一个线程一行；msdKernel 归约 / 扫描跳过只加 +0 的层，值个数改成编译期常量。与 0.8.16 逐位相同（10 个 PTP1B 变体，181 和 5090），tests/molink 208 passed（fulda）；5090 PTP1B C5 每步 270.0 → 223.0 µs，C3 214.7 → 206.7 | `experiments/2026-11-24_layer_streams/build_v5` |
@@ -28,9 +30,16 @@ CLAUDE.md 只留规则和入口；版本表、专题设计稿、PLUMED 构建细
 
 | 文件 | 何时读 | 状态 |
 |---|---|---|
+| `docs/ROADMAP_v2_2026-11-29.md` | 核对预印本提交材料、v1.1 生产基线和 v2.0 开发顺序 | 2026-12-03 更新。MTS、SERT 水桥、冻结 Neural CV、同卡基准及 v3.0 方法验证 |
 | `docs/design_ptp1b_cv.md` | 动 PTP1B 体系、CV 清单或两态定义 | 1120-01 论文核对（JCIM 2023 Yeh 等，DOI 10.1021/acs.jcim.3c00286，正文已读、SI 未读）+ 1120-03 CV 清单；P1–P6 用户"往下走就行了"= 按建议，P2 施工时按论文改为 loop 自身叠合 RMSD。体系 `experiments/2026-11-22_ptp1b_system/`、清单 `experiments/2026-11-22_ptp1b_cv/` |
 | `docs/design_ptp1b_base.md` | 动 `trig`、`cvpath`、`om_sampling.bench`、`om_sampling.analysis.opes_dg` | B1–B5 用户"好了继续"= 按建议；B1–B4 已实现 |
-| `docs/design_multibias.md` | 动多 bias / 多 walker | 1120-08，施工前方案，**M1–M6 待用户定**（组合放方法层 `composite`，esc.v2 / Worker 不动；首个组合 OPES + OPES；首个多 walker = OPES_METAD） |
+| `docs/design_drmsd.md` | 动 pair 类 CV、加 `drmsd`（模块 0.8.20） | D1–D4 已定并合入 0.8.20；PTP1B 三组对照 G2 的偏置坐标 |
+| `docs/design_gpu_spline.md` | 动 `PathBMolink` 换表、`ost_spline_host.cpp` 或模块的 table_* | TODOLIST 1126-02(b)；D1–D5 已定，0.8.21 经 0.8.22 于 2026-11-27 21:17 合入线上 |
+| `docs/design_boundary_binary.md` | 动表 / checkpoint 在 Sidecar 和 MD 之间怎么传、OPES 的 C++ 循环 | C1–C3 接口约定；已与 molink `b6-20261127T102558` 及 OPES C++ 一同于 2026-11-27 21:17 合入线上 |
+| `docs/design_opes_gpu_table.md` | 动 OPES 的表怎么算、模块的 `table_src` | 方案 B（D1–D6 已定）；模块 0.8.22 已于 2026-11-27 21:17 合入线上（5090 G2 50 ns 357 → 228 µs/步） |
+| `docs/design_walker_systems.md` | 动 api 多 walker 的体系加载（`_load_system`、`system: walkers`） | W1–W3 已定并实现；完成 P1 双起点多 walker 验收 |
+| `docs/design_composite_one_force.md` | 动 composite 在 MOLINK 腿上的建 Force（`molink_force.py` PathAMolink / PathBMolink、`api.py` composite 分支） | 草案，B1–B2 待定（归入 `docs/ROADMAP_v2_2026-11-29.md` v1.1）；M-B 多模块把 1 + K 个 MOLINKForce 合成 1 个 |
+| `docs/design_multibias.md` | 动多 bias / 多 walker | 1120-08；多 walker OPES_METAD、composite、分量冻结与多 walker composite 均已实现并验收（`experiments/2026-11-25_composite_mw_accept/`） |
 | `docs/design_cvgraph.md` | 动 CV 组装、`molink_force.py` 的 `_cv_entries` 一族或 combine | 1120-06；CG1–CG5 用户"可以"（含 CG3 续跑门）；第一版已实现（计划报告、S1 一个作业一个 MOLINKForce、S2 pair 跨 CV 去重、S4-lite、S6 嵌套 combine；§6），S3 与 eABF 合并留第二版；Graph replay、多模块一个 Force、跨 Force 邻居表、通用 CSE 编译器归 molink（用户 2026-11-20 "你把他的分工全部丢过去"，§0.2） |
 | `docs/design_readout.md` | 动 `PathABias.evaluate_cvs`、`backends/torch/steinhardt.py` / `hydration.py` / pair 块 | RO1–RO3 用户"可以"；O1 已实现，只改了 Steinhardt（`experiments/2026-11-22_readout/`） |
 | `docs/plan_r5_runtime_switch.md` | 动转发层、runner / worker | R5-1～R5-3 用户"可以"；R1、R2 已改 |
@@ -50,7 +59,7 @@ CLAUDE.md 只留规则和入口；版本表、专题设计稿、PLUMED 构建细
 | `docs/design_v1_tool.md`（+ `docs/archive/DELIVERY_2026-10-27_v1_tool.md`、`docs/VALIDATION.md`） | 动 `runtime/api.py`、续跑检查或示例 | T1–T11 已实现 CPU 可测部分 |
 | `docs/rmsd_path.md`、`docs/cv_gyrate_position_secondary.md`、`docs/cv_hydration.md` | 改对应 CV（`cv/protein.py`、`backends/torch/secondary.py`、`backends/torch/hydration.py`） | contract §1.2 / §1.3 / §1.4 |
 | `docs/archive/design_neighbor_hydration.md`、`docs/archive/design_performance_repair_2026-11-01.md` | 查来历 | 11-01 / 11-02 的提案：性能修复 S0 候选做过正确性检查（STATUS ledger）；hydration 邻居表后来走 molink 邻居表（模块 0.7.0），TorchForce 侧筛选方案搁置 |
-| `docs/PAPER_POSITIONING_2026-11-06.md`、`paper/manuscript.md`、`paper/author_notes.md` | 写论文 | 稿件 11-20 同步到 0.8.7 + SERT，尚未含 PTP1B |
+| `docs/PAPER_POSITIONING_2026-11-06.md`、`paper/manuscript.md`、`paper/author_notes.md` | 写论文 | 预印本 v1 Markdown 已于 2026-11-29 收口（覆盖 0.8.22、SERT + PTP1B、6 主表 6 主图 33 SI 表，见 `paper/PREPRINT_CLOSEOUT_2026-11-29.md`） |
 
 - 各 Phase 的证据：`experiments/<日期>_<主题>/RESULTS.md`（入口见 `docs/STATUS.md`）。
 - `docs/archive/OpenMM_ES_Plan.md`（v0.2）**已作废**，只作历史记录，不要按它实现；`docs/archive/design_review_2026-10-15.md` 是 v0.2 → v0.3 的审阅记录，查决定来历时读。

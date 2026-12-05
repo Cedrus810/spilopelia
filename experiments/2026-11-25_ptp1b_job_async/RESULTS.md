@@ -108,3 +108,67 @@ composite 作业用 11-23 冒烟的配置（`composite_closed.yaml` 换成 fulda
 
 - 边界长步里的 torch kernel，推测是 `_BiasReadout` 用 TorchScript 在 GPU 上重算 CV。模块的 geomBiasKernel 本来就会把 CV 值写进 `cv_out`，如果读数改成直接取模块的 CV，有可能省掉其中一大块。没有核实读数路径，也没测。
 - 每个边界约 4 个长步，其余 3 个可能是 Sidecar 往返、换表（setTableValues）和 checkpoint 摊下来的，没拆。
+
+## 段边界每一项的耗时（2026-11-25 13:14–13:2x，用户"接着修"；只做诊断，代码没改）
+
+`boundary_timing.py` 用 monkeypatch 只给各调用计时，逐次记录，前 2 次不计。另开 `OM_ES_TIMING=1`，让 molink 的 runner 记下每次更新的 Sidecar 往返时间。fulda 5090，同步，strict 模式。
+- 运行脚本 `run_boundary_timing.sh`，输出在 `boundary_timing/`。
+- `prof_boundary.py`、`prof_boundary/` 是之前的 cProfile 版：只有平均值，还混着 TorchScript 预热之类的启动开销，只作参考。
+
+每次调用的中位数，ms：
+
+| 项 | C3 作业（表 160 × 150） | composite（op 表 218 × 316，os 表 1342） | 频率 |
+|---|---|---|---|
+| 读数：`getState` 加 torch 算 CV | 2.05 | 2.35 | 每个边界（500 步） |
+| MD 等 Sidecar 的 RESULT（strict） | 2.15 | 5.13 | 每个边界 |
+| 换表 `set_table`（op 表） | 3.31 | 10.01 | C3：每个边界 1 次；composite：op 每 500 步，os 每 1000 步 |
+| └ 主机算样条系数（1 线程，默认） | — | 5.87 | |
+| └ `setTableValues` | — | 1.76 | |
+| └ `updateParametersInContext` | — | 1.44 | |
+| checkpoint | 29.7 | 31.0 | 每 10,000 步 |
+
+- 加起来摊到每步：C3 约 18 µs，composite 约 48 µs。composite 和 nsys 估的 48.6 µs 对得上；C3 比 nsys 的 28.4 µs 少约 10 µs，推测是主机每停一次，GPU 队列排空后要重新填满（未核实）。
+- 样条系数改用多线程（`OM_ES_SPLINE_THREADS`，已有的 `ost_spline2d_mt`，和单线程逐位相同）：1 / 4 / 8 线程分别是 5.87 / 3.88 / 3.27 ms，整次换表 10.01 / 8.56 / 8.03 ms（`boundary_timing/comp_sync_t4.txt`、`_t8.txt`）。
+  - 1 线程那次的输出文件被 4 线程的覆盖了（复制命令的顺序写错），上表里的 1 线程数取自当次终端输出，原始文件已删。
+
+## Sidecar 重算 OPES 表：随 kernel 数增长，strict 模式下在 MD 的关键路径上（2026-11-25，用户"修一修"）
+
+**A. 样条系数默认开多线程**（`runtime/molink_force.py` `_spline_threads`）：
+- 改法：没设 `OM_ES_SPLINE_THREADS` 时，表格点数 ≥ 20,000 用 8 线程（不超过 CPU 数），小表仍用 1 线程。
+- 核对（181）：218 × 316（自然 / 周期）、160 × 150、61 × 51 四种表，默认线程数算出的系数和 1 线程的逐位相同（按 uint64 比）。
+- 181 上的耗时：218 × 316 从 62.0 降到 8.0 ms，160 × 150 从 10.9 降到 3.8 ms；61 × 51 仍是 1 线程。
+- fulda 上 composite 的 op 表：5.87 → 3.27 ms（见上一节）。
+- `tests/molink/test_molink_tables.py` 和 `test_molink_composite.py`：12 passed。
+
+**B. Sidecar 那 2–5 ms 的来源**：
+- 合成样本测试（`sidecar_bench.py`，181 CPU，composite 配置）：每次更新的重算表时间随 kernel 数增长，(op, os) kernel 数为 (1, 0) 时 6.8 ms，(89, 41) 时 4.9 ms，(186, 84) 时 18.3 ms，(286, 101) 时 25.4 ms。编码 RESULT 3–6 ms，解码 1.2–3 ms。
+- 真实作业：11-23 的 50 ns 试点（3090，0.8.15，单张 OPES 表 218 × 316），结束时有 2,390 个 kernel。从日志时间戳算的瞬时速度：约 500 个 kernel 时 654 µs/步，约 1,800–2,100 个时 770 µs/步（A_closed_s1；A_open_s1 是 644 → 718）。
+- 用试点结束时的 state 计时（`opes_table_bench.py`，181）：全量重算一次 37–86 ms。strict 模式下 MD 每 500 步要等它一次。
+
+**改法**（`sidecar/methods/opes.py` `grid_values`）：
+- kernel 按下标每 128 个一块，每块按 kernel 顺序求和后缓存，表 = 各块的和依次相加。
+- 每次只重算内容变了的块：一个 kernel 原地合并只动一块；递归合并删掉一个 kernel 时，后面的块都要重算；新加的 kernel 只动最后一块。
+- 仍然是 kernel 列表的确定函数。和旧的单序列求和有舍入级差别：相对 ≤ 2(n − 1) eps，实测最大 7.2e-16。
+
+**结果**（181，真实 state）：
+- 每次更新 2.8–4.9 ms（20 次：16 次靠近已有 kernel 被合并，4 次在远处新加 kernel），原来全量重算 37–86 ms。
+- 增量缓存的表和从最终 state 重建的表逐位相同。
+- 测试 `tests/opes/test_opes_table_blocks.py`（块大小改成 8，覆盖 7 种配置）：8 passed。
+- 原来的 opes.py 存在 `opes_before_blocks.py.txt`，备查。
+- 回归（181，13:30–13:40）：`tests/opes`、`tests/opes_explore`、`tests/analysis`、`tests/molink/test_molink_tables.py`、`test_molink_new_tables.py`、`test_molink_composite.py` 共 **81 passed**，没有跳过（含 PLUMED 对拍和 MOLINK CUDA）。中途 Claude Code 会话进程重启过一次，pytest 进程没受影响，一直跑完。
+- 回归（181）：`tests/opes`、`tests/opes_explore`、`tests/analysis`、`tests/molink/test_molink_tables.py`、`test_molink_new_tables.py`、`test_molink_composite.py`，**81 passed**。
+- 还没做：用 50 ns 试点结束时的 checkpoint 在 fulda 上续跑一段，量 MD 实际等 Sidecar 的时间（脚本 `run_resume_pilot.sh` 已写好）。13:4x 从 181 ssh 到 fulda 时握手被对方重置（`kex_exchange_identification: Connection reset by peer`），连试 3 次都一样，所以没跑。
+
+**真实长作业里的效果**（fulda 5090，2026-11-25 14:04–14:06，用户"好的"）：
+- 方法：把 50 ns 试点 `A_closed_s1` 从 25,000,000 步续跑 20,000 步。此时已有 2,390 个 kernel，表 219 × 317 个格点。
+- 对照：旧代码（`old_src` 覆盖目录，用的是 `opes_before_blocks.py.txt`）和新代码交替跑 2 轮，每轮用一份新拷贝的运行目录。
+- 条件：strict 模式，MOLINK 同步，模块 0.8.19。
+- 脚本 `run_resume_pilot.sh`，结果 `timings_resume_pilot.txt`。
+
+| | 旧代码 r1 / r2 | 新代码 r1 / r2 |
+|---|---|---|
+| 积分循环吞吐（步/s） | 2689 / 2687（372 µs/步） | 3259 / 3305（约 305 µs/步） |
+| 每次更新 MD 等 Sidecar 的时间（中位数，ms） | 43.5 / 43.8 | 8.5 / 8.9 |
+
+- 有 2,390 个 kernel 时，吞吐 **+22%**，每步少约 67 µs。
+- 等待时间还剩约 8.5 ms，比刚开始、kernel 很少的作业多：刚开始的 C3 作业等 2.2 ms，composite 等 5.1 ms。剩下的部分推测是沉积时在全部 kernel 里找可合并对象（Python 循环）、Zed 的增量更新，以及表格的编码 / 解码，还没拆（未核实）。

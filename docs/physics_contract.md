@@ -53,6 +53,19 @@ pruning or dynamic neighbour list is used. Cost O(P), tensor shapes fixed. Evide
 energy/forces). TorchScript tested; GPU/CUDA Graph measurements are still pending. Interfaces and restrictions:
 `docs/phase4_initial.md`. Full CV identity on resume is an existing runtime gap, not fixed by this batch.
 
+**`drmsd` (2026-11-26, `docs/design_drmsd.md`, user "走起"; module 0.8.20).** Explicit unique unordered atom pairs
+(as `contacts`), one reference distance `d0_k > 0` (nm) per pair (`parameters.reference`), optional `squared`
+(default false). Value `DRMSD = sqrt((1/N) Σ_k (r_k − d0_k)²)` (nm), `squared`: the mean (nm²); `r_k` minimum-imaged when
+pbc. Gradient `dMSD/dx_j = (2/N)(r_k − d0_k) v_k / r_k`, `dDRMSD = dMSD / (2 DRMSD)`; where the mean is exactly 0 the
+value and the gradient are 0 (Σ(r − d0)∇r is 0 there too). `cv.pairs.drmsd_cv(name, A, B, ref_A, ref_B)` builds the
+all-pairs-between-two-groups form with d0 from reference coordinates. PLUMED: `DRMSD REFERENCE=ref.pdb TYPE=INTER-DRMSD`
+(the two groups as the reference's two TER blocks; `SQUARED` for the mean) — run on the reference host with plumed_all 2026-11-26
+(`experiments/2026-11-26_drmsd/plumed_check/`). MOLINK: kind 7 pair sum with `pcv_fn 1` (term (r − d0)², d0 in the
+pair's `pair_w` slot, weight 1/N) and `pcv_sqrt 1` (geomBias takes the square root), never S2-shared. Evidence
+`tests/molink/test_molink_drmsd.py` (reference host, 19 passed): TorchForce vs numpy and autograd vs FD 1.0e-10; DHFR 16 x 7,
+3,540-pair and squared drmsd, MOLINK mixed / double vs TorchForce double E 5.0e-5, F 2.4e-4 (bounds 2.3e-4 / 7.1e-4);
+mean 0 → value 0, forces 0 on both legs; runner resume bitwise.
+
 ### 1.2 RMSD and path CVs (Phase 4, 2026-10-19; `docs/rmsd_path.md`)
 
 `rmsd` = PLUMED RMSD (`type` optimal | simple, required; align / displace weights normalised to 1; both structures
@@ -421,7 +434,7 @@ well, 80 bins: table dV/dx − exact ≤ 6.8 kJ/mol/nm where q > 1e3 ε (max |dV
 force − exact ≤ 0.58 and ≤ 60 there. **FES effect (O-V4, 2026-10-20, `experiments/2026-10-20_opes_fes/RESULTS.md`):** on the double well (8 kT, 32 × 8 ns) the reweighted FES equals the exact F within statistical error (RMSE 0.028 kJ/mol, rms z 0.81), and reweighting with the table instead of the direct sum changes it by ≤ 0.016 kJ/mol (half its SE): not visible at FES level there.
 
 **Limits.** No ADAPTIVE σ, NLIST, EXCLUDED_REGION, EXTRA_BIAS, CALC_WORK (P1/P2); EXPLORE is its own kind since 2026-11-18 (§5.1c). Several walkers: since 2026-11-23 (1120-08, `on_round` = PLUMED WALKERS_MPI; §6).
-The Sidecar rebuilds the whole table at every deposition (Z and KDEnorm change V everywhere). Since 2026-11-02 each kernel is evaluated only in its cutoff box (O(kernels × box) instead of O(nodes × kernels)), summed per node in kernel order, so the table is still a deterministic function of the kernel list; it differs from the previous full sum by ≤ 3.6e-15 kJ/mol (`experiments/2026-11-02_perf_sidecar/RESULTS.md`).
+The Sidecar rebuilds the whole table at every deposition (Z and KDEnorm change V everywhere). Since 2026-11-02 each kernel is evaluated only in its cutoff box (O(kernels × box) instead of O(nodes × kernels)), summed per node in kernel order, so the table is still a deterministic function of the kernel list; it differs from the previous full sum by ≤ 3.6e-15 kJ/mol (`experiments/2026-11-02_perf_sidecar/RESULTS.md`). Since 2026-11-25 (user "修一修") the kernels are cut into blocks of 128 by index; each block's per-node sum runs in kernel order and is cached, the table sums the blocks in order, and an update recomputes only the blocks whose kernels changed (merge: one block; deletion by a recursive merge: the later blocks; new kernel: the last block). Still a deterministic function of the kernel list (cached == rebuilt from the state, bit for bit), differing from the single-sequence sum at the rounding level (≤ 2 (n − 1) eps relative in P, measured ≤ 7.2e-16; `tests/opes/test_opes_table_blocks.py`). The 50 ns PTP1B pilot state (2,390 kernels, 219 × 317 nodes): 37–86 ms per full rebuild → 2.8–4.9 ms per update on 181 (`experiments/2026-11-25_ptp1b_job_async/RESULTS.md`).
 
 ### 5.1f Composite: several adaptive table biases in one method (2026-11-23; `sidecar/methods/composite.py`, method `composite`, `PathBMulti`; design `docs/design_multibias.md` §2, built on the §5 suggestions)
 
@@ -465,7 +478,7 @@ mixed-vs-double noise, `experiments/2026-11-18_molink_new_tables`).
 
 Evidence: OE-V1 (`tests/opes_explore/test_opes_explore_replay.py`, `plumed driver --noatoms` OPES_METAD_EXPLORE; 6
 cases incl. compression / recursive merge / non-periodic): centres, σ, heights identical, other quantities ≤ 8.9e-15
-(recorded by the implementing session on yayoi with `plumed_all`; re-run 2026-11-18 on 181 with `plumed4dev`:
+(recorded on a cluster node with `plumed_all`; re-run 2026-11-18 on the reference host with `plumed4dev`:
 `tests/opes_explore` 14 passed); OE-V2/V3 (Reference): table = direct sum at the nodes, strict == local lag-1 bitwise,
 crash-resume bitwise, outside-grid stop; ala2 CUDA smoke via api.Job incl. resume (`experiments/2026-11-18_opes_explore`).
 Not done: OE-V4 (exploration speed vs reweighted-FES error, long run).
@@ -629,31 +642,39 @@ rescaled σ are common); kernels are added in walker order with compression; Zed
 async: each walker's kernel as its sample arrives (a single-walker update each). Timing, barrier and restart as for
 MetaD above. Evidence: `tests/opes/test_opes_multiwalker_replay.py` vs `mpirun -np N plumed driver --multi N` (3
 cases: centres identical, the rest within 10× the measured rounding noise; sequential deposition as negative control
-6.06 relative height change); `tests/opes/test_opes_multiwalker_runner.py`, 2 ala2 walker processes (CUDA mixed,
-183): strict == local reference bitwise, walker crash + resume and Sidecar crash + relaunch bitwise, async each
+6.06 relative height change); `tests/opes/test_opes_multiwalker_runner.py`, 2 ala2 walker processes (CUDA mixed):
+strict == local reference bitwise, walker crash + resume and Sidecar crash + relaunch bitwise, async each
 (step, walker) kernel once.
 
-**Composite (2026-11-25, 1120-08, design_multibias §3a, user "可以"; `CompositeMethod.on_round`).** Each round goes to
+**Composite (2026-11-25, `CompositeMethod.on_round`).** Each round goes to
 every component (config order) marked as updates only where the step is a multiple of its PACE and ≤ its
 `frozen_after_step` (one round = one step: a component takes the whole round or none), through the component method's
 own `on_round` (OPES as above, MetaD as above); components do not see each other (= two PLUMED bias actions, each with
-WALKERS_MPI). strict / async, barrier and restart as above. Evidence (181): `tests/opes/test_composite_multiwalker_runner.py`,
+WALKERS_MPI). strict / async, barrier and restart as above. Evidence (reference host): `tests/opes/test_composite_multiwalker_runner.py`,
 2 ala2 walker processes, OPES on phi (PACE 50) + well-tempered MetaD on psi (PACE 100), CUDA mixed: strict == local
 OPESMethod + MetaDMethod given the filtered rounds, bitwise (positions, velocities, 24 kernels, 12 hills); each component
 vs `plumed driver --multi 2` WALKERS_MPI on the run's samples: differences 0; walker crash + resume bitwise; frozen
 component on synthetic rounds takes no walker's samples after its step; with op frozen after 300 in the real 2-walker
-run (fulda RTX 5090, 2026-11-25): strict == the local reference with the same freeze bitwise, walker crash after the
+run (RTX 5090 host, 2026-11-25): strict == the local reference with the same freeze bitwise, walker crash after the
 freeze + resume bitwise, async each (step, walker) deposited once per component and every commit produced <=
 activation - 1 (`experiments/2026-11-25_composite_mw_accept/RESULTS.md`). api multi-walker Jobs on both legs:
 `tests/api/test_api.py::test_multiwalker_composite_via_system_loader` (Reference),
 `tests/molink/test_molink_composite.py::test_job_composite_multiwalker` (MOLINK, CUDA).
 
+**Per-walker systems and GPUs (api, 2026-11-25).** `system: {loader: ..., walkers:
+{k: {loader params}}}` gives walker k its own loader parameters (e.g. another `system` / `pdb` as its start; `loader` and
+`walkers` cannot be overridden; only with sidecar.walkers > 1; keys 0..K-1). The method contract is unchanged: one shared
+bias, the same multi-walker rules as above. W1: before any process starts, the launcher resolves the CVs on every
+distinct walker System and refuses unless every walker gets walker 0's CV atoms. W2: `run.walker_gpus: [g_0, ...]` (one per
+walker) starts walker k with CUDA_VISIBLE_DEVICES = the launcher's visible device g_k; not in the identity (as the
+platform properties). run.json records each walker's loader parameters and walker_gpus. Evidence:
+`tests/api/test_api.py::test_walker_systems_*`, `test_walker_gpus_argv` (CPU).
+
 **Limits.**
 - Only `metad`, `opes` and `composite` of metad / opes components (the other methods refuse walkers > 1).
 - The walkers must use the same `segment_steps`, `checkpoint_every`, start step and total steps; the start barrier
   refuses them otherwise.
-- Tested with 2 (MD) and 3 (protocol) walkers on one node over IPC. Walkers on several nodes (`tcp://`) are deferred:
-  there is no machine for those experiments yet (user 2026-10-16; 181/183 later).
+- Tested with 2 (MD) and 3 (protocol) walkers on one node over IPC. Walkers on several nodes (`tcp://`) are deferred.
 - Several walker processes sharing one GPU (e.g. NVIDIA MPS) is a deployment choice, not part of these semantics; its
   performance is to be measured on a 4090/5090.
 

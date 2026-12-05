@@ -1,120 +1,109 @@
-# spilopelia
+# Spilopelia
 
-OpenMM enhanced-sampling runtime that keeps collective variables and biases **on the
-GPU**. On fast GPUs the MD loop itself is quick; computing CVs and bias forces on the
-host (as PLUMED does) becomes the bottleneck — spilopelia moves that work into the
-simulation loop, behind two interchangeable backends:
+<p align="left">
+  <b>English</b> | <a href="README_zh.md">简体中文</a>
+</p>
 
-- a **PyTorch/TorchForce** backend (default path), and
-- an optional **native CUDA backend** — the C-ABI module `ost_geom_bias`
-  (source and `build/molink/` = **0.8.15**), executed through MOLINKForce.
+An OpenMM enhanced-sampling runtime that keeps collective variables (CVs) and bias forces **on the GPU**. On modern GPUs, unbiased MD integration is fast enough that evaluating CVs and bias forces on the host (e.g., via host-side plugins) becomes the dominant bottleneck. Spilopelia moves CV and bias evaluation into the OpenMM simulation loop behind two interchangeable backends:
 
-Both backends share the same sampling runtime, bias-update timing, and
-checkpoint/recovery contracts. A ZeroMQ **sidecar** handles history-dependent bias
-updates, statistics and multiple walkers; its state lives inside the MD checkpoint,
-so restarts are exact. PLUMED is used only as an independent numerical and
-performance reference — production sampling does not depend on it.
+- **PyTorch / TorchForce backend** (differentiable reference and default path), and
+- **Native CUDA backend** — the C-ABI module `ost_geom_bias` (currently **0.8.22**), executed inside OpenMM via `MOLINKForce` with optional asynchronous side-stream overlap (`run.molink_async`).
 
-*Spilopelia* is the genus of the spotted dove (珠颈斑鸠) — same family as the
-pigeon, but a faster bird. Python package: `om_sampling` (`src/om_sampling/`).
+Both backends share the same sampling runtime, bias-update timing, and joint checkpoint/recovery contracts. A ZeroMQ **Sidecar** manages history-dependent bias updates, statistics, and multi-walker coordination; its state is stored inside the joint MD checkpoint for exact restarts. PLUMED is used solely as an independent numerical and performance reference — production runs do not depend on it.
 
-## What is implemented
+*Spilopelia* is the genus of the spotted dove (珠颈斑鸠) — same family as the pigeon, but a faster bird. Python package: `om_sampling` (`src/om_sampling/`).
 
-**Biasing methods** (either backend, shared runtime):
+---
 
-| Method | Notes |
+## Implemented Capabilities
+
+### Biasing & Sampling Methods (shared runtime, both backends)
+
+| Method | Summary |
 |---|---|
-| Static bias | grids / tables |
-| Well-tempered MetaD | periodic and non-periodic tabulated bias; hill timing aligned with PLUMED |
-| OPES_METAD | semantics traced to PLUMED source; converged/verification evidence in `experiments/` |
-| eABF + CZAR | 1-D and 2-D subsampled extended-system ABF with CZAR estimator |
-| Restrained string | image = walker, one shared sidecar |
-| Multi-walker | shared sidecar, MPI-style walkers over one transport |
-| PBMetaD | N 1-D tables; native log-sum-exp combiner on the MOLINK leg |
-| OPES_METAD_EXPLORE, VES_LINEAR_EXPANSION, OPES_EXPANDED (umbrella line) | first versions, single walker; long analytical sampling not yet run |
+| **Static bias** | Tabulated grids, harmonic restraints, and upper/lower walls |
+| **Well-Tempered MetaD** | Periodic and non-periodic tabulated bias; hill timing aligned with PLUMED |
+| **OPES_METAD** | Fixed-sigma, single- and multi-walker (`WALKERS_MPI` semantics), incremental block-cached tables; GPU table construction and 2-D bicubic spline fitting on the native leg (`0.8.22`) |
+| **Composite bias** | Multiple independent table-bias components (OPES / MetaD) with optional component freezing and multi-walker support |
+| **eABF + CZAR** | 1-D and 2-D subsampled extended-system ABF with CZAR free-energy estimator |
+| **Restrained String** | One image per walker sharing a single Sidecar |
+| **Multi-walker** | Shared Sidecar over one transport; per-walker starting structures and GPU assignment supported |
+| **PBMetaD** | $N$ 1-D tables with a native log-sum-exp combiner on the MOLINK leg |
+| **OPES_METAD_EXPLORE, VES, OPES_EXPANDED** | First versions (single walker; umbrella-line ECV for OPES_EXPANDED); deterministic state/force/recovery verified |
 
-Bias tables for path B are written as OpenMM `Continuous*` tables; checkpointing is
-asynchronous and backgrounded by default; resume identity uses `run_id`, sequence
-numbers and monotonic version counters (never content hashes).
+Bias tables are delivered as OpenMM `Continuous*` tables (or constructed and spline-fitted directly on the GPU for 2-D non-periodic OPES in module `0.8.22`). Joint checkpoints are written asynchronously in a background thread with binary `.npz` array storage for numeric table/kernel state. Resume identity uses `run_id`, sequence numbers, and monotonic version counters (never content hashes).
 
-**Native CV families** (`ost_geom_bias` 0.8.15): distance / angle / torsion /
-position, group COM / CENTER, COMBINE (nested; `trig` cos / sin embedding, `cvpath`
-CV-space path), coordination / contacts, ALPHARMSD /
-ANTIBETARMSD (DRMSD, OPTIMAL, SIMPLE), RMSD (OPTIMAL / SIMPLE, distinct weights),
-gyrate, hydration (optional OpenMM neighbour-list mode), PATHMSD (s and z,
-shared-frame), and Steinhardt order parameters q4 / q6 / local_q4 / local_q6
-(pair-once fixed-point accumulation). Availability of a CV does not certify every
-CV × method × walker combination — see `docs/STATUS.md`.
+### Native CV Families (`ost_geom_bias` 0.8.22)
 
-**Execution layer**: shared pair/MSD/group primitives, fixed-order force gather,
-PATHMSD frame reuse, neighbour-pair interface (hydration and Steinhardt list mode),
-one MOLINKForce per job with cross-CV pair sharing and a CV-plan report (CVGraph
-first version). Native CUDA-Graph replay and a general CV-graph compiler remain
-unimplemented designs.
+- **Geometric & group**: `distance`, `angle`, `torsion`, `position`, group `COM` / `CENTER` (chained minimum-image reconstruction)
+- **Derived & composite**: nested `COMBINE`, `trig` ($\cos/\sin$ periodic embedding with offset), `cvpath` (CV-space path)
+- **Pair & contact**: `coordination`, `contacts`, `drmsd` (pair distance RMSD)
+- **Reference & structure**: `RMSD` (`OPTIMAL` / `SIMPLE`, distinct align/displace weights), `ALPHARMSD` / `ANTIBETARMSD` (`DRMSD`, `OPTIMAL`, `SIMPLE`), `gyrate`, `PATHMSD` ($s$ and $z$ with shared-frame MSD)
+- **Solvent & order**: `hydration` (optional OpenMM neighbor-list mode), Steinhardt order parameters `q4` / `q6` / `local_q4` / `local_q6` (pair-once fixed-point force accumulation)
 
-## Representative performance (DHFR 23,558 atoms, CUDA mixed, RTX 5090)
+### Execution Architecture
 
-| Workload | Result | Scope |
+Shared pair/MSD/group primitives, deterministic fixed-order force gather, PATHMSD frame reuse, OpenMM neighbor-pair integration (hydration and Steinhardt list mode), single-`MOLINKForce` merging with cross-CV pair deduplication and plan reporting (CVGraph v1), module-owned branch streams, and optional asynchronous `MOLINKForce` overlap (`run.molink_async`).
+
+---
+
+## Representative Performance (CUDA mixed, NVIDIA RTX 5090)
+
+| System & Workload | Measured Result | Scope |
 |---|---|---|
-| 2-D φ/ψ WT-MetaD | 1098 vs 579 ns/day (openmm-plumed, 8 threads); **1.90× loop throughput** | whole Job incl. sidecar, commits, background checkpoints: median 840 ns/day |
-| 1-D coordination WT-MetaD (~1e5 pairs) | 1041 vs 410 ns/day (PLUMED, 16 threads); **2.54×** | loop throughput; PLUMED stretches its switch, so definitions differ slightly |
-| OPTIMAL RMSD (159 CA / 1268 heavy) | native overhead +0.040 / +0.077 ms/step vs PLUMED +0.149–0.177 | static-bias overhead, not whole-run speedup |
-| PATHMSD (5 / 20 refs) | +0.043–0.083 ms/step; 2.6–3.8× below the fastest tested PLUMED setting | static bias, 10 paired rounds |
-| Hydration (W=7023, L=256) | all-pairs +0.142 → neighbour +0.058 ms/step (whole-step ≈1.42×) | neighbour mode default remains off (slower at L=25) |
+| **DHFR** (23.6k atoms), 2-D $\phi/\psi$ WT-MetaD | **1,098 vs 579 ns/day** (`openmm-plumed`, 8 threads); **1.90×** loop throughput | Complete `Job` incl. sidecar, commits, background checkpoints: median 840 ns/day |
+| **DHFR**, PATHMSD (5 / 20 refs) | **+0.043–0.083 ms/step**; **2.6–3.8×** below fastest tested PLUMED setting | Static bias, 10 paired rounds |
+| **DHFR**, Hydration ($W=7023, L=256$) | All-pairs `+0.142` → neighbor `+0.058` ms/step (whole-step ≈1.42×) | Neighbor mode default off (slower at $L=25$) |
+| **SERT** (111.5k atoms), 2-D OPES_METAD | **254 vs 135** (`TorchForce`) and **1.8 ns/day** (`openmm-plumed`, 16 threads) | Plain MD 335 ns/day; 2 × 50 ns runs ($\Delta F$ unconverged) |
+| **PTP1B** (48.6k atoms), C1–C5 ladder (2–29 CVs) | MOLINK **0.226–0.315** vs PLUMED **0.404–0.768** (C1–C4) and TorchForce **0.648–1.409** ms/step | Unbiased OpenMM 0.209 ms/step; module `0.8.15` medians (`0.8.19` + async C5 profiled: 0.199 ms/step) |
+| **PTP1B**, adaptive OPES jobs (55k steps) | C3 + OPES: **243.0 vs 708 µs/step (2.92×)**; composite: **272.8 vs 473 µs/step (1.73×)** | `run.molink_async`, module `0.8.19`, 3 alternating rounds vs `openmm-plumed` (1 thread) |
+| **PTP1B**, G2 (`drx + f`) 2-D OPES (fresh start, 200k steps) | **225 vs 475 µs/step (2.11×)** vs `openmm-plumed` (1 thread) | `run.molink_async`, module `0.8.22`, 2 alternating rounds (fresh-start state only) |
+| **PTP1B**, G2 (`drx + f`) at 50 ns mature bias (11.6k kernels) | **~357 → ~228 µs/step**; joint checkpoint **238 → 4.7 ms** | `0.8.20` → `0.8.22` (GPU OPES table + GPU spline + binary checkpoint); unbiased OpenMM ~206–209 µs/step |
 
-Ranges, rotation rounds and caveats live in the linked `experiments/…/RESULTS.md`
-reports (entries in `docs/STATUS.md`). Performance claims always name the card they
-were measured on.
+> All performance claims are tied to the stated GPU, build, and protocol. Neither the SERT nor the PTP1B trajectories claim converged equilibrium $\Delta G$.
 
-## Getting started
+---
 
-The runtime is not on PyPI; run from a checkout. Requires OpenMM with
-`openmm-torch` (TorchForce path) and PyZMQ; the reference environment pins
-openmm 8.5.2 / openmm-torch 1.5.1 / torch cu129.
+## Getting Started
+
+Spilopelia is currently installed/run from source. Reference environment: Python 3.12, OpenMM 8.5.2, `openmm-torch` 1.5.1 (for the TorchForce path), PyTorch (CUDA), and PyZMQ. The native CUDA leg additionally requires the `molink` runtime and SDK on `PYTHONPATH` / `MOLINK_SDK_INCLUDE`.
 
 ```bash
-export PYTHONPATH=src
-python -m pytest tests/protocol    # quick, no GPU, no torch import
+# Quick CPU protocol smoke test (no GPU, no PyTorch import required)
+export PYTHONPATH=src:/path/to/molink
+python -m pytest tests/protocol -p no:cacheprovider
 ```
 
-Run through the tooling layer (`runtime/api.py`): `api.Job` wraps system,
-configuration, resume-identity checks and run records (`identity.json`,
-`run.json`). Worked examples live in [`examples/`](examples/) — from
-`harmonic_distance` and `wtmetad_single_walker` to `sidecar_restart` and
-`user_system`.
+To build the native CUDA module (`ost_geom_bias`) with your active OpenMM conda environment:
 
-Full test matrix: `tests/run_matrix.sh {cpu|plumed|gpu|crash|all}` (groups and
-timings in `docs/VALIDATION.md`). Latest records: `tests/molink` 148 passed with
-the neighbour-capable MOLINK build (127 passed / 21 skipped on the default build);
-Torch backend 77 passed; runtime regression 166 passed (11-07 record).
+```bash
+export MOLINK_SDK_INCLUDE=/path/to/molink/sdk/include
+bash src/om_sampling/backends/molink/build.sh
+```
 
-## Documentation map
+High-level jobs run through `om_sampling.runtime.api.Job`, which manages configuration validation, resume-identity checks (`identity.json`, `run.json`), and joint checkpoints. Worked examples live in [`examples/`](examples/) (`harmonic_distance`, `wtmetad_single_walker`, `sidecar_restart`, `user_system`) and sample YAML configs in [`configs/`](configs/).
+
+Full test grouping and matrix: `tests/run_matrix.sh {cpu|plumed|gpu|crash|all}` (details in [`docs/VALIDATION.md`](docs/VALIDATION.md)).
+
+---
+
+## Documentation Map
 
 | Topic | Document |
 |---|---|
-| Design baseline (v0.3; v0.2 superseded, kept as history) | [`OpenMM_ES_Plan_v0.3.md`](OpenMM_ES_Plan_v0.3.md) |
-| Current status, snapshot and evidence index | [`docs/STATUS.md`](docs/STATUS.md) |
-| TODO list: 1120 PTP1B, complex-CV benchmarks and CVGraph roadmap | [`TODOLIST.md`](TODOLIST.md) |
-| Physics contract: CV/bias semantics, hill timing, multi-walker | [`docs/physics_contract.md`](docs/physics_contract.md) |
-| MD ↔ sidecar protocol `esc.v2` | [`docs/protocol.md`](docs/protocol.md) |
-| Native (MOLINK) line design and roadmap | [`docs/design_molink_leg.md`](docs/design_molink_leg.md) |
-| GPU CV Atlas: candidate map (194 CVs, 12 primitives) | [`spilopelia_GPU_CV_Atlas_2026-11-10.md`](spilopelia_GPU_CV_Atlas_2026-11-10.md) |
-| Design notes per feature | `docs/design_*.md`, `docs/cv_*.md`, `docs/rmsd_path.md` |
-| Latest handover | [`docs/HANDOVER_2026-11-22_pm.md`](docs/HANDOVER_2026-11-22_pm.md) (older ones in `docs/archive/handover/`) |
-| Manuscript framework and evidence map | [`paper/manuscript.md`](paper/manuscript.md), [`paper/author_notes.md`](paper/author_notes.md) |
+| Architecture & design baseline (v0.3) | [`OpenMM_ES_Plan_v0.3.md`](OpenMM_ES_Plan_v0.3.md) |
+| Physics contract (CV/bias semantics, timing, multi-walker) | [`docs/physics_contract.md`](docs/physics_contract.md) |
+| MD ↔ Sidecar protocol (`esc.v2`) | [`docs/protocol.md`](docs/protocol.md) |
+| RMSD & PATHMSD specification | [`docs/rmsd_path.md`](docs/rmsd_path.md) |
+| Validation matrix & test grouping | [`docs/VALIDATION.md`](docs/VALIDATION.md) |
+| Medium/long-term roadmap (v1.1 → v2.0 → v3.0) | [`docs/ROADMAP_v2_2026-11-29.md`](docs/ROADMAP_v2_2026-11-29.md) |
+| GPU CV Atlas (194 CV candidates, 12 GPU primitives) | [`spilopelia_GPU_CV_Atlas_2026-11-10.md`](spilopelia_GPU_CV_Atlas_2026-11-10.md) |
 
-Phase evidence is kept per topic under `experiments/<date>_<topic>/RESULTS.md`.
+---
 
-## Status
+## Project Status
 
-The runtime and both backends are functional and regression-tested; the native
-module is at 0.8.15. The manuscript framework (main text, SI, figures 1–4) was last
-synchronized on 2026-11-20 (module 0.8.7, SERT OPES). The candidate application is
-PTP1B: system, CV complexity ladder C1–C5 and a same-GPU benchmark against PLUMED and
-TorchForce are done (RTX 5090, ms/step: MOLINK 0.226–0.315 vs PLUMED 0.404–0.768 and
-TorchForce 0.648–1.409; OpenMM alone 0.209; `experiments/2026-11-22_bench_ptp1b_v2/`);
-OPES pilots for the closed/open free-energy difference are in progress, no ΔG is
-claimed yet. Current state: [`docs/STATUS.md`](docs/STATUS.md).
+The runtime and both backends are functional and regression-tested at native module **`0.8.22`**. A preprint manuscript covering DHFR, SERT OPES, and the PTP1B complexity ladder, kernel rework, mature-bias boundary optimization, and 900 ns three-arm sampling is being finalized for release.
 
 ## License
 
