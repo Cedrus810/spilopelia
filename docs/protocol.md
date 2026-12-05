@@ -28,8 +28,7 @@ Timing semantics (which bias version governs which steps) are in `docs/physics_c
   - Default: Linux abstract IPC, `ipc://@om_es/<run_id>/<walker>/<md pid>` (one walker) or
     `ipc://@om_es/<run_id>/shared/<launcher pid>` (several). There is no socket file on NFS. The name is limited to
     100 bytes.
-  - Multi-node: a controlled `tcp://` endpoint. **Deferred**: there is no machine for cross-node experiments yet (user
-    2026-10-16; 181/183 later). Nothing in the protocol is IPC-specific, but it is untested.
+  - Multi-node: a controlled `tcp://` endpoint. **Deferred**: cross-node multi-walker runs are not yet tested; nothing in the protocol is IPC-specific.
 - **Framing.** One ZeroMQ multipart message per protocol message. Frame 1 is UTF-8 JSON (NaN refused). No pickles, no
   tensors (§1.3).
   - **Table frames (2026-11-05; user: "可以试试").** In `RESULT.parameters` and `READY.target`, every value that is a
@@ -149,7 +148,7 @@ Duplicates (seq < expected) are re-ACKed and not processed again.
     `{"missing": true}` and logged.
 - **NFS cost.** (2026-11-06: the MD's own checkpoint files are now written by a background thread by default,
   `docs/design_async_checkpoint.md`; the CHECKPOINT / CHECKPOINT_DONE exchange is unchanged.) Before v2 every checkpoint and rollback wrote Sidecar files on NFS (a small tmp + rename took 1.4 s on
-  the loaded NFS, 181, 2026-10-16, load 7) and strict sync points waited for them. Now the only NFS writes on a sync
+  the loaded NFS, 2026-10-16, load 7) and strict sync points waited for them. Now the only NFS writes on a sync
   path are the MD's own checkpoint files; the Sidecar's RESULT/DONE paths touch only the work directory.
 
 ## 5. MD side (`runtime/sidecar_client.py`, `SidecarRunner` in `runtime/openmm_torchforce.py`)
