@@ -13,6 +13,8 @@
 
 *Spilopelia* 是珠颈斑鸠属的拉丁学名——与鸽子（PLUMED）同科，但飞得更快。Python 包名为 `om_sampling`（`src/om_sampling/`）。
 
+> 📄 **技术报告**：[`docs/TECHNICAL_REPORT.md`](docs/TECHNICAL_REPORT.md)（2026-12-06，`ost_geom_bias` 0.8.22 实测结果）。
+
 ---
 
 ## 已实现能力
@@ -91,6 +93,7 @@ bash src/om_sampling/backends/molink/build.sh
 
 | 主题 | 文档 |
 |---|---|
+| **技术报告（实测结果汇总）** | [`docs/TECHNICAL_REPORT.md`](docs/TECHNICAL_REPORT.md) |
 | 总体架构与设计基准（v0.3） | [`OpenMM_ES_Plan_v0.3.md`](OpenMM_ES_Plan_v0.3.md) |
 | 物理合同（CV/偏置语义、生效时序、多 walker） | [`docs/physics_contract.md`](docs/physics_contract.md) |
 | MD ↔ Sidecar 通信协议（`esc.v2`） | [`docs/protocol.md`](docs/protocol.md) |
