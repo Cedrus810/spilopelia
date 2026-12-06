@@ -13,6 +13,8 @@ Both backends share the same sampling runtime, bias-update timing, and joint che
 
 *Spilopelia* is the genus of the spotted dove (珠颈斑鸠) — same family as the pigeon, but a faster bird. Python package: `om_sampling` (`src/om_sampling/`).
 
+> 📄 **Technical report**: [`docs/TECHNICAL_REPORT.md`](docs/TECHNICAL_REPORT.md) (6 December 2026, measured results for `ost_geom_bias` 0.8.22).
+
 ---
 
 ## Implemented Capabilities
@@ -91,6 +93,7 @@ Full test grouping and matrix: `tests/run_matrix.sh {cpu|plumed|gpu|crash|all}` 
 
 | Topic | Document |
 |---|---|
+| **Technical report (measured results)** | [`docs/TECHNICAL_REPORT.md`](docs/TECHNICAL_REPORT.md) |
 | Architecture & design baseline (v0.3) | [`OpenMM_ES_Plan_v0.3.md`](OpenMM_ES_Plan_v0.3.md) |
 | Physics contract (CV/bias semantics, timing, multi-walker) | [`docs/physics_contract.md`](docs/physics_contract.md) |
 | MD ↔ Sidecar protocol (`esc.v2`) | [`docs/protocol.md`](docs/protocol.md) |
