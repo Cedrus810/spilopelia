@@ -1,6 +1,6 @@
 """Two-particle distance umbrella with no input topology and automatic checkpoint resume (api.Job, T5).
 
-PYTHONPATH=src python examples/harmonic_distance/run.py --steps 40
+PYTHONPATH=src:<molink> python examples/harmonic_distance/run.py --steps 40
 Repeat with --steps 80 (a total step count) to extend the same run.
 
 This is the python-object path of api.Job: the System is built here and passed to from_config (the loader path —

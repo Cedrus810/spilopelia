@@ -1,5 +1,5 @@
 #!/bin/bash
-# Validation-matrix runner (docs/design_v1_tool.md §4, decision T11; the per-item pass table: docs/VALIDATION.md).
+# Validation-matrix runner (docs/archive/design_v1_tool.md §4, decision T11; the per-item pass table: docs/VALIDATION.md).
 #
 #   tests/run_matrix.sh {cpu|plumed|gpu|crash|all} [extra pytest args...]
 #

@@ -32,6 +32,7 @@
 | **多 walker** | 单传输通道共享 Sidecar，支持不同 walker 使用独立初始结构与 GPU 分配 |
 | **PBMetaD** | $N$ 张一维表，原生 MOLINK 端内置 log-sum-exp 组合器 |
 | **OPES_METAD_EXPLORE、VES、OPES_EXPANDED** | 第一版（单 walker；OPES_EXPANDED 支持伞线 ECV），已完成确定性状态/力/恢复验收 |
+| **低秩 OPES**（`lowrank_opes`） | 第一版：局部坐标架低秩 OPES 密度，由 Sidecar 流式 EM 拟合；目前只有 TorchForce 路径（MOLINK 端尚未实现） |
 
 偏置表以 OpenMM `Continuous*` 样条表下发（`0.8.22` 中二维非周期 OPES 可直接由原生模块在 GPU 上按 kernel 构建并拟合样条）。联合 checkpoint 默认在后台线程异步写盘，表与 kernel 等数值数组采用 `.npz` 二进制存储。续跑身份校验使用 `run_id`、序列号与单调版本号（不使用内容哈希）。
 
@@ -56,7 +57,7 @@
 | **DHFR**（2.36 万原子），二维 $\phi/\psi$ WT-MetaD | **1,098 vs 579 ns/day**（`openmm-plumed` 8 线程）；循环吞吐 **1.90×** | 含 Sidecar、换表与后台 checkpoint 的完整 `Job` 中位数 840 ns/day |
 | **DHFR**，PATHMSD（5 / 20 参考帧） | 附加开销 **+0.043–0.083 ms/步**；比最快实测 PLUMED 低 **2.6–3.8×** | 静态偏置，10 轮配对测量 |
 | **DHFR**，水合 Hydration（$W=7023, L=256$） | 全对 `+0.142` → 邻居表 `+0.058` ms/步（整步约 1.42×） | 邻居表默认关闭（$L=25$ 小组更慢） |
-| **SERT**（11.15 万原子），二维 OPES_METAD | **254 vs 135**（`TorchForce`）与 **1.8 ns/day**（`openmm-plumed` 16 线程） | 无偏 MD 335 ns/day；2 × 50 ns 轨迹（$\Delta F$ 未收敛） |
+| **SERT**（11.15 万原子），水合 CV 上的二维 OPES_METAD（3.38 万个水氧） | **254 vs 135 ns/day**（`TorchForce`）与 **1.8 ns/day**（`openmm-plumed` 16 线程）——**141×** | 配置级比值：原生用邻居表筛选，`openmm-plumed` 用矩阵 action 重建水合；无偏 MD 335 ns/day；2 × 50 ns 轨迹（$\Delta F$ 未收敛） |
 | **PTP1B**（4.86 万原子），C1–C5 复杂度阶梯（2–29 个 CV） | MOLINK **0.226–0.315** vs PLUMED **0.404–0.768**（C1–C4）与 TorchForce **0.648–1.409** ms/步 | 无偏 OpenMM 0.209 ms/步；模块 `0.8.15` 三轮中位数（`0.8.19` + 异步 C5 profiled：0.199 ms/步） |
 | **PTP1B**，完整自适应 OPES 作业（55k 步） | C3 + OPES：**243.0 vs 708 µs/步（2.92×）**；composite：**272.8 vs 473 µs/步（1.73×）** | `run.molink_async`，模块 `0.8.19`，3 轮交替对比 `openmm-plumed`（1 线程） |
 | **PTP1B**，G2（`drx + f`）二维 OPES（从头跑 200k 步） | **225 vs 475 µs/步（2.11×）** vs `openmm-plumed`（1 线程） | `run.molink_async`，模块 `0.8.22`，2 轮交替同场测速（仅从头跑状态） |
@@ -64,11 +65,13 @@
 
 > 所有性能数字均绑定对应的显卡、构建版本与测试协议。当前 SERT 与 PTP1B 轨迹均不主张平衡自由能 $\Delta G$ 收敛。
 
+倍率取决于比的是什么。对 5 万原子蛋白上的轻 CV（PTP1B G2），无偏 OpenMM 本身就要 207 µs/步，相对 CPU 端后端的上限只有约 2.3×；对水合这类重 CV，差距由 CV 本身决定，不受 MD 地板限制。各杠杆的上限与拆账见 [`docs/ACCELERATION_ROADMAP_2026-12-06.md`](docs/ACCELERATION_ROADMAP_2026-12-06.md)。
+
 ---
 
 ## 快速开始
 
-目前从源码直接运行。参考环境：Python 3.12、OpenMM 8.5.2、`openmm-torch` 1.5.1（TorchForce 路径）、PyTorch（CUDA）及 PyZMQ。使用原生 CUDA 路径需将 `molink` 运行层加入 `PYTHONPATH`，并在编译时指定 `MOLINK_SDK_INCLUDE`。
+目前从源码直接运行。参考环境：Python 3.12、OpenMM 8.5.2、`openmm-torch` 1.5.1（TorchForce 路径）、PyTorch（CUDA）及 PyZMQ。无论哪条后端，每次运行都需要把 `molink` 运行层加入 `PYTHONPATH`（没有回退）；编译原生 CUDA 模块还需指定 molink SDK（`MOLINK_SDK_INCLUDE`）。
 
 ```bash
 # 快速 CPU 协议测试（无需 GPU、无需导入 PyTorch）
@@ -83,7 +86,48 @@ export MOLINK_SDK_INCLUDE=/path/to/molink/sdk/include
 bash src/om_sampling/backends/molink/build.sh
 ```
 
-高层入口为 `om_sampling.runtime.api.Job`，统一管理配置校验、续跑身份记录（`identity.json`、`run.json`）与联合 checkpoint。可运行示例见 [`examples/`](examples/)（`harmonic_distance`、`wtmetad_single_walker`、`sidecar_restart`、`user_system`），示例 YAML 配置见 [`configs/`](configs/)。
+高层入口为 `om_sampling.runtime.api.Job`，统一管理配置校验、续跑身份记录（`identity.json`、`run.json`）与联合 checkpoint。最小作业——对一个距离加谐振子约束，由 Python 字典构建、在 CPU 上运行：
+
+```python
+import openmm as mm
+from om_sampling.runtime.api import Job
+from om_sampling.spec import config_from_dict
+
+cfg = config_from_dict({
+    "cvs": [{"name": "d", "kind": "distance", "atoms": [0, 1], "pbc": False}],
+    "biases": [{"name": "us", "kind": "harmonic", "cvs": ["d"], "kappa": 100, "at": 0.4}],
+    "run": {"steps": 100, "segment_steps": 10, "checkpoint_every": 2, "platform": "Reference",
+            "temperature_K": 300.0, "friction_per_ps": 10.0, "timestep_ps": 0.001, "seed": 31415},
+})
+system = mm.System()
+system.addParticle(0)          # 固定锚点
+system.addParticle(1)
+conf = mm.CustomExternalForce("20*(x*x+y*y+z*z)")
+conf.addParticle(1, [])
+system.addForce(conf)
+
+Job.from_config(cfg, system=system, positions=[[0, 0, 0], [.4, 0, 0]], outdir="runs/us", run_id="us").run()
+```
+
+用 `PYTHONPATH=src:/path/to/molink python your_script.py` 运行。重复同一命令会从最新 checkpoint 续跑；调大 `steps` 可在已完成的运行上延长。同一份配置也可写成 YAML，从命令行启动：
+
+```bash
+PYTHONPATH=src:/path/to/molink:examples/user_system python -m om_sampling.runtime.api \
+    examples/user_system/user_system.yaml --outdir runs/user_system --steps 100
+```
+
+可运行示例：
+
+| 示例 | 内容 |
+|---|---|
+| [`harmonic_distance`](examples/harmonic_distance/run.py) | 由 Python 字典构建 `Job`；checkpoint 续跑 |
+| [`user_system`](examples/user_system/) | 通过配置加载器接入自己的 `System`；YAML + 命令行 |
+| [`sidecar_restart`](examples/sidecar_restart/run.py) | Sidecar 驱动的约束中心变化；MD 与 Sidecar 状态一同恢复 |
+| [`ala2_phi_psi`](examples/ala2_phi_psi/umbrella.py) | 伞形窗口，每个窗口一个独立 `Job` |
+| [`wtmetad_single_walker`](examples/wtmetad_single_walker/wtmetad.py) | 丙氨酸二肽 well-tempered MetaD；`--walkers K` 为多 walker 共享一个 Sidecar |
+| [`analytic_models`](examples/analytic_models/run.py) | 用于方法验证的解析势能面 |
+
+示例 YAML 配置见 [`configs/`](configs/)。单位为 nm、kJ/mol、kJ/mol/nm。
 
 测试分组与运行入口：`tests/run_matrix.sh {cpu|plumed|gpu|crash|all}`（分组说明见 [`docs/VALIDATION.md`](docs/VALIDATION.md)）。
 
@@ -93,16 +137,36 @@ bash src/om_sampling/backends/molink/build.sh
 
 | 主题 | 文档 |
 |---|---|
-| **技术报告（实测结果汇总）** | [`docs/TECHNICAL_REPORT.md`](docs/TECHNICAL_REPORT.md) |
+| 技术报告（实测结果，模块 0.8.22） | [`docs/TECHNICAL_REPORT.md`](docs/TECHNICAL_REPORT.md) |
+| Spilopelia 2.0 总体架构与实施计划 | [`docs/SPILOPELIA_2.0_PLAN_2026-12-06.md`](docs/SPILOPELIA_2.0_PLAN_2026-12-06.md) |
+| 整体加速路线：各杠杆的上限与顺序 | [`docs/ACCELERATION_ROADMAP_2026-12-06.md`](docs/ACCELERATION_ROADMAP_2026-12-06.md) |
+| 交付顺序（预印本 → v1.1 → v2.0 → v3.0） | [`docs/ROADMAP_v2_2026-11-29.md`](docs/ROADMAP_v2_2026-11-29.md) |
 | 总体架构与设计基准（v0.3） | [`OpenMM_ES_Plan_v0.3.md`](OpenMM_ES_Plan_v0.3.md) |
 | 物理合同（CV/偏置语义、生效时序、多 walker） | [`docs/physics_contract.md`](docs/physics_contract.md) |
 | MD ↔ Sidecar 通信协议（`esc.v2`） | [`docs/protocol.md`](docs/protocol.md) |
 | RMSD 与 PATHMSD 规范 | [`docs/rmsd_path.md`](docs/rmsd_path.md) |
 | 验证矩阵与测试分组 | [`docs/VALIDATION.md`](docs/VALIDATION.md) |
-| 中长期规划（v1.1 → v2.0 → v3.0） | [`docs/ROADMAP_v2_2026-11-29.md`](docs/ROADMAP_v2_2026-11-29.md) |
 | GPU CV Atlas（194 类候选 CV、12 类 GPU 原语） | [`spilopelia_GPU_CV_Atlas_2026-11-10.md`](spilopelia_GPU_CV_Atlas_2026-11-10.md) |
 
 ---
+
+## 路线图：迈向 Spilopelia 2.0
+
+除标注"已完成"或"已开始"的条目外，本节全部是**规划，尚未实现**。完整设计、验收标准与 Go/No-Go 门控见 [`docs/SPILOPELIA_2.0_PLAN_2026-12-06.md`](docs/SPILOPELIA_2.0_PLAN_2026-12-06.md)。
+
+在主展示负载 PTP1B G2 上，原生路径为 225 µs/步，无偏 OpenMM 为 207 µs/步。剩余 18 µs/步决定了轻 CV 的单步开销最多再挤约 1.08×，所以 2.0 不再围绕它优化，转向五大支柱：
+
+| 支柱 | 目标 |
+|---|---|
+| **1. 引擎吞吐** | 一键 4 fs 氢质量重分配（估算 ×2 ns/day；已完成：`run.hydrogen_mass_amu`）；自动多时间步长，仅服务重 CV |
+| **2. Grid-Free 高维 GPU-OPES** | 在 GPU 上直接对 OPES kernel 求值，1 维到 8 维以上、周期与非周期混合，不再重建 1D/2D 样条表（已开始：`lowrank_opes` 的 Sidecar 方法与 TorchForce 路径；MOLINK kernel 尚未实现） |
+| **3. 零重启自适应加权系综（AWE）** | 通过常驻 worker 与 Sidecar 在内存中克隆 walker 状态（`TRANSPLANT_STATE`，目标 < 5 ms），用于稀有事件速率 |
+| **4. 闭环慢变量发现** | 原生高维物理特征 → 在线 TICA 或冻结的 DeepTICA 模型 → 热切换偏置，全部在单个 `Job` 内完成 |
+| **5. 跨节点弹性 Sidecar 算力池** | 不同型号 GPU 通过 `tcp://` 加入和退出运行中的 Sidecar，慢 walker 不阻塞其余 walker |
+
+两项更重的生物学 CV（水桥图、可微空腔场）与支柱 1 一同排期。从 M0（v1.1 收口）到 M4，每个里程碑都写有验收门。
+
+明确不做：通用自动微分、在本仓库内训练模型（权重来自 `mlcolvar` 或 PyTorch）、整步 CUDA Graph 捕获、修改 OpenMM 自身的邻居表或约束内核。
 
 ## 项目状态
 
