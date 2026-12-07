@@ -38,6 +38,10 @@ Timing semantics (which bias version governs which steps) are in `docs/physics_c
     have given, so nothing above the transport changes. Messages without tables are a single JSON frame, and a single
     JSON frame with the tables inline still decodes (pending buffers written before 2026-11-05). The protocol string
     stays `esc.v2`: message contents and semantics are unchanged.
+    （2026-12-07：since 2026-11-27 (`docs/design_boundary_binary.md` C1–C3) `decode` returns read-only float64 ndarrays
+    (`np.frombuffer`, the same doubles), not lists; ndarrays anywhere in the dict tree of these fields and of the Sidecar
+    state (`HELLO.resume_state`, `READY.state`, `CHECKPOINT_DONE.state`) travel as frames too, non-1-D ones with
+    `"shape"` next to `"$frame"`; lists are framed only at the top level, as before. `molink/runtime/transport/protocol.py`）
   - Why: JSON encode + decode of the table were ~30 ms of the ~40 ms strict wait per update in a real run (2D OPES,
     23k points; `experiments/2026-11-02_perf_sidecar/RESULTS.md`). Offline the frames cost 1.25 ms instead of 18.8 ms
     (101×101: 0.57 vs 8.1 ms; `experiments/2026-11-05_sidecar_binary_tables/`).
@@ -125,14 +129,14 @@ Duplicates (seq < expected) are re-ACKed and not processed again.
     analysis off the checkpoint path, or checkpoint less often.
 - **Checkpoint = a message, not a file** (esc.v2): the state (`step`, `seq`, the bias definitions, both lanes' state,
   the line count and last line of each log at that seq) goes into `CHECKPOINT_DONE`; the MD writes it into its own
-  `state.json` (atomic, no fsync) together with its OpenMM checkpoint. Rollback truncates the logs to the recorded
+  `state.json` (atomic, no fsync; its float64 arrays in `tables_<step>.npz` since 2026-11-27, §5) together with its OpenMM checkpoint. Rollback truncates the logs to the recorded
   counts, crash-safe (tmp + rename).
 - **Each lane's part is copied when the lane reaches the CHECKPOINT** (a JSON round trip), not when the joint
   completes. The lanes keep going: in async mode samples after the CHECKPOINT are already queued, and the faster lane
   runs ahead of the slower one. Before this copy (review P0-1, 2026-10-16) the state could hold hills and statistics
   from after its own step, which duplicated hills after a resume; `tests/metad`
   `test_async_slow_analysis_states_and_resume` reproduces that without the copy and passes with it.
-- **Storage** (`sidecar/state_store.py`):
+- **Storage** (`sidecar/state_store.py`; since R5 a shim for `molink/runtime/state_store.py`):
   - work directory `<base>/om_es-<user>/<absolute durable path as nested directories>`, base `/dev/shm` by default
     (`sidecar_work_base=` / `--sidecar-work-base` to change it; the base itself is never used or removed); stable
     across MD/Sidecar restarts on the same node: the logs and `stats.json`;
@@ -147,11 +151,11 @@ Duplicates (seq < expected) are re-ACKed and not processed again.
   - lines the state expects that no copy has (the mirror's last ≤ `mirror_every_s`) are filled with
     `{"missing": true}` and logged.
 - **NFS cost.** (2026-11-06: the MD's own checkpoint files are now written by a background thread by default,
-  `docs/design_async_checkpoint.md`; the CHECKPOINT / CHECKPOINT_DONE exchange is unchanged.) Before v2 every checkpoint and rollback wrote Sidecar files on NFS (a small tmp + rename took 1.4 s on
+  `docs/archive/design_async_checkpoint.md`; the CHECKPOINT / CHECKPOINT_DONE exchange is unchanged.) Before v2 every checkpoint and rollback wrote Sidecar files on NFS (a small tmp + rename took 1.4 s on
   the loaded NFS, 2026-10-16, load 7) and strict sync points waited for them. Now the only NFS writes on a sync
   path are the MD's own checkpoint files; the Sidecar's RESULT/DONE paths touch only the work directory.
 
-## 5. MD side (`runtime/sidecar_client.py`, `SidecarRunner` in `runtime/openmm_torchforce.py`)
+## 5. MD side (`runtime/sidecar_client.py`, `SidecarRunner` in `runtime/openmm_torchforce.py`; since R5 the code is `molink/runtime/client.py` and `molink/runtime/sidecar_runner.py`, the former a shim, the latter subclassed)
 
 **Update boundaries are decided by the MD.**
 - They are the start of a fresh run and every `update_stride`-th segment boundary after it.
@@ -170,6 +174,9 @@ Duplicates (seq < expected) are re-ACKed and not processed again.
   - the MD's `seq` and `segment_index`;
   - the pending buffer itself;
   - MetaD: the active table and a commit pending at b + 1 (`lag_pending`, `docs/physics_contract.md` §5).
+  - （2026-12-07：since 2026-11-27 the float64 arrays among these (MOLINK-leg active table, tables / kernels in the
+    Sidecar state) go to `tables_<step>.npz`, written between the `.chk` and `state.json`; state.json keeps
+    `{"$npz": key}` placeholders and `sidecar.tables_file`. List tables stay in the JSON.）
 
 **Resync.** The MD closes and reopens its DEALER, which drops undelivered stale messages. It sends
 `HELLO(resume = last known Sidecar checkpoint, with its state held in memory)` and replays the whole pending buffer in
@@ -243,13 +250,13 @@ statistic or control message is skipped). The bound comes from blocking the MD a
 
 | Where | File | Content |
 |---|---|---|
-| MD outdir | `colvar.dat`, `bias_versions.jsonl`, `state.json`, `checkpoint_<step>.chk` | As in Phase 1. Version records add `update_id` and `produced_at_step` (MetaD: `tables` = the Sidecar summary instead of the table). `state.json` adds a `sidecar` block: Sidecar checkpoint and state, seq, `segment_index`, pending buffer; MetaD: active table, `lag_pending` |
+| MD outdir | `colvar.dat`, `bias_versions.jsonl`, `state.json`, `checkpoint_<step>.chk`, `tables_<step>.npz` (since 2026-11-27) | As in Phase 1. Version records add `update_id` and `produced_at_step` (MetaD: `tables` = the Sidecar summary instead of the table). `state.json` adds a `sidecar` block: Sidecar checkpoint and state, seq, `segment_index`, pending buffer; MetaD: active table, `lag_pending`. Array-valued tables / state arrays are in `tables_<step>.npz` (named by `sidecar.tables_file`, §5) |
 | MD outdir | `sidecar_sync.jsonl` | One line per wait: `step`, `what` (`READY`, `RESULT`, `CHECKPOINT_DONE`, `BACKPRESSURE`), `wait_s`, `incarnation` (wall clock, not reproducible); `BACKPRESSURE` lines add `behind` (the Sidecar checkpoint step waited for) and `pending` (buffer length before the wait) |
 | Sidecar durable dir (default `<MD outdir>/sidecar`) | `config.yaml`, `incarnation`, `sidecar.log`, `worker.out`, `pids.txt` | Config copy, start counter, log, stdout/stderr, PIDs launched by the MD |
 | Sidecar work dir (mirrored to the durable dir) | `stats.json`, `samples.jsonl`, `results.jsonl`, `commits.jsonl`, `hills.jsonl` (MetaD) | Statistics at the last checkpoint or rollback; processed samples; results sent (MetaD: summary instead of the table); commits reported; hills deposited (step, time, centre, height as deposited, walker) |
 | MD outdir, with `run.trajectory` (2026-11-02) | `trajectory.dcd` (or `run.trajectory.file`; `<stem>_from<step>.dcd` after a layout change) | DCD frames at boundaries on the every_steps grid; cut back to the checkpoint on resume (physics_contract §3) |
 | MD outdir / Sidecar durable dir, only with `OM_ES_TIMING=1` (diagnostics, 2026-11-02) | `md_timing.jsonl`, `timing.jsonl` | `time.monotonic()` stamps of every waited RESULT: MD sample sent, `step(1)` returned, wait start, RESULT in, committed; Sidecar received, dispatched, lane start, on_sample done, prepare done, emitted, sent. The Sidecar keeps them in memory and writes at exit. Off by default; `experiments/2026-11-02_perf_sidecar/analyze_timing.py` joins them |
-| several walkers: `<outdir>/` | `pids.txt`, `sidecar/`, `w<k>/` | PIDs started by the launcher; the shared Sidecar's durable dir; walker k's MD outdir (as above, plus `walker.log` and its last two checkpoints `checkpoint_<step>.chk` + `state_<step>.json`) |
+| several walkers: `<outdir>/` | `pids.txt`, `sidecar/`, `w<k>/` | PIDs started by the launcher; the shared Sidecar's durable dir; walker k's MD outdir (as above, plus `walker.log` and its last two checkpoints `checkpoint_<step>.chk` + `state_<step>.json` (+ `tables_<step>.npz`)) |
 
 **Methods** (`sidecar/methods`):
 - `schedule`: the biases' `update_schedule`.
@@ -263,10 +270,15 @@ statistic or control message is skipped). The bound comes from blocking the MD a
 - `eabf` (2026-10-20): subsampled eABF + CZAR, one walker; the MD adds `aux: {"lambda": [...]}` to every CV_SAMPLE
   (the extended variable read at the boundary; optional field, other methods ignore it); colvar.dat gets a
   `<cv>_lambda` column (`docs/physics_contract.md` §5.2).
-- `opes` (2026-10-20): OPES_METAD kernels, one walker; the target is V on the table grid; `hills.jsonl` holds one
+- `opes` (2026-10-20): OPES_METAD kernels, one walker (several since 2026-11-23, `on_round`, physics_contract §6); the
+  target is V on the table grid (since module 0.8.22 on the MOLINK leg, 2-D non-periodic: `{kernels, zed, kdenorm}`,
+  physics_contract §5.1 MD table); `hills.jsonl` holds one
   record per deposited kernel (step, time, centre, sigma, height, logweight, nker, zed) (`docs/physics_contract.md` §5.1).
+- （2026-12-07：also registered in `sidecar/methods/__init__.py` `METHODS`）`opes_explore`, `ves`, `opes_expanded`,
+  `pbmetad` (physics_contract §5.1c, §5.1d, §5.1e, §5.1b; one walker); `composite` (§5.1f, §6: 1–4 metad / opes_metad
+  components); `lowrank_opes` (§5.1, `docs/design_lowrank_opes.md`).
 
-## 7. Multiple walkers: one shared Sidecar (decision D2, Phase 3; `sidecar/multi.py`, `runtime/multiwalker.py`)
+## 7. Multiple walkers: one shared Sidecar (decision D2, Phase 3; `sidecar/multi.py`, `runtime/multiwalker.py`; since R5 shims for `molink/runtime/multi.py`, `molink/runtime/multiwalker.py`)
 
 ZeroMQ takes the place of PLUMED's `WALKERS_MPI`. With `sidecar: {walkers: N}` (N > 1) the Sidecar is a
 `MultiWorker`. N walker MD processes connect to its ROUTER, each as a DEALER with identity `<run_id>/<k>`. The
@@ -312,7 +324,7 @@ back the shared state.
   Without this check, rounds and checkpoint barriers could never meet and the run would hang.
 
 **MD checkpoints with several walkers.**
-- Each walker keeps its last two checkpoints (`state_<step>.json` + `checkpoint_<step>.chk`) and writes one at the
+- Each walker keeps its last two checkpoints (`state_<step>.json` + `checkpoint_<step>.chk`, + `tables_<step>.npz` since 2026-11-27) and writes one at the
   start of a fresh run, so a common resume point exists from the beginning.
 - A crash between walkers writing checkpoint c can leave some walkers at c and others at the previous one.
   `run_walkers` resumes every walker from the newest step that all of them have (`resume_from`). A walker resumed
@@ -341,4 +353,5 @@ back the shared state.
 - `results.jsonl` has one record per round;
 - `stats.json` holds per-walker statistics.
 
-**Supported methods:** those with `on_round`, currently `metad`.
+**Supported methods:** those with `on_round`, currently `metad`.（2026-12-07：`on_round` now exists in `metad`, `string`,
+`opes`, `composite`, `lowrank_opes`; the api (`runtime/api.py`) accepts walkers > 1 only for `metad`, `opes`, `composite`）

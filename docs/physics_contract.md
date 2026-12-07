@@ -1,6 +1,7 @@
 # Physics contract (OpenMM_ES_Plan_v0.3.md §5.3, §11)
 
 This file fixes the semantics that every runtime and backend must reproduce. Each entry gives the evidence it rests on.
+(Condensed 2026-12-07; the full text with the investigation histories is `docs/archive/physics_contract_full_2026-12-07.md`.)
 
 | § | Content | Phase |
 |---|---|---|
@@ -22,9 +23,9 @@ The message-level rules are in `docs/protocol.md`; the decisions D1–D3 are in 
 | distance | \|p₁ − p₀\|, nm | numpy / PLUMED DISTANCE |
 | angle | angle at the middle point between p₀−p₁ and p₂−p₁, [0, π] rad | PLUMED ANGLE (3 atoms) |
 | torsion | (−π, π] rad, periodic, PLUMED TORSION sign convention | G0 (1.2e-11 rad), Phase 1 (5.1e-13) |
-| combine | Σ cᵢ·diff(xᵢ, pᵢ)^nᵢ; diff wraps periodic arguments; output non-periodic; arguments are CVs of the configuration — since 2026-11-20 also combines (nested, evaluated in topological order; cycles and self references refused; user CG2, `docs/design_cvgraph.md` S6). Up to 2026-11-19: geometric arguments only | PLUMED COMBINE `PERIODIC=NO` (a COMBINE may take a COMBINE) |
+| combine | Σ cᵢ·diff(xᵢ, pᵢ)^nᵢ; diff wraps periodic arguments; output non-periodic; arguments are CVs of the configuration, since 2026-11-20 also combines (nested, evaluated in topological order; cycles and self references refused; user CG2, `docs/archive/design_cvgraph.md` S6) | PLUMED COMBINE `PERIODIC=NO` (a COMBINE may take a COMBINE) |
 | group point | mass-weighted center (COM) by default, or geometric center (`center: geometric`, = CENTER) | PLUMED COM / CENTER with `--mc` masses |
-| PBC (`pbc: true`, the default) | minimum image for vectors between points. **Group atoms are made whole by PLUMED's chaining in the given order**, X_i = X_{i-1} + mic(x_i − x_{i-1}) (user decision 2026-11-15 "A"); correct whenever consecutive atoms of the group are less than half a box apart (list atoms in molecule order). Until 2026-11-15 the atoms were unwrapped relative to the group's first atom, which silently broke a molecule whose atoms lie more than half a box from the first atom (DHFR whole-protein gyrate / 600-atom COM distance vs PLUMED, `experiments/2026-11-14_molink_group_timing/RESULTS.md`) | image-invariance test; chain wider than half a box (`tests/torch_backend/test_cvset.py`, `tests/molink/test_molink_gyrate.py`); PLUMED. Ignored for non-periodic Systems |
+| PBC (`pbc: true`, the default) | minimum image for vectors between points. **Group atoms are made whole by PLUMED's chaining in the given order**, X_i = X_{i-1} + mic(x_i − x_{i-1}) (user decision 2026-11-15 "A"); correct whenever consecutive atoms of the group are less than half a box apart (list atoms in molecule order). Before 2026-11-15: unwrapped relative to the group's first atom, wrong for molecules wider than half a box (`experiments/2026-11-14_molink_group_timing/RESULTS.md`) | image-invariance test; chain wider than half a box (`tests/torch_backend/test_cvset.py`, `tests/molink/test_molink_gyrate.py`); PLUMED. Ignored for non-periodic Systems |
 
 **Why cross-molecule CVs need the minimum image:** the CUDA platform passes TorchForce coordinates that have been wrapped back into the box per molecule. See smoke 4 (`experiments/2026-10-15_ala2_smoke`).
 
@@ -39,10 +40,10 @@ Switch: `1/(1+(r/r0)^nn)`, `r0>0` in nm, even integer `nn>=2`. Optional cutoff r
 `0 <= cutoff_start < cutoff`, and multiplies by `(1-t)^3*(1+3*t+6*t²)`, where
 `t=clamp((r²-cutoff_start²)/(cutoff²-cutoff_start²),0,1)`. Value and first/second derivatives of the taper join
 smoothly; value/gradient are exactly zero outside cutoff. This is a different definition from PLUMED D_MAX stretch.
-**PLUMED form without cutoff (2026-11-22, `diagnostics/plumed_driver.py`)**: the switch is PLUMED RATIONAL with MM = 2 NN;
-written as `SWITCH={RATIONAL R_0 NN MM}` (the `R_0= NN= MM=` keyword form of COORDINATION adds an automatic D_MAX where
-the switch is < 1e-5 and was measured 6e-3 off on 600 ala2 pairs); coordination → `COORDINATION GROUPA GROUPB`
-(disjoint groups only), unit-weight contacts → `COORDINATION PAIR`, weighted contacts → `CONTACTMAP … SUM`. Evidence
+**PLUMED form without cutoff (2026-11-22, `diagnostics/plumed_driver.py`)**: the switch is PLUMED RATIONAL with MM = 2 NN,
+written as `SWITCH={RATIONAL R_0 NN MM}` (the `R_0= NN= MM=` keyword form adds an automatic D_MAX where the switch is
+< 1e-5, measured 6e-3 off on 600 ala2 pairs); coordination → `COORDINATION GROUPA GROUPB` (disjoint groups only),
+unit-weight contacts → `COORDINATION PAIR`, weighted contacts → `CONTACTMAP … SUM`. Evidence
 `tests/plumed_driver/test_pairs_plumed.py` (CVs ≤ 3.4e-13, energy 1.6e-11, forces 1.0e-10). With a cutoff: refused.
 Squared-distance evaluation gives finite gradients at coincident atoms; minimum-image branch surfaces remain
 nondifferentiable. Existing PBC conventions apply to every pair independently.
@@ -51,7 +52,7 @@ Complete fixed pair sets are constructed once; shared pair distances are reused 
 pruning or dynamic neighbour list is used. Cost O(P), tensor shapes fixed. Evidence: `tests/torch_backend/test_pairs.py`
 (independent NumPy values, finite differences, PBC, pair counting, cutoff, coincidences, native OpenMM Reference
 energy/forces). TorchScript tested; GPU/CUDA Graph measurements are still pending. Interfaces and restrictions:
-`docs/phase4_initial.md`. Full CV identity on resume is an existing runtime gap, not fixed by this batch.
+`docs/archive/phase4_initial.md`. Full CV identity on resume: §3 Run identity.
 
 **`drmsd` (2026-11-26, `docs/design_drmsd.md`, user "走起"; module 0.8.20).** Explicit unique unordered atom pairs
 (as `contacts`), one reference distance `d0_k > 0` (nm) per pair (`parameters.reference`), optional `squared`
@@ -59,12 +60,12 @@ energy/forces). TorchScript tested; GPU/CUDA Graph measurements are still pendin
 pbc. Gradient `dMSD/dx_j = (2/N)(r_k − d0_k) v_k / r_k`, `dDRMSD = dMSD / (2 DRMSD)`; where the mean is exactly 0 the
 value and the gradient are 0 (Σ(r − d0)∇r is 0 there too). `cv.pairs.drmsd_cv(name, A, B, ref_A, ref_B)` builds the
 all-pairs-between-two-groups form with d0 from reference coordinates. PLUMED: `DRMSD REFERENCE=ref.pdb TYPE=INTER-DRMSD`
-(the two groups as the reference's two TER blocks; `SQUARED` for the mean) — run on the reference host with plumed_all 2026-11-26
+(the two groups as the reference's two TER blocks; `SQUARED` for the mean), run with plumed_all 2026-11-26
 (`experiments/2026-11-26_drmsd/plumed_check/`). MOLINK: kind 7 pair sum with `pcv_fn 1` (term (r − d0)², d0 in the
 pair's `pair_w` slot, weight 1/N) and `pcv_sqrt 1` (geomBias takes the square root), never S2-shared. Evidence
-`tests/molink/test_molink_drmsd.py` (reference host, 19 passed): TorchForce vs numpy and autograd vs FD 1.0e-10; DHFR 16 x 7,
-3,540-pair and squared drmsd, MOLINK mixed / double vs TorchForce double E 5.0e-5, F 2.4e-4 (bounds 2.3e-4 / 7.1e-4);
-mean 0 → value 0, forces 0 on both legs; runner resume bitwise.
+`tests/molink/test_molink_drmsd.py`: TorchForce vs numpy and autograd vs FD 1.0e-10; DHFR 3,540-pair and squared drmsd,
+MOLINK mixed / double vs TorchForce double E 5.0e-5, F 2.4e-4 (bounds 2.3e-4 / 7.1e-4); mean 0 → value 0, forces 0 on
+both legs; runner resume bitwise.
 
 ### 1.2 RMSD and path CVs (Phase 4, 2026-10-19; `docs/rmsd_path.md`)
 
@@ -79,28 +80,26 @@ PBC: atoms made whole by chaining in the given order (PLUMED makeWhole). Non-per
 `.detach()`; stop gradients with `torch.no_grad()` only (`experiments/2026-10-19_rmsd_path/s1.log`). Do not use
 `torch.linalg.eigh` (or other host-syncing linear algebra) in a TorchForce module: it breaks CUDA-graph capture (`s0.log`).
 
-**Known limitation, not fixed (2026-11-01; user decision 2026-11-01).** Trigger: a TorchScript-scripted CVSet (or frozen
-module) containing an OPTIMAL RMSD / PATHMSD with align = displace weights (the repeated-squaring branch,
-`lowest_eigvec4` inlined in `MSDBlock`), first called with grad-requiring positions, then called with plain positions
-**outside** `torch.no_grad()`: the output comes back with `requires_grad=True` (`.numpy()` raises). Not seen with
-unequal weights (Jacobi branch), for plain calls under `torch.no_grad()`, for a standalone call of the scripted
-`lowest_eigvec4`, or when the graph executor's optimization is off from process start (profiling executor off, or
-`_set_graph_executor_optimize(False)`; one process per setting). The mechanism inside TorchScript was not traced.
-Supported call modes: (a) grad-requiring positions (TorchForce, metric readout `metric_from_state`); (b) value-only
-evaluation under `torch.no_grad()` (`evaluate_cvs`). Plain calls outside `no_grad` are unsupported; the resulting error is
-left visible (no `.detach()` workaround, profiling executor not switched off globally). Evidence and scope: in the
-tested inputs and runtime paths no force error was found — gradients after grad → no_grad → grad equal the eager ones
-(`tests/torch_backend/test_rmsd.py::test_alternating_grad_modes` within the 1e4 eps64 floors; measured 2026-11-01: values
-identical, gradients ≤ 1.1e-16 from eager — recorded as evidence, not as an interface requirement), and the DHFR TorchForce probe (graphs on/off, replay on new positions, mixed vs double) agrees
-(`experiments/2026-11-01_perf_S0/RESULTS.md`). Reproduction: `experiments/2026-11-01_perf_S0/repro_requires_grad_leak.py`
-(call modes), `repro_executor_modes.py` (executor dependence); environment openmm_dev: Python 3.12.13, torch 2.12.0,
-OpenMM 8.5.2, CPU float64.
+**Known limitation, not fixed (user decision 2026-11-01).** Trigger: a TorchScript-scripted CVSet (or frozen module)
+containing an OPTIMAL RMSD / PATHMSD with align = displace weights (the repeated-squaring branch, `lowest_eigvec4`
+inlined in `MSDBlock`), first called with grad-requiring positions, then with plain positions **outside**
+`torch.no_grad()`: the output comes back with `requires_grad=True` (`.numpy()` raises). Not seen with unequal weights
+(Jacobi branch), under `torch.no_grad()`, for a standalone scripted `lowest_eigvec4`, or with the graph executor's
+optimization off from process start (profiling executor off or `_set_graph_executor_optimize(False)`, one process per
+setting); the mechanism was not traced. Supported call modes: (a) grad-requiring positions (TorchForce, metric readout
+`metric_from_state`); (b) value-only evaluation under `torch.no_grad()` (`evaluate_cvs`). Plain calls outside `no_grad`
+are unsupported; the error is left visible (no `.detach()` workaround, profiling executor not switched off globally).
+No force error was found in the tested inputs and paths: gradients after grad → no_grad → grad equal the eager ones
+(`tests/torch_backend/test_rmsd.py::test_alternating_grad_modes`, within the 1e4 eps64 floors), and the DHFR TorchForce
+probe (graphs on/off, replay on new positions, mixed vs double) agrees (`experiments/2026-11-01_perf_S0/RESULTS.md`).
+Reproduction: `experiments/2026-11-01_perf_S0/repro_requires_grad_leak.py` (call modes), `repro_executor_modes.py`
+(executor dependence); openmm_dev: Python 3.12.13, torch 2.12.0, OpenMM 8.5.2, CPU float64.
 
-### 1.3 gyrate, position and secondary-structure CVs (Phase 4, 2026-10-25; `docs/cv_gyrate_position_secondary.md`)
+### 1.3 gyrate, position and secondary-structure CVs (Phase 4, 2026-10-25; `docs/archive/cv_gyrate_position_secondary.md`)
 
 `gyrate` = PLUMED GYRATION TYPE=RADIUS: Rg = sqrt(sum_i w_i |x_i - c|^2 / sum_i w_i) over a flat atom list, unit
 weights and the geometric centre by default (`center: geometric`; `center: mass` = MASS_WEIGHTED for both the centre
-and the sum); group PBC rule as everywhere (chaining, §1; until 2026-11-15 relative to the first atom). `position` = PLUMED POSITION, one
+and the sum); group PBC rule as everywhere (chaining, §1). `position` = PLUMED POSITION, one
 scalar CV per component x/y/z (`cv.position_cv`; single atom, or a group = CENTER/COM + POSITION): with `pbc: true`
 the point's coordinate is minimum-imaged against the origin (PLUMED's `pbcDistance(0, x)`); components are
 non-periodic and jump at cell boundaries, as in PLUMED; the box (virial) derivatives PLUMED sets for x/y/z are not
@@ -121,17 +120,17 @@ a box), and a non-periodic System has none (zero box -> NaN). **Second deviation
 periodic image of the second strand - the same configuration with chain B shifted by one box vector gives ab = 0.183
 (compact) vs 0.056 (shifted) in `plumed driver`, the inter-chain pairs simply drop out; (b) OpenMM hands TorchForce
 positions wrapped per molecule, i.e. each chain separately, so inter-chain strand pairs are split in practice and
-PLUMED's rule would make energy / forces depend on OpenMM's wrapping and jump when a chain is rewrapped during MD.
-Measured on a trial of the PLUMED rule (2026-10-28): bonded two-chain protein on CUDA rel dF 3.4e-3 vs 7.8e-12 with
-the always-translate rule. The two rules give identical values whenever no strand pair is split, and always with
-`strands_cutoff` > 0 (A1: ≤ 8.3e-17 vs `plumed driver`); `plumed driver` comparisons of split frames without a
-cutoff differ by design. **Input positions on CUDA are wrapped per OpenMM molecule** (2026-10-28, A2): ANTIBETARMSD measures raw deltas inside
+PLUMED's rule would make energy / forces depend on OpenMM's wrapping and jump when a chain is rewrapped during MD
+(trial of the PLUMED rule, 2026-10-28: bonded two-chain protein on CUDA rel dF 3.4e-3 vs 7.8e-12 with always-translate).
+The two rules give identical values whenever no strand pair is split, and always with `strands_cutoff` > 0
+(A1: ≤ 8.3e-17 vs `plumed driver`); `plumed driver` comparisons of split frames without a cutoff differ by design.
+**Input positions on CUDA are wrapped per OpenMM molecule** (2026-10-28, A2): ANTIBETARMSD measures raw deltas inside
 a strand (no chaining, as PLUMED), so each strand must lie in one molecule (bonded chain) - true for real proteins; a
 bond-less test system gives image-dependent values. Evidence: `experiments/2026-10-25_cv_gyrate_position_secondary/
 RESULTS.md` (numpy reference, TorchScript, frozen TorchForce, finite differences) and
 `experiments/2026-10-28_v1_validation/RESULTS.md` (`plumed driver` values / bias energy / forces, CUDA A2).
 
-### 1.4 hydration (2026-11-01; `docs/cv_hydration.md`)
+### 1.4 hydration (2026-11-01; `docs/archive/cv_hydration.md`)
 
 `hydration`: atoms = (solvent atoms, solute atoms), two disjoint groups of single atoms; N = Σ_i [1 − Π_j (1 − S(r_ij))]
 with r_ij the pair distance (minimum image with `pbc: true`), S = 1 for r ≤ r_on, 0 for r ≥ r_off, and between them the
@@ -143,7 +142,7 @@ equivalent. Backend: the product is exp(Σ log max(q, 1e-30)) (`torch.prod`'s ba
 count, hard limit, CUDA Graph replay) and `experiments/2026-11-01_hydration_cv/RESULTS.md` (stored HSP90 frames vs the
 hard count; production System on CUDA).
 
-### 1.5 Steinhardt q4 / q6 (A6, 2026-11-13; `docs/design_steinhardt.md`)
+### 1.5 Steinhardt q4 / q6 (A6, 2026-11-13; `docs/archive/design_steinhardt.md`)
 
 `q4` / `q6` (l = 4, 6): atoms = (centres,) or (centres, neighbours) - PLUMED `SPECIES` / `SPECIESA` + `SPECIESB`;
 self pairs (the same atom index) never count. Per pair r_ij = x_j - x_i (minimum image with `pbc: true`), weight
@@ -155,15 +154,14 @@ q~_lm(i) = sum_j sigma_ij Y_lm(r_ij / |r_ij|), m = -l..l, Y_lm with PLUMED's nor
 discontinuous when its last neighbour leaves. **The CV is the coordination-weighted mean
 Q = sum_i |q~(i)| / sum_i n_i** (user decision S1 = (b), 2026-11-13): continuous when neighbours leave; equals PLUMED's
 `MEAN` of Q_l(i) when all n_i are equal, otherwise a different (documented) average. If every centre is isolated
-(sum_i n_i = 0) the value and its gradient are 0. Non-periodic, dimensionless. LOCAL_Q4 / LOCAL_Q6 are not
-implemented yet (design step 2). Evidence (`experiments/2026-11-13_steinhardt/RESULTS.md`): numpy (scipy sph_harm_y)
-vs TorchScript values / finite-difference gradients, rotation invariance, fcc / bcc / sc first-shell values; `plumed
-driver` (plumed4dev) Q4 / Q6 with the same switch: Q, PLUMED's MEAN of Q_l(i), restraint energy and forces agree to
-<= 1.6e-10. MOLINK leg: module 0.8.2 (cv_kind 13, every centre x neighbour pair, pairs beyond the cutoff skipped, one
-force row per atom, no atomics); 0.8.3 adds the optional neighbour-list mode (same value and forces bit for bit) and a
-faster evaluation in which each centre's q~ and each atom's force are left-to-right sums over its pairs in a fixed
-gather order (values change from 0.8.2 at rounding level only).
-`local_q4` / `local_q6` (A6 step 2, 2026-11-14; `docs/design_steinhardt.md` §6): q~(i) as above; LOCAL pairs = pairs
+(sum_i n_i = 0) the value and its gradient are 0. Non-periodic, dimensionless. Evidence
+(`experiments/2026-11-13_steinhardt/RESULTS.md`): numpy (scipy sph_harm_y) vs TorchScript values / finite-difference
+gradients, rotation invariance, fcc / bcc / sc first-shell values; `plumed driver` (plumed4dev) Q4 / Q6 with the same
+switch: Q, PLUMED's MEAN of Q_l(i), restraint energy and forces agree to <= 1.6e-10. MOLINK leg: cv_kind 13 (module
+0.8.2; every centre x neighbour pair, pairs beyond the cutoff skipped, one force row per atom, no atomics); since 0.8.3
+an optional neighbour-list mode (same value and forces bit for bit), and each centre's q~ and each atom's force are
+left-to-right sums over its pairs in a fixed gather order (differs from 0.8.2 at rounding level only).
+`local_q4` / `local_q6` (A6 step 2, 2026-11-14; `docs/archive/design_steinhardt.md` §6): q~(i) as above; LOCAL pairs = pairs
 of distinct centres (by atom index) with a second §1.1 switch s' (`local_r0`, even `local_nn`, required
 `local_cutoff_start` < `local_cutoff`). **Q_loc = sum_{i!=j} s'_ij Re<q~(i), q~(j)> / sum_{i!=j} s'_ij |q~(i)| |q~(j)|**
 (user decision S2 = (c), 2026-11-14), Re<x, y> = Re sum_{m=-l..l} conj(x_m) y_m; 0 with zero gradient if the
@@ -174,7 +172,7 @@ unit vectors v_i = q~(i) / |q~(i)|) gives per atom s_i = sum_j s'_ij v_i.v_j / s
 MEAN of s_i, restraint energy and forces <= 4.4e-14 / 1.9e-12 / 4.0e-11; MOLINK module 0.8.4 (cv_kind 13 with
 st_local; LOCAL pairs always all pairs).
 
-### 1.6 trig and cvpath (PTP1B base code B1 / B2, 2026-11-22; `docs/design_ptp1b_base.md` §1 / §2)
+### 1.6 trig and cvpath (PTP1B base code B1 / B2, 2026-11-22; `docs/archive/design_ptp1b_base.md` §1 / §2)
 
 Derived CVs (no atoms; arguments are other CVs; nest with combine in topological order, `cv/selection.py`
 `combine_order`, `DERIVED_KINDS`):
@@ -206,7 +204,7 @@ With d = diff(s, at):
 - κ and at are OpenMM global parameters named `<bias>_<kappa|at>_<cv>`.
 - exp, eps and offset are constants of the module.
 
-## 3. Parameter versions and timing (path A, `runtime/openmm_torchforce.py`)
+## 3. Parameter versions and timing (path A, `runtime/openmm_torchforce.py`; since R5 the segment loop is `molink/runtime/segment.py` `SegmentRunner`, subclassed there)
 
 **Commit point.** All parameter changes happen between `integrator.step(n)` calls, at the boundary step b = context step count.
 
@@ -223,8 +221,7 @@ With d = diff(s, at):
 
 **Segment grid.** Segment boundaries lie on start_step + k·n, where start_step is the step of the fresh start
 (checkpointed). A run whose total is off this grid ends with a short segment; the next `run()` first completes it back
-to the grid (since 2026-10-16, review P1-1; before, every later boundary stayed shifted). A short segment exists only
-at the end of a `run()`.
+to the grid (since 2026-10-16, review P1-1). A short segment exists only at the end of a `run()`.
 
 **Schedules (`update_schedule`).**
 - The value at step t is linear interpolation between knots, held constant outside them. This is the same as PLUMED MOVINGRESTRAINT.
@@ -233,28 +230,30 @@ at the end of a `run()`.
 
 **Restart.**
 - Uses `Context.createCheckpoint` / `loadCheckpoint` plus `state.json` (step, version, parameters, checkpoint file name). Rows and versions written after the checkpoint are truncated on resume.
-- Writing (2026-11-06, `docs/design_async_checkpoint.md`): the checkpoint bytes and `state.json` (compact JSON) are taken at
+- Writing (2026-11-06, `docs/archive/design_async_checkpoint.md`): the checkpoint bytes and `state.json` (compact JSON) are taken at
   the checkpoint boundary; by default (`async_checkpoint`, run key `run.async_checkpoint`) a background thread writes them
-  (same files and order: `.chk` tmp + rename, then `state.json` tmp + rename, pruning last) while the MD continues. At most
+  (same files and order: `.chk` tmp + rename, then `state.json` tmp + rename, pruning last; since 2026-11-27 a Sidecar run's `tables_<step>.npz` between the two, §5 Restart) while the MD continues. At most
   one write is in flight; `run()` returns, and a Sidecar run sends BYE, only after the last write is on disk; a failed write
   is raised at the next checkpoint / the end of `run()`. A crash during a write = a crash before that checkpoint: the
   previous one is resumed (bitwise equal to the uninterrupted run, `tests/restart/test_async_checkpoint.py`).
 - Same platform, DeterministicForces: the resumed run is bitwise identical to the uninterrupted run, including colvar and versions (`tests/restart`).
 - `setPositions` / `setState` is not used. Repeating `setPositions` with identical coordinates changes a DeterministicForces trajectory (path A side finding).
 
+**Hydrogen mass repartitioning (`run.hydrogen_mass_amu`, 2026-12-07; `docs/design_hmr.md`, `runtime/hmr.py`).** Absent = unchanged. Given (> 0 amu), the api repartitions a copy of the System by OpenMM `createSystem(hydrogenMass=...)`'s rule (H of each topology H–heavy bond gets the mass, the bonded atom loses the difference; residues whose atom pairs are all constrained, i.e. SETTLE water, skipped); needs a topology; recorded in run.json. Evidence `tests/api/test_hmr.py` (ala2: masses == createSystem's bitwise, energy / forces equal, api run at 4 fs).
+
 **Trajectory frames (`run.trajectory`, 2026-11-02).** `{every_steps, atoms, file}`: a DCD frame (`runtime/trajectory.py`, the `openmm.app.DCDFile` layout) of the boundary readout's State at the start step and at every boundary with (step − start_step) % every_steps = 0 (every_steps a multiple of n); positions as integrated (not re-wrapped). Not run identity. A resume cuts the file back to the checkpoint step like colvar.dat (the resumed file equals the uninterrupted one byte for byte except the creation-time title, Reference test); a file missing, of another layout or short of frames continues in `<stem>_from<step>.dcd`. Evidence `experiments/2026-11-02_trajectory/RESULTS.md`.
 
-**Run identity on resume (v1 tooling, 2026-10-27; decisions T7/T8/T10 of `docs/design_v1_tool.md`).**
+**Run identity on resume (v1 tooling, 2026-10-27; decisions T7/T8/T10 of `docs/archive/design_v1_tool.md`).**
 - A fresh start writes `identity.json` next to `state.json`: per CV `{kind, resolved atoms, pbc, parameters, units}` (secondary-structure CVs: the resolved `segments`; rmsd/path: the reference arrays as stored), per bias `{kind, cvs, parameters, update_schedule}`, plus `{segment_steps, update_stride, walkers, runner, mode}` and the platform name + precision. No hashes (§6.1 of the plan): the diff is by name.
 - Every resume compares it field by field. Any CV/bias identity field, the segment grid, `update_stride`, the mode or the walker count changed → the resume is refused with a named diff ("CV phi.atoms: [...] != [...]"). A platform/precision change refuses by default; `allow_platform_change=True` continues without the bitwise guarantees (logged). Library versions are not identity — they go to `run.json` (`api.Job`, T9).
 - An output without `identity.json` (predating this) resumes only with `allow_legacy_resume=True`, unchecked as before.
 
 **CV readout (§5.5).**
 - At each boundary: `getState(getPositions=True)`, then the same CVSet graph in float64 on `readout_device`.
-- Value-only readout of large Steinhardt CVs (2026-11-22, `docs/design_readout.md` O1): under `torch.no_grad()` a q4 / q6 / local_q block with more than 65536 pairs evaluates only the pairs whose taper argument t < 1 (dropped pairs have sigma = 0 exactly), so the value equals the all-pairs one up to float64 summation order (measured ≤ 2.7e-16 relative); the grad path (TorchForce forces, string metric) is unchanged. Note: on CUDA the readout's `index_add` sums (pair CVs, Steinhardt) are atomics, so repeated readouts can differ at that level anyway.
+- Value-only readout of large Steinhardt CVs (2026-11-22, `docs/archive/design_readout.md` O1): under `torch.no_grad()` a q4 / q6 / local_q block with more than 65536 pairs evaluates only the pairs whose taper argument t < 1 (dropped pairs have sigma = 0 exactly), so the value equals the all-pairs one up to float64 summation order (measured ≤ 2.7e-16 relative); the grad path (TorchForce forces, string metric) is unchanged. On CUDA the readout's `index_add` sums (pair CVs, Steinhardt) are atomics, so repeated readouts can differ at that level anyway.
 - Each readout is a synchronization point. Its cost scales with 1/n.
 
-## 4. Sidecar timing (Phase 2, `runtime/openmm_torchforce.py` `SidecarRunner`, protocol in `docs/protocol.md`)
+## 4. Sidecar timing (Phase 2, `SidecarRunner`: `molink/runtime/sidecar_runner.py` since R5, subclassed in `runtime/openmm_torchforce.py`; protocol in `docs/protocol.md`)
 
 **What the Sidecar sees.** At every boundary b the MD sends `(step b, time, bias_version_used, cv)`. Here
 `bias_version_used` is the version in force when the CVs of R_b are read, the same as the colvar row (§3). The CVs
@@ -275,7 +274,7 @@ are the §5.5 readout: the same CVSet graph in float64.
 - At an update boundary b the MD waits for RESULT(b) and commits it before the next segment. So the target computed
   from the sample at b governs (b, b + n], the same rule as §3.
 - For the `schedule` method, the target is the same `BiasSpec.scheduled_values(b)` that the local runner uses. The
-  run therefore reproduces the local Phase 1 run bitwise (evidence below).
+  run therefore reproduces the local Phase 1 run bitwise.
 - The start (READY + initial RESULT = version 0) and every checkpoint are also sync points. The MD checkpoint is
   written only after the Sidecar checkpoint at the same step (joint checkpoint).
 
@@ -306,13 +305,13 @@ Version numbers are still assigned by the MD.
     those messages to a new Sidecar.
 
 **Restart.** `state.json` adds the Sidecar checkpoint `(step, seq)` it is consistent with **and that checkpoint's
-state** (protocol esc.v2, decision D3: the Sidecar keeps no checkpoint files), the MD seq and the pending messages. On
+state** (protocol esc.v2, decision D3: the Sidecar keeps no checkpoint files; since 2026-11-27 its arrays in `tables_<step>.npz`, §5 Restart), the MD seq and the pending messages. On
 resume the MD hands the state back in HELLO, the Sidecar rolls back to it, and the pending messages are replayed. The
 Sidecar's statistics and logs are then identical to an uninterrupted run.
 
 **Not done:** local fallback when the Sidecar is late (§5.3 option 2).
 
-## 5. MetaD on path B (Phase 3, `sidecar/methods/metad.py`, `PathBMetaD` and `SidecarRunner` in `runtime/openmm_torchforce.py`)
+## 5. MetaD on path B (Phase 3, `sidecar/methods/metad.py`, `PathBMetaD` and `SidecarRunner` in `runtime/openmm_torchforce.py`; the runner loop is `molink/runtime/sidecar_runner.py` since R5)
 
 **Bias definition** (`kind: metad`, `spec/bias.py`): PLUMED `METAD` with `GRID_*`, diagonal `SIGMA`, `HEIGHT`, `PACE`,
 optional `BIASFACTOR` + `TEMP` (well-tempered). Canonical state = the hills list in deposition order, held by the
@@ -325,13 +324,12 @@ Sidecar. The grid is derived from it (re-adding the hills in order reproduces it
 | Periodic difference | `Value::difference` with `Tools::pbc` (+100 offset rounding) | port |
 | Bias at s for the height | PLUMED's spline on that grid (`GridBase::getValueAndDerivatives`, product-form Hermite with the stored derivatives) | port |
 | WT height | h = h₀·exp(−V(s_b)/(k_B T (γ − 1))), V from the grid **without** hill b; k_B = 0.0083144621 kJ/mol/K (PLUMED's) | `MetaD::getHeight` |
-| Hill centre | the §5.5 float64 readout at b, stored the way PLUMED stores every periodic value: `Value::applyPeriodicity` (min + difference(min, s), plus one period if below min), so it lies in [min, max) | `Value.h` `applyPeriodicity`; review P3 (a CV at +π no longer leaves the grid) |
+| Hill centre | the §5.5 float64 readout at b, stored the way PLUMED stores every periodic value: `Value::applyPeriodicity` (min + difference(min, s), plus one period if below min), so it lies in [min, max) | `Value.h` `applyPeriodicity`; review P3 (a CV at +π stays on the grid) |
 
-Replay against `plumed driver --noatoms` (READ + METAD, same parameters): centres **identical** (0 of 1596 differ;
-before `applyPeriodicity` was ported they differed by up to 2π·ulp(100) = 8.9e-14 rad), heights ≤ 3.8e-14 relative,
-V(s) ≤ 1.7e-12 kJ/mol, dV/ds ≤ 8.5e-12 kJ/mol/rad, each within a derived rounding bound; a case whose hill support
-wraps onto itself (σ 1.2 on 12 bins) is included (`tests/metad/test_metad_grid.py`). On the ala2 run the same holds for
-the hills the MD actually deposited (`tests/metad/test_metad_runner.py` check 2).
+Replay against `plumed driver --noatoms` (READ + METAD, same parameters): centres **identical**, heights ≤ 3.8e-14
+relative, V(s) ≤ 1.7e-12 kJ/mol, dV/ds ≤ 8.5e-12 kJ/mol/rad, each within a derived rounding bound; includes a case whose
+hill support wraps onto itself (σ 1.2 on 12 bins) (`tests/metad/test_metad_grid.py`). The same holds for the hills the
+MD deposited on the ala2 run (`tests/metad/test_metad_runner.py` check 2).
 
 **Deposition steps.** A hill is deposited at every update boundary except the start of a fresh run (PLUMED: no hill on
 the first step, `isFirstStep_`). Update boundaries are every `update_stride` segments (§4), so `pace` must equal
@@ -351,12 +349,10 @@ Version records give the activation step b + 1 and `produced_at_step` b. The col
 force at R_b. The hill of the last boundary of a run is deposited but its commit (at T + 1) is pending; it is stored in
 the checkpoint (`lag_pending`) and done by the next `run()`.
 
-Evidence (`tests/metad/test_metad_runner.py`, ala2, CUDA mixed, DeterministicForces):
-- strict Sidecar run == a local reference written in the test (commit after `step(1)`) bitwise; the same reference
-  committing at b (one force evaluation early) diverges at the first boundary after the first hill (0.66 nm by step
-  1000), so the test resolves a one-step timing error;
-- the MD's committed table == the Sidecar grid at every node (≤ 1.5e-14 kJ/mol; 1D and 3D tables also checked,
-  `test_metad_grid.py`).
+Evidence (`tests/metad/test_metad_runner.py`, ala2, CUDA mixed, DeterministicForces): strict Sidecar run == a local
+reference committing after `step(1)` bitwise; committing at b (one force evaluation early) diverges at the first
+boundary after the first hill, so the test resolves a one-step timing error; the MD's committed table == the Sidecar
+grid at every node (≤ 1.5e-14 kJ/mol; 1D and 3D tables also checked, `test_metad_grid.py`).
 
 **Table interpolation (v0.3 §7.2).** The MD force comes from OpenMM's periodic cubic spline through the grid values;
 PLUMED's force comes from its own Hermite form with the stored derivatives. Both differ from the exact kernel sum
@@ -365,11 +361,15 @@ between nodes. ala2 run, 20 hills, grid 60 × 50, σ = 0.35/0.30, 400 random poi
 (rms 1.3e-2), with max |dV/ds| 12.7. So the table force is not PLUMED's force; it is closer to the exact sum here.
 This is a stated difference, not a bug; it shrinks with the grid spacing.
 
-**Restart.** The active table is MD state (it is not in the OpenMM checkpoint): `state.json` stores it, with the
-Sidecar state (hills) and a commit pending at b + 1. On resume the table is set before stepping; the pending commit's
-target comes from the Sidecar's READY (the target of its restored state); in strict mode its `update_id` is checked
-against the one recorded in the MD checkpoint. MD crash with a pending commit, Sidecar crash + relaunch, and extending
-a finished run are bitwise equal to the uninterrupted run (strict).
+**Restart.** The active table is MD state (it is not in the OpenMM checkpoint); it is saved with the Sidecar state
+(hills) and a commit pending at b + 1. Storage (since 2026-11-27, noted 2026-12-07): every float64-array table — the
+MOLINK leg's active table, the tables and kernels in the Sidecar state — is written to `tables_<step>.npz` with the
+checkpoint, state.json keeps `{"$npz": key}` placeholders and `sidecar.tables_file`; the TorchForce `PathBMetaD` active
+table is a list and stays in state.json (`molink/runtime/sidecar_runner.py` `_checkpoint_arrays`,
+`docs/design_boundary_binary.md` C2). On resume the table is set before stepping; the pending commit's target comes
+from the Sidecar's READY (the target of its restored state); in strict mode its `update_id` is checked against the one
+recorded in the MD checkpoint. MD crash with a pending commit, Sidecar crash + relaunch, and extending a finished run
+are bitwise equal to the uninterrupted run (strict).
 
 **async-lagged MetaD.** At b + 1 the MD commits the newest table received so far (produced at p ≤ b); intermediate
 tables may be skipped (the table always contains every hill received). A different protocol from strict (§5.3).
@@ -382,7 +382,7 @@ table at R_{b+1}; the runner logs a warning for any CustomIntegrator.
 (e.g. another sigma, which would silently reinterpret the stored hills) is refused with `CONFIG_MISMATCH`. A path A
 `update_schedule` cannot be combined with method `metad` (one method per Sidecar): refused at start.
 
-**Non-periodic CVs (2026-10-19; user decisions N1–N4, `docs/design_nonperiodic_tables.md`; evidence
+**Non-periodic CVs (2026-10-19; user decisions N1–N4, `docs/archive/design_nonperiodic_tables.md`; evidence
 `experiments/2026-10-19_nonperiodic_tables/RESULTS.md`).**
 
 | Item | Contract | Evidence |
@@ -397,8 +397,8 @@ table at R_{b+1}; the runner logs a warning for any CustomIntegrator.
 
 **FES (V6, `experiments/2026-10-19_wtmetad_fes/RESULTS.md`):** strict WT-MetaD on the exact x of the analytic double
 well (barrier 8 kT), 32 replicas × 8 ns: the c(t)-reweighted FES equals the exact F(x) within statistical error over
-U ≤ 12 kT (RMSE 0.037 kJ/mol, rms z 1.05; a 1 kJ/mol barrier error would be ~8× the 3-SE resolution). The bias
-estimate −γ/(γ−1)V deviates by up to 0.56 kJ/mol on the steep sides (finite-σ smoothing suspected, not verified).
+U ≤ 12 kT (RMSE 0.037 kJ/mol, rms z 1.05). The bias estimate −γ/(γ−1)V deviates by up to 0.56 kJ/mol on the steep
+sides (finite-σ smoothing suspected, not verified).
 
 **Stated differences (V4, `v4.log`; 1D, grid [−1, 1]/80, σ = 0.05 = 2 dx, 299 WT hills, max |dV/ds| 121
 kJ/mol/nm), vs the exact truncated-kernel sum:**
@@ -410,10 +410,9 @@ kJ/mol/nm), vs the exact truncated-kernel sum:**
   7.5; MD − PLUMED up to 0.07 kJ/mol and 18 kJ/mol/nm in that cell. Beyond one cell both are exactly constant.
 
 **Limits.** Periodic CVs need the grid [−π, π]; non-periodic CVs as above; no mixing. 1–3 CVs. One MetaD bias per run.
-Multiple walkers: §6. `state.json` grows with the hills and carries two copies of the
-table (active and the Sidecar's last target): 373 KB for a 101 × 101 grid with 60 hills.
+Multiple walkers: §6. `state.json` grows with the hills (they stay there; the tables' storage: Restart above).
 
-### 5.1 OPES_METAD on path B (Phase 4, 2026-10-20; `sidecar/methods/opes.py`, method `opes`; design `docs/design_opes.md`, decisions P1–P4)
+### 5.1 OPES_METAD on path B (Phase 4, 2026-10-20; `sidecar/methods/opes.py`, method `opes`; design `docs/archive/design_opes.md`, decisions P1–P4)
 
 `kind: opes_metad` = PLUMED OPES_METAD with fixed SIGMA (P1). Canonical state = the compressed kernels (height, centre,
 σ) in PLUMED's order + counter, sum_weights, sum_weights², Zed; it travels in the Sidecar state (D3), exact restart.
@@ -424,19 +423,30 @@ table (active and the Sidecar's last target): 373 KB for a 101 × 101 grid with 
 | V and weight | V = kT(1−1/γ) log(P/Z + ε), P = Σ kernels / sum_weights, **summed directly** (no grid); log weight at boundary b = V_b(s_b)/kT before kernel b | O-V1: every kernel, V, rct, zed, neff vs `plumed driver` within 10× measured rounding noise; nker identical |
 | Deposition, timing | as MetaD (§5): every update boundary except the start of a fresh run; kernel b in the table committed at b + 1 (D1); pace = segment_steps × update_stride | O-V3: strict == local lag-1 reference bitwise; lag 0 diverges at the first boundary after the first kernel |
 | σ, height, compression, Zed | σ = σ₀ (N_eff (d+2)/4)^{−1/(4+d)} unless FIXED_SIGMA, ≥ SIGMA_MIN; h = w Π σ₀/σ; merge into the nearest kernel (distance in its σ) below the threshold, recursively unless RECURSIVE_MERGE_OFF, periodic centres via `bringBackInPbc`; Zed by PLUMED's full or delta-kernel sum | O-V1 incl. merge decisions; negative controls ≥ 1.7e5× the tolerance |
-| MD table | V at the grid nodes (user grid, P3), path B rules of §5 (periodic [−π, π], clamp, readout outside the grid stops the run, no mixing); table name `opes_<bias>` | O-V2 (nodes = direct sum 4.4e-16), O-V3 (outside-grid stop), GPU smoke |
+| MD table | V at the grid nodes (user grid, P3), path B rules of §5 (periodic [−π, π], clamp, readout outside the grid stops the run, no mixing); table name `opes_<bias>`. MOLINK leg, 2-D non-periodic opes_metad / opes_explore (since module 0.8.22, noted 2026-12-07): the Sidecar sends `{kernels, zed, kdenorm}` instead of node values and builds no table, the module computes the table on the GPU; `OM_ES_OPES_TABLE=cpu` (default `gpu`) or `OM_ES_TABLE_FIT=host` restores node values (`sidecar/methods/opes.py` `opes_gpu_table_on`, `docs/design_opes_gpu_table.md`) | O-V2 (nodes = direct sum 4.4e-16), O-V3 (outside-grid stop), GPU smoke |
 
 **Stated differences (O-V2, `experiments/2026-10-20_opes/RESULTS.md`).** (1) PLUMED's force is not −dV/ds: it
 differentiates the shifted kernel as −d/σ·(shifted value); the gap kT(1−1/γ)/(q Z KDEnorm)·Σ h e^{−c²/2} d/σ
 (q = P/Z + ε) is verified to 1e-13, and since e^{−c²/2} = ε by default it is of the order of the force where q ~ ε
 (unexplored regions). (2) V has a derivative jump at each kernel cutoff; the table (a spline of V) smooths it. Double
 well, 80 bins: table dV/dx − exact ≤ 6.8 kJ/mol/nm where q > 1e3 ε (max |dV/dx| 215), ≤ 45 where q < 10 ε; PLUMED's
-force − exact ≤ 0.58 and ≤ 60 there. **FES effect (O-V4, 2026-10-20, `experiments/2026-10-20_opes_fes/RESULTS.md`):** on the double well (8 kT, 32 × 8 ns) the reweighted FES equals the exact F within statistical error (RMSE 0.028 kJ/mol, rms z 0.81), and reweighting with the table instead of the direct sum changes it by ≤ 0.016 kJ/mol (half its SE): not visible at FES level there.
+force − exact ≤ 0.58 and ≤ 60 there. **FES effect (O-V4, `experiments/2026-10-20_opes_fes/RESULTS.md`):** on the double
+well (8 kT, 32 × 8 ns) the reweighted FES equals the exact F within statistical error, and reweighting with the table
+instead of the direct sum changes it by ≤ 0.016 kJ/mol (half its SE): not visible at FES level there.
 
 **Limits.** No ADAPTIVE σ, NLIST, EXCLUDED_REGION, EXTRA_BIAS, CALC_WORK (P1/P2); EXPLORE is its own kind since 2026-11-18 (§5.1c). Several walkers: since 2026-11-23 (1120-08, `on_round` = PLUMED WALKERS_MPI; §6).
-The Sidecar rebuilds the whole table at every deposition (Z and KDEnorm change V everywhere). Since 2026-11-02 each kernel is evaluated only in its cutoff box (O(kernels × box) instead of O(nodes × kernels)), summed per node in kernel order, so the table is still a deterministic function of the kernel list; it differs from the previous full sum by ≤ 3.6e-15 kJ/mol (`experiments/2026-11-02_perf_sidecar/RESULTS.md`). Since 2026-11-25 (user "修一修") the kernels are cut into blocks of 128 by index; each block's per-node sum runs in kernel order and is cached, the table sums the blocks in order, and an update recomputes only the blocks whose kernels changed (merge: one block; deletion by a recursive merge: the later blocks; new kernel: the last block). Still a deterministic function of the kernel list (cached == rebuilt from the state, bit for bit), differing from the single-sequence sum at the rounding level (≤ 2 (n − 1) eps relative in P, measured ≤ 7.2e-16; `tests/opes/test_opes_table_blocks.py`). The 50 ns PTP1B pilot state (2,390 kernels, 219 × 317 nodes): 37–86 ms per full rebuild → 2.8–4.9 ms per update on 181 (`experiments/2026-11-25_ptp1b_job_async/RESULTS.md`).
+The Sidecar rebuilds the table at every deposition (Z and KDEnorm change V everywhere): each kernel is evaluated only in
+its cutoff box (since 2026-11-02, `experiments/2026-11-02_perf_sidecar/RESULTS.md`); the kernels are cut into blocks of
+128 by index, each block's per-node sum runs in kernel order and is cached, the table sums the blocks in order, and an
+update recomputes only the blocks whose kernels changed (merge: one block; deletion by a recursive merge: the later
+blocks; new kernel: the last block) (since 2026-11-25, user "修一修"). The table is a deterministic function of the
+kernel list (cached == rebuilt from the state, bit for bit), differing from a single-sequence sum at the rounding level
+(≤ 2 (n − 1) eps relative in P; `tests/opes/test_opes_table_blocks.py`; PTP1B timing
+`experiments/2026-11-25_ptp1b_job_async/RESULTS.md`).
 
-### 5.1f Composite: several adaptive table biases in one method (2026-11-23; `sidecar/methods/composite.py`, method `composite`, `PathBMulti`; design `docs/design_multibias.md` §2, built on the §5 suggestions)
+**lowrank_opes (2026-12-07; `kind: lowrank_opes`, method `lowrank_opes`, `sidecar/methods/lowrank_opes.py`; `docs/design_lowrank_opes.md`).** V(s) = kT(1−1/γ) ln(p(s)/Z + ε) with the OPES_METAD constants, no grid, any number of CVs; p = a mixture of R non-negative CP components in K local frames (1-D Gaussian bases), fitted by streaming weighted EM (weight e^{V_b(s_b)/kT}), frames frozen after `freeze_after`. Timing as §5.1 (b + 1 active); target `{bias: {mu, Q, pi, w, zed}}`. MD: `PathBLowRank` (`runtime/openmm_torchforce.py`, CustomCVForce of TorchForce CVs, 1-D factor tables + global parameters). The api refuses the MOLINK leg and walkers > 1. Tests `tests/opes/test_lowrank_*.py`.
+
+### 5.1f Composite: several adaptive table biases in one method (2026-11-23; `sidecar/methods/composite.py`, method `composite`, `PathBMulti`; design `docs/archive/design_multibias.md` §2, built on the §5 suggestions)
 
 `sidecar: {method: composite}` with 1–4 biases of kind `opes_metad` / `metad` (config order = component order).
 
@@ -449,11 +459,11 @@ The Sidecar rebuilds the whole table at every deposition (Z and KDEnorm change V
 | State, restart | Sidecar state {components: {bias: state}} in the MD checkpoint (D3); logs `hills_<bias>.jsonl` | MD crash with a pending commit + resume bitwise (Reference and MOLINK CUDA) |
 | Errors | any component's MethodError (e.g. CV outside its grid) stops the run | — |
 | Reweighting | `opes_dg`: w = exp((Σ_k V_k^final + U_static)/kT), OPES components only (MetaD needs c(t), refused) | `tests/analysis` composite: identity to 1e-9 |
-| Frozen component (2026-11-25) | `sidecar.frozen_after_step: {bias: N}`: that component deposits only at update steps ≤ N, then its table stays; the others go on. N is in the Sidecar state (a resume with another N refuses) and in the identity (`biases.<bias>.frozen_after_step`, only when set). Names must be components, N an integer ≥ 0 | oy frozen after 300: kernels at 100 / 200 / 300 only, ox all 20; colvar and ox kernels up to 400 = the unfrozen run bitwise; MD crash after the freeze + resume bitwise; changed N and a non-component name refused (`tests/opes/test_composite_runner.py::test_frozen_component`, Reference) |
+| Frozen component (2026-11-25) | `sidecar.frozen_after_step: {bias: N}`: that component deposits only at update steps ≤ N, then its table stays; the others go on. N is in the Sidecar state (a resume with another N refuses) and in the identity (`biases.<bias>.frozen_after_step`, only when set). Names must be components, N an integer ≥ 0 | colvar and the other component's kernels = the unfrozen run bitwise; MD crash after the freeze + resume bitwise; changed N and a non-component name refused (`tests/opes/test_composite_runner.py::test_frozen_component`, Reference) |
 
 **Limits.** Several walkers: §6 "Composite"; no OPES_EXPLORE / VES / OPES_EXPANDED / PBMetaD / eABF components; on the MOLINK leg the static biases stay in PathAMolink's own Force (no CVGraph S1 merge, which would put them in every table module). Evidence: `experiments/2026-11-23_opes_multiwalker/RESULTS.md`, `tests/opes/test_composite_runner.py`, `tests/molink/test_molink_composite.py`, `tests/analysis/test_opes_dg.py`.
 
-### 5.1c OPES_METAD_EXPLORE on path B (2026-11-18; `sidecar/methods/opes_explore.py`, method `opes_explore`; design `docs/design_opes_explore.md`, decisions OE1–OE5)
+### 5.1c OPES_METAD_EXPLORE on path B (2026-11-18; `sidecar/methods/opes_explore.py`, method `opes_explore`; design `docs/archive/design_opes_explore.md`, decisions OE1–OE5)
 
 `kind: opes_explore` = PLUMED OPES_METAD_EXPLORE (`OPESmetad.cpp`, `mode::explore`) with FIXED_SIGMA (OE3). Same
 kernel list / compression / Zed / table machinery as §5.1 (`OPESExploreMethod` subclasses `OPESMethod`); the
@@ -476,14 +486,13 @@ counter at every PACE (:1081–1089) — a different algorithm; our replay alway
 table in the module, the same spec code `_init_table_spec`; crash-resume bitwise, final table vs TorchForce within 3× its
 mixed-vs-double noise, `experiments/2026-11-18_molink_new_tables`).
 
-Evidence: OE-V1 (`tests/opes_explore/test_opes_explore_replay.py`, `plumed driver --noatoms` OPES_METAD_EXPLORE; 6
+Evidence: OE-V1 (`tests/opes_explore/test_opes_explore_replay.py` vs `plumed driver --noatoms` OPES_METAD_EXPLORE; 6
 cases incl. compression / recursive merge / non-periodic): centres, σ, heights identical, other quantities ≤ 8.9e-15
-(recorded on a cluster node with `plumed_all`; re-run 2026-11-18 on the reference host with `plumed4dev`:
-`tests/opes_explore` 14 passed); OE-V2/V3 (Reference): table = direct sum at the nodes, strict == local lag-1 bitwise,
+(plumed_all and plumed4dev); OE-V2/V3 (Reference): table = direct sum at the nodes, strict == local lag-1 bitwise,
 crash-resume bitwise, outside-grid stop; ala2 CUDA smoke via api.Job incl. resume (`experiments/2026-11-18_opes_explore`).
 Not done: OE-V4 (exploration speed vs reweighted-FES error, long run).
 
-### 5.1d VES_LINEAR_EXPANSION on path B (2026-11-18; `sidecar/methods/ves.py`, method `ves`; design `docs/design_ves.md`, V1–V6 + §7)
+### 5.1d VES_LINEAR_EXPANSION on path B (2026-11-18; `sidecar/methods/ves.py`, method `ves`; design `docs/archive/design_ves.md`, V1–V6 + §7)
 
 `kind: ves` = PLUMED VES_LINEAR_EXPANSION (BF_LEGENDRE for non-periodic CVs, BF_FOURIER for periodic ones, unscaled)
 + OPT_AVERAGED_SGD (diagonal Hessian) + TD_UNIFORM or TD_WELLTEMPERED. 1–3 CVs. The MD sees V = Σ ā_i f_i(s) as a path B
@@ -506,7 +515,7 @@ would). **Limits.** One walker; TorchForce and (since 2026-11-18) MOLINK legs, t
 EXP_DECAYING_AVER, OPTIMIZATION_THRESHOLD, SCALED, other BF_/TD_/OPT_, COEFFS files. Evidence:
 `experiments/2026-11-18_ves/RESULTS.md`.
 
-### 5.1e OPES_EXPANDED (umbrella line) on path B (2026-11-18; `sidecar/methods/opes_expanded.py`, method `opes_expanded`; design `docs/design_opes_expanded.md`, EX1–EX6 + §7)
+### 5.1e OPES_EXPANDED (umbrella line) on path B (2026-11-18; `sidecar/methods/opes_expanded.py`, method `opes_expanded`; design `docs/archive/design_opes_expanded.md`, EX1–EX6 + §7)
 
 `kind: opes_expanded` = PLUMED OPES_EXPANDED with one ECV_UMBRELLAS_LINE embedded (the CVs and umbrella parameters are
 given directly; PLUMED's ARG would be the ECV components). 1–3 CVs. Table `opesexp_<bias>` on a user grid (PathBMetaD
@@ -525,7 +534,7 @@ walker; TorchForce and (since 2026-11-18) MOLINK legs (`experiments/2026-11-18_m
 LINEAR / CUSTOM / UMBRELLAS_FILE ECVs, LOWER_HALF_ONLY, WALKERS_MPI, DELTAFS / STATE files. Evidence:
 `experiments/2026-11-18_opes_expanded/RESULTS.md`.
 
-### 5.1b PBMetaD on path B (2026-11-18; `sidecar/methods/pbmetad.py`, method `pbmetad`, `PathBPBMetaD`; design `docs/design_pbmetad.md`, decisions PB1–PB5)
+### 5.1b PBMetaD on path B (2026-11-18; `sidecar/methods/pbmetad.py`, method `pbmetad`, `PathBPBMetaD`; design `docs/archive/design_pbmetad.md`, decisions PB1–PB5)
 
 `kind: pbmetad` = PLUMED PBMETAD (`src/bias/PBMetaD.cpp`) with GRID_*, fixed SIGMA per CV, one shared HEIGHT, optional
 BIASFACTOR; TEMP is required (kT enters the combination). Canonical state = the hills of every family (CV) in
@@ -542,12 +551,12 @@ deposition order, held by the Sidecar (D3); the grids are derived (re-adding the
 
 **Limits.** One walker (PB4); no ADAPTIVE, TAU, SELECTOR, PF, INTERVAL, grid-less mode (PB1–PB3); TorchForce leg, and since 2026-11-18 the MOLINK
 leg (`PathBPBMolink`, module 0.8.7 `pb_*` families: the same bmin-shifted sum with the softmax force written directly,
-N <= 64; `docs/design_pbmetad_molink.md`, `experiments/2026-11-18_pbmetad_molink/RESULTS.md`). The table interpolation differences of §5 apply per
+N <= 64; `docs/archive/design_pbmetad_molink.md`, `experiments/2026-11-18_pbmetad_molink/RESULTS.md`). The table interpolation differences of §5 apply per
 family. E underflows only if every V_i/kT > ~745 (§3.6 of the design). Evidence: `experiments/2026-11-18_pbmetad/RESULTS.md`.
 
-### 5.2 Subsampled eABF + CZAR on path B (Phase 4, 2026-10-20; `sidecar/methods/eabf.py`, `PathBEABF`, method `eabf`; design `docs/design_abf.md`, decisions A1–A6)
+### 5.2 Subsampled eABF + CZAR on path B (Phase 4, 2026-10-20; `sidecar/methods/eabf.py`, `PathBEABF`, method `eabf`; design `docs/archive/design_abf.md`, decisions A1–A6)
 
-`kind: eabf`, one CV (A3) or two CVs (2026-11-03, `docs/design_abf_2d.md`, decisions B1–B6; three are refused).
+`kind: eabf`, one CV (A3) or two CVs (2026-11-03, `docs/archive/design_abf_2d.md`, decisions B1–B6; three are refused).
 PLUMED DRR semantics (2.10 `src/drr`) except where stated; no PLUMED oracle (the local build has no DRR action).
 
 | Item | Contract | Evidence |
@@ -569,21 +578,28 @@ PLUMED DRR semantics (2.10 `src/drr`) except where stated; no PLUMED oracle (the
 - Bias table: `Continuous2DFunction` on the bin-edge nodes ((n₁+1)×(n₂+1), first CV fastest), U = the least-squares
   potential of the ABF bias field bᵢ = factorᵢ⟨fᵢ⟩ (`GradientIntegrator`: node Laplacian, Neumann / periodic, U(node 0)
   = 0, factorised once, direct solve). **Only the conservative part of PLUMED's per-bin bias force acts on λ (B2).**
-  Evidence B-V2: second order (error ratio 3.7–4.0 per halving), pure curl → |U| ≤ 1.7e-3 of a same-size gradient
-  field's 0.99, 1D = cumulative sum, deterministic; 3–5 ms per solve at 36×36–64×64.
+  Evidence B-V2: second order, pure curl → |U| ≤ 1.7e-3 of a same-size gradient field's, 1D = cumulative sum,
+  deterministic.
 - Output: the CZAR gradient is not integrated during a run (B5); `czar_fes_2d` integrates it offline on the sampled
   bins (largest connected set).
 - Evidence B-V3 / B-V4: forces vs analytic with a bilinear table E ≤ 4.5e-13, F ≤ 1.2e-12 (with walls and clamp);
-  periodic nodes 5.7e-14, FD 2.5e-6 of |F| 527; strict == local lag-1 reference bitwise, lag 0 diverges; MD crash +
-  resume bitwise; the 1D run is bitwise unchanged by the 2D code. `tests/eabf/test_eabf_2d.py`,
-  `experiments/2026-11-03_eabf_2d/RESULTS.md`. FES-level check (B-V6, 2026-11-04, MullerBrown2D, 0.05 nm bins): **not matched** (CZAR gradient RMSE 37.9 kJ/mol/nm, rms z 30); most of it is the CZAR stencil's discretisation error on a grid twice as coarse as the narrowest well, the rest (rms z ≈ 10) is not attributed: the two-CV CZAR is not validated at the FES level (`experiments/2026-11-04_eabf_2d_fes/RESULTS.md`). Repeated on a smooth curved double well (wells 1.8–3 bins wide; `experiments/2026-11-04_eabf_2d_fes_v2/RESULTS.md`): CZAR gradient consistent with ∇U near the SE level (rms z 1.29; 1.13 vs the stencil's unbiased limit); the offline FES is within 0.065 kJ/mol on the low-energy core and 0.29 kJ/mol (max 1.1) over U ≤ 12 kJ/mol with each replica's own mask (rms z 2.6); integrated over one mask common to all replicas (bins with >= 5 samples in each; N picked after trying 1 and 5) the FES agrees within statistical error (RMSE 0.089 kJ/mol, rms z 1.13). Offline FES of several replicas should therefore use a common mask that leaves out bins with very few samples. `czar_fes_2d(methods, min_count)` does this since 2026-11-04 (a list of replicas → one common mask; min_count has no default); with it the barrier +1 kJ/mol control gives rms z 5.2 vs 1.13 for the exact FES.
+  strict == local lag-1 reference bitwise, lag 0 diverges; MD crash + resume bitwise; the 1D run is bitwise unchanged
+  by the 2D code. `tests/eabf/test_eabf_2d.py`, `experiments/2026-11-03_eabf_2d/RESULTS.md`.
+- FES level (B-V6, 2026-11-04): on MullerBrown2D (0.05 nm bins) **not matched** — mostly the CZAR stencil's
+  discretisation error on a grid twice as coarse as the narrowest well, the rest not attributed; the two-CV CZAR is not
+  validated at the FES level there (`experiments/2026-11-04_eabf_2d_fes/RESULTS.md`). On a smooth curved double well
+  (`experiments/2026-11-04_eabf_2d_fes_v2/RESULTS.md`) the offline FES integrated over one mask common to all replicas
+  (bins with >= 5 samples in each) agrees within statistical error (RMSE 0.089 kJ/mol, rms z 1.13; barrier +1 kJ/mol
+  control rms z 5.2); per-replica masks do not. **Offline FES of several replicas must use a common mask that leaves out
+  bins with very few samples:** `czar_fes_2d(methods, min_count)` does this since 2026-11-04 (a list of replicas → one
+  common mask; min_count has no default).
 
 **Stated differences from PLUMED DRR:** statistics only at segment boundaries (FULLSAMPLES counts boundary samples);
 λ integrated by the system's integrator (its temperature and friction, not DRR's FRICTION / EXTTEMP); the bias acts
 through a spline of its integral (PLUMED applies the piecewise-constant force directly); periodic closure of the table.
 FES-level check (A-V4, double well 8 kT, 32 × 48 ns, `experiments/2026-10-20_eabf_fes/RESULTS.md`): the CZAR FES
-equals the exact F within statistical error (RMSE 0.020 kJ/mol, rms z 0.50, resolution 3 SE ≈ 0.11 kJ/mol); naive ABF
-over λ deviates up to 4.8 kJ/mol and equals the spring-convolved A_λ within its SE (the expected finite-κ bias).
+equals the exact F within statistical error; naive ABF over λ deviates up to 4.8 kJ/mol and equals the
+spring-convolved A_λ within its SE (the expected finite-κ bias).
 
 ## 6. Multiple walkers (Phase 3, decision D2: one shared Sidecar, ZeroMQ instead of MPI; protocol in `docs/protocol.md` §7)
 
@@ -618,47 +634,38 @@ bias: the Sidecar's hills.
 
 **Evidence.**
 - `tests/metad/test_metad_grid.py`: 3 walkers × 149 rounds of `MetaDMethod.on_round` vs `mpirun -np 3 plumed
-  driver --multi 3` with WALKERS_MPI. Centres identical; heights ≤ 2.5e-16 relative (rounding bound 3.3e-12).
-  Without rounds (each height after the previous walker's hill) the heights move by 6.6e-2.
-- `tests/protocol/test_multiwalker.py`, 3 fake walkers:
-  - rounds equal the in-process reference;
-  - Sidecar kill + relaunch: each walker resyncs exactly once and the hills are identical;
-  - a lost RESULT re-attaches only that walker, with identical hills;
-  - a walker behind the shared state is refused, at the start barrier and at re-attach;
-  - walkers with different run layouts are all refused;
-  - async + relaunch: no false conflict, every (step, walker) hill once.
-- `tests/metad/test_metad_multiwalker.py`, 2 ala2 walkers as processes started by the launcher:
-  - strict equals a local two-Context reference bitwise;
-  - hills vs `plumed driver --multi 2` WALKERS_MPI: identical (centres and heights);
-  - a walker crash + resume of all walkers and a Sidecar crash + relaunch are both bitwise equal to the
-    uninterrupted run;
-  - walkers left at different checkpoints (225 and 150) are resumed from 150, bitwise equal to the uninterrupted run;
-  - async: every (step, walker) hill exactly once, also after a walker crash and rerun.
+  driver --multi 3` with WALKERS_MPI: centres identical, heights within the rounding bound; without rounds the heights
+  move by 6.6e-2 (negative control).
+- `tests/protocol/test_multiwalker.py` (3 fake walkers): rounds equal the in-process reference; Sidecar kill + relaunch
+  resyncs each walker exactly once with identical hills; a lost RESULT re-attaches only that walker; a walker behind
+  the shared state is refused (start barrier and re-attach); walkers with different run layouts are all refused;
+  async + relaunch: no false conflict, every (step, walker) hill once.
+- `tests/metad/test_metad_multiwalker.py` (2 ala2 walker processes started by the launcher): strict == a local
+  two-Context reference bitwise; hills == `plumed driver --multi 2` WALKERS_MPI; walker crash + resume of all walkers,
+  Sidecar crash + relaunch, and walkers left at different checkpoints (resumed from the older one) are all bitwise
+  equal to the uninterrupted run; async: every (step, walker) hill exactly once, also after a walker crash and rerun.
 
 **OPES_METAD (2026-11-23, 1120-08, `OPESMethod.on_round`).** strict = PLUMED OPES_METAD with WALKERS_MPI
 (`OPESmetad.cpp:1007-1235`): in each round every walker's log weight is its V(s_w) under the bias before the round;
 sum_weights / sum_weights² grow by the sum over walkers and the counter by the number of walkers (so N_eff and the
 rescaled σ are common); kernels are added in walker order with compression; Zed is recomputed once after the round.
 async: each walker's kernel as its sample arrives (a single-walker update each). Timing, barrier and restart as for
-MetaD above. Evidence: `tests/opes/test_opes_multiwalker_replay.py` vs `mpirun -np N plumed driver --multi N` (3
-cases: centres identical, the rest within 10× the measured rounding noise; sequential deposition as negative control
-6.06 relative height change); `tests/opes/test_opes_multiwalker_runner.py`, 2 ala2 walker processes (CUDA mixed):
-strict == local reference bitwise, walker crash + resume and Sidecar crash + relaunch bitwise, async each
-(step, walker) kernel once.
+MetaD above. Evidence: `tests/opes/test_opes_multiwalker_replay.py` vs `mpirun -np N plumed driver --multi N` (centres
+identical, the rest within 10× the measured rounding noise; sequential deposition as negative control);
+`tests/opes/test_opes_multiwalker_runner.py`, 2 ala2 walker processes (CUDA mixed): strict == local reference bitwise,
+walker crash + resume and Sidecar crash + relaunch bitwise, async each (step, walker) kernel once.
 
 **Composite (2026-11-25, `CompositeMethod.on_round`).** Each round goes to
 every component (config order) marked as updates only where the step is a multiple of its PACE and ≤ its
 `frozen_after_step` (one round = one step: a component takes the whole round or none), through the component method's
 own `on_round` (OPES as above, MetaD as above); components do not see each other (= two PLUMED bias actions, each with
-WALKERS_MPI). strict / async, barrier and restart as above. Evidence (reference host): `tests/opes/test_composite_multiwalker_runner.py`,
-2 ala2 walker processes, OPES on phi (PACE 50) + well-tempered MetaD on psi (PACE 100), CUDA mixed: strict == local
-OPESMethod + MetaDMethod given the filtered rounds, bitwise (positions, velocities, 24 kernels, 12 hills); each component
-vs `plumed driver --multi 2` WALKERS_MPI on the run's samples: differences 0; walker crash + resume bitwise; frozen
-component on synthetic rounds takes no walker's samples after its step; with op frozen after 300 in the real 2-walker
-run (RTX 5090 host, 2026-11-25): strict == the local reference with the same freeze bitwise, walker crash after the
-freeze + resume bitwise, async each (step, walker) deposited once per component and every commit produced <=
-activation - 1 (`experiments/2026-11-25_composite_mw_accept/RESULTS.md`). api multi-walker Jobs on both legs:
-`tests/api/test_api.py::test_multiwalker_composite_via_system_loader` (Reference),
+WALKERS_MPI). strict / async, barrier and restart as above. Evidence: `tests/opes/test_composite_multiwalker_runner.py`
+(2 ala2 walker processes, OPES + well-tempered MetaD, CUDA mixed): strict == local OPESMethod + MetaDMethod given the
+filtered rounds, bitwise; each component == `plumed driver --multi 2` WALKERS_MPI on the run's samples; walker crash +
+resume bitwise; a frozen component takes no walker's samples after its step, and with a freeze in the real 2-walker run
+strict == the local reference bitwise, crash + resume bitwise, async each (step, walker) deposited once per component
+and every commit produced <= activation - 1 (`experiments/2026-11-25_composite_mw_accept/RESULTS.md`). api
+multi-walker Jobs on both legs: `tests/api/test_api.py::test_multiwalker_composite_via_system_loader` (Reference),
 `tests/molink/test_molink_composite.py::test_job_composite_multiwalker` (MOLINK, CUDA).
 
 **Per-walker systems and GPUs (api, 2026-11-25).** `system: {loader: ..., walkers:
@@ -678,66 +685,71 @@ platform properties). run.json records each walker's loader parameters and walke
 - Several walker processes sharing one GPU (e.g. NVIDIA MPS) is a deployment choice, not part of these semantics; its
   performance is to be measured on a 4090/5090.
 
-## 7. Force backends (MOLINK leg, 2026-11-05; `docs/design_molink_leg.md`)
+## 7. Force backends (MOLINK leg, 2026-11-05; `docs/archive/design_molink_leg.md`)
 
 - `run.force_backend: torch` (default) puts path A on a TorchForce; `molink` puts the static biases on a MOLINKForce
   running the C ABI module `ost_geom_bias` (`runtime/molink_force.py` `PathAMolink`). Same CV / bias semantics as §1–§2
-  (distance / angle / torsion / position with single-atom points; harmonic / upper_wall / lower_wall), same global
+  (M1: distance / angle / torsion / position with single-atom points; harmonic / upper_wall / lower_wall), same global
   parameter names and order, same float64 §5.5 readout. Coordinates reach the module as float32 (MOLINK ABI), also on a
-  double Context. Unsupported kinds are refused, never silently computed by TorchForce. Path B (2026-11-05, M2): metad / opes_metad tables
-  (`PathBMolink`; since 2026-11-18 also opes_explore / ves / opes_expanded, same spec code as PathBMetaD; pbmetad on `PathBPBMolink`, module 0.8.7; since 2026-11-20 a job with static biases and a table bias puts both in one MOLINKForce by default - `PathAMolink(merge=True)`, `run.cv_sharing`, identity `platform.molink_merged_force`, `docs/design_cvgraph.md` S1: same energies / forces to float32 summation, not the same bit pattern as two Forces) and eabf (`PathBEABFMolink`) run on the same module; the table's spline coefficients are OpenMM's own
-  SplineFitter coefficients computed on the host (decision K2 (a)), so the bias equals PathBMetaD / PathBEABF to rounding
-  (`experiments/2026-11-05_molink_m2/RESULTS.md`).
-  M3 (module 0.3.0, 2026-11-07): coordination / contacts (§1.1, same pair list `cv.pairs.pair_indices`, same switch and
-  taper, per-pair minimum image) as pair sums in double; the module's pair reduction and force gather use fixed orders
-  (no atomics), so a call is bitwise reproducible (`experiments/2026-11-07_molink_coordination/RESULTS.md`).
-  Also alpharmsd / antibetarmsd with `type: drmsd` (§1.3, same segments / reference / switch / bond length / strand
-  translation and strands cutoff as the TorchForce leg); `optimal` / `simple` were refused on the MOLINK leg until
-  module 0.8.1 (2026-11-13, A4): after the same segment preparation, D = RMSD to the reference centred with the mean,
-  uniform align = displace weights 1/30, OPTIMAL rotation by Jacobi (held fixed, w' = w), SIMPLE none, as
-  `rmsd.segment_msd`; separate segment kernel, no atomics (`experiments/2026-11-13_molink_ss_rmsd/RESULTS.md`).
-  M3 R1 (module 0.4.0, 2026-11-08; `docs/design_molink_leg.md` §3.1): `rmsd` (§1.2, optimal / simple, squared, align /
-  displace weights, chaining iff pbc and > 1 atom, as the TorchForce leg); the 4x4 eigenproblem by cyclic Jacobi in
-  double in the module (at most 10 sweeps, stops at an exactly zero off-diagonal); w' != w uses PLUMED's first-order
-  perturbation as MSDBlock. Fixed-order reductions, no atomics: bitwise reproducible
-  (`experiments/2026-11-08_molink_rmsd/RESULTS.md`). `pathmsd` was refused on the MOLINK leg until 0.8.0 (below).
-  gyrate (module 0.4.1, 2026-11-08): §1.3 RADIUS as a kind-9 MSD entry with reference 0, SIMPLE, weights 1 / masses,
-  atoms made whole by chaining (`msd_whole` 1, the §1 group rule since 2026-11-15 / module 0.8.6; 0.4.1-0.8.5 runtimes sent
-  `msd_whole` 2 = against the first atom).
-  hydration (module 0.5.0, 2026-11-10; A1 of `docs/design_molink_leg.md` §3.2): §1.4 as cv_kind 10, every solvent x solute
-  pair on every call (no neighbour list), pair vectors minimum-imaged iff the CV uses PBC. The product is exact (warp
-  prefix / suffix products, no log / exp, no floor), so a saturated solvent atom (some q = 0) has an exactly zero gradient;
-  the TorchForce leg's exp(sum log max(q, 1e-30)) differs by < ~1e-19 per solvent atom. At most 256 solute atoms per CV
-  (create error beyond). Fixed-order reductions, no atomics: bitwise reproducible
-  (`experiments/2026-11-10_molink_hydration/RESULTS.md`).
-  Group points and combine (module 0.6.0, 2026-11-10; A2): points of distance / angle / torsion / position may be groups
-  (§1 group point and PBC rules: COM by default, CENTER with `center: geometric`, atoms made whole by chaining
-  when the CV uses PBC - module 0.8.6; up to 0.8.5 against the first atom); combine (§1) over any non-combine CV of the module, periodic arguments wrapped; arguments no
-  bias uses are added to the module. At most 128 group points per module.
-  Hydration on molink's neighbor list (module 0.7.0, 2026-11-11; `hydration_neighbor_list=True`): the pairs come from the
-  runtime's list "hyd<CV index>" (solvent, solute, d_max = r_off; needs a NonbondedForce with a cutoff >= r_off); pairs
-  not in it are beyond the cutoff, where q = 1 exactly, so the value and forces equal the all-pairs ones bit for bit
-  (`experiments/2026-11-11_molink_neighbor_hydration/RESULTS.md`). Comparing whole trajectories of two Contexts needs
-  DeterministicForces on both: by default OpenMM CUDA's own forces differ between Contexts at the rounding level, with
-  or without a neighbor list (`diag_dynamics2.log`).
-  pathmsd (module 0.8.0, 2026-11-11; A3 = R2): §1.2 PATHMSD s / z as cv_kind 12; every frame is an OPTIMAL squared MSD
-  entry of the RMSD kernel (own align / displace weights, chaining iff the CV uses PBC and has > 1 atom, as CVSet), the
-  s and z CVs of one path share the frames; s / z and ds/dd_k by one thread per path CV in frame order, dE/dd_k summed
-  over the path CVs in order; no atomics, bitwise reproducible (`experiments/2026-11-11_molink_pathmsd/RESULTS.md`).
-  Fixed-order reductions and gathers, no atomics
+  double Context. Unsupported kinds are refused, never silently computed by TorchForce. Where "no atomics" is stated
+  below, the module's reductions and gathers use fixed orders, so a call is bitwise reproducible
   (`experiments/2026-11-10_molink_a2_groups/RESULTS.md`).
+- Path B (M2, 2026-11-05): metad / opes_metad tables (`PathBMolink`; since 2026-11-18 also opes_explore / ves /
+  opes_expanded, same spec code as PathBMetaD; pbmetad on `PathBPBMolink`, module 0.8.7) and eabf (`PathBEABFMolink`)
+  run on the same module. Since 2026-11-20 a job with static biases and a table bias puts both in one MOLINKForce by
+  default (`PathAMolink(merge=True)`, `run.cv_sharing`, identity `platform.molink_merged_force`,
+  `docs/archive/design_cvgraph.md` S1: same energies / forces to float32 summation, not the same bit pattern as two
+  Forces). Table spline coefficients are OpenMM's own SplineFitter coefficients (decision K2 (a)), so the bias equals
+  PathBMetaD / PathBEABF to rounding (`experiments/2026-11-05_molink_m2/RESULTS.md`): computed on the host, except a 2-D
+  non-periodic table since module 0.8.21 (noted 2026-12-07), which is fitted on the device (`table_fit`: only node
+  values are uploaded; coefficients bitwise those of the host fit; `OM_ES_TABLE_FIT=host` restores the host fit;
+  `runtime/molink_force.py` `table_fit_on`, `docs/design_gpu_spline.md`); since 0.8.22 such opes_metad / opes_explore
+  tables are built on the GPU from the Sidecar's kernels (§5.1 MD table).
+- CV kinds on the module (module version = first with it):
+  - coordination / contacts (M3, 0.3.0, 2026-11-07): §1.1, same pair list `cv.pairs.pair_indices`, same switch and
+    taper, per-pair minimum image; pair sums in double, no atomics (`experiments/2026-11-07_molink_coordination/RESULTS.md`).
+  - alpharmsd / antibetarmsd (§1.3, same segments / reference / switch / bond length / strand translation and strands
+    cutoff as the TorchForce leg): `type: drmsd` since M3; `optimal` / `simple` since 0.8.1 (2026-11-13, A4): after the
+    same segment preparation, D = RMSD to the reference centred with the mean, uniform align = displace weights 1/30,
+    OPTIMAL rotation by Jacobi (held fixed, w' = w), SIMPLE none, as `rmsd.segment_msd`; separate segment kernel, no
+    atomics (`experiments/2026-11-13_molink_ss_rmsd/RESULTS.md`).
+  - rmsd (R1, 0.4.0, 2026-11-08; `docs/archive/design_molink_leg.md` §3.1): §1.2 optimal / simple, squared, align /
+    displace weights, chaining iff pbc and > 1 atom, as the TorchForce leg; the 4x4 eigenproblem by cyclic Jacobi in
+    double in the module (at most 10 sweeps, stops at an exactly zero off-diagonal); w' != w uses PLUMED's first-order
+    perturbation as MSDBlock; no atomics (`experiments/2026-11-08_molink_rmsd/RESULTS.md`).
+  - gyrate (0.4.1, 2026-11-08): §1.3 RADIUS as a kind-9 MSD entry with reference 0, SIMPLE, weights 1 / masses, atoms
+    made whole by chaining (`msd_whole` 1, the §1 group rule, module 0.8.6; 0.4.1–0.8.5 runtimes sent `msd_whole` 2 =
+    against the first atom).
+  - hydration (0.5.0, 2026-11-10; A1 of `docs/archive/design_molink_leg.md` §3.2): §1.4 as cv_kind 10, every solvent x
+    solute pair on every call, pair vectors minimum-imaged iff the CV uses PBC. The product is exact (warp prefix /
+    suffix products, no log / exp, no floor), so a saturated solvent atom (some q = 0) has an exactly zero gradient; the
+    TorchForce leg's exp(sum log max(q, 1e-30)) differs by < ~1e-19 per solvent atom. At most 256 solute atoms per CV
+    (create error beyond). No atomics (`experiments/2026-11-10_molink_hydration/RESULTS.md`).
+    With molink's neighbor list (0.7.0, 2026-11-11; `hydration_neighbor_list=True`): pairs from the runtime's list
+    "hyd<CV index>" (solvent, solute, d_max = r_off; needs a NonbondedForce with a cutoff >= r_off); pairs not in it are
+    beyond the cutoff, where q = 1 exactly, so value and forces equal the all-pairs ones bit for bit
+    (`experiments/2026-11-11_molink_neighbor_hydration/RESULTS.md`). Comparing whole trajectories of two Contexts needs
+    DeterministicForces on both: by default OpenMM CUDA's own forces differ between Contexts at the rounding level,
+    with or without a neighbor list (`diag_dynamics2.log`).
+  - group points and combine (0.6.0, 2026-11-10; A2): points of distance / angle / torsion / position may be groups (§1
+    group point and PBC rules: COM by default, CENTER with `center: geometric`, atoms made whole by chaining when the CV
+    uses PBC since 0.8.6, up to 0.8.5 against the first atom); combine (§1) over any non-combine CV of the module,
+    periodic arguments wrapped; arguments no bias uses are added to the module. At most 128 group points per module.
+  - pathmsd (A3 = R2, 0.8.0, 2026-11-11): §1.2 PATHMSD s / z as cv_kind 12; every frame is an OPTIMAL squared MSD entry
+    of the RMSD kernel (own align / displace weights, chaining iff the CV uses PBC and has > 1 atom, as CVSet), the s
+    and z CVs of one path share the frames; s / z and ds/dd_k by one thread per path CV in frame order, dE/dd_k summed
+    over the path CVs in order; no atomics (`experiments/2026-11-11_molink_pathmsd/RESULTS.md`).
+  - Steinhardt, drmsd, trig / cvpath: §1.5, §1.1, §1.6.
 - Async execution (`run.molink_async`, default false; 2026-11-24, user "做"): every MOLINKForce of the job (path A,
   path B, composite components) gets molink's `setAsyncExecution(True)` before the Context is created: gather on the
   Context's stream, module / neighbor-list conversion / scatter on a side stream overlapping OpenMM's bonded /
   nonbonded / PME, joined in post-computation (molink/docs/MOLINK_ASYNC_EXECUTION_DESIGN.md; needs molink's async build,
   async-20261124T204854 or later, refused with force_backend torch). Same numbers as synchronous: colvar / kernels
   bitwise on vs off and across a switch on resume (`tests/molink/test_molink_async.py`; molink's own checks of forces,
-  trajectories and checkpoint restarts), so recorded in run.json, not part of the identity. 5090 PTP1B with module
-  0.8.18: C3 214.7 (0.8.16 synchronous) -> 188.6, C5 270.0 -> 201.7 us/step
-  (`experiments/2026-11-24_layer_streams/RESULTS.md`).
+  trajectories and checkpoint restarts), so recorded in run.json, not part of the identity. Timing:
+  `experiments/2026-11-24_layer_streams/RESULTS.md` (5090, PTP1B).
 - Identity: with molink the identity's platform section records `force_backend: molink`; TorchForce runs' identity is
   unchanged. Changing the backend on a resume refuses like a platform change (allow_platform_change=True overrides).
 - Evidence (`experiments/2026-11-05_molink_m1/RESULTS.md`): energy / forces vs TorchForce double within 3x TorchForce's
   own mixed-vs-double difference (periodic triclinic and non-periodic), setParameter on the next evaluation, SegmentRunner
   resume bitwise, api round trip.
-

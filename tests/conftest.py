@@ -1,5 +1,5 @@
 """Shared fixtures. Run from the project root with the openmm_dev environment:
-    PYTHONPATH=src python -m pytest tests/<dir> -s
+    PYTHONPATH=src:/home/ruigengji/molink python -m pytest tests/<dir> -s
 Every test prints the compared quantities, their noise and tolerance (global rule §8 / v0.3 §11)."""
 import os
 import sys

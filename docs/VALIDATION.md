@@ -1,4 +1,4 @@
-# Validation matrix (v1 tooling, docs/design_v1_tool.md §4, decision T11; maintained by hand, 2026-10-27)
+# Validation matrix (v1 tooling, docs/archive/design_v1_tool.md §4, decision T11; maintained by hand, 2026-10-27)
 
 One row per CV kind and per method; one column per test group. Cells: ✅ passed (date, evidence) / smoke (ran
 end-to-end but narrower than the group's usual checks) / not run / n/a. The groups are the pytest marks (`cpu`,
@@ -9,11 +9,11 @@ tests/run_matrix.sh {cpu|plumed|gpu|crash|all}
 ```
 
 The runs are hardware-dependent: `cpu` runs anywhere (Reference platform); `plumed` needs `plumed4dev` + `mpirun`
-(GLIBC 2.43+); `gpu` needs a CUDA GPU; `crash` injects process kills (any node, but most crash
+(181 only, GLIBC 2.43+); `gpu` needs a CUDA GPU + CUDA Graphs (181); `crash` injects process kills (any node, but most crash
 tests also carry `gpu`). This table is updated by hand after each accepted run — the evidence pointer is the
-authoritative record, not this table. Last full-group runs: `cpu` 162 passed (2026-10-27);
-`plumed` 45 passed / 2 failed (A1, fixed the same day) on the reference host (2026-10-28);
-`gpu or crash` minus plumed: 44 passed on the RTX 5090 host, and the 2 plumed-dependent tests passed on the reference host.
+authoritative record, not this table. Last full-group runs (2026-10-28, after the backends/torch kernel trim,
+`tests/_out/matrix_2026-10-28_trim_*.log`; no newer full-group run is recorded): `cpu` 144 passed (181);
+`plumed` 49 passed (181); `gpu or crash` minus plumed: 44 passed on the RTX 5090 host.
 
 | Row | cpu | plumed (oracle) | gpu | crash |
 |---|---|---|---|---|
@@ -33,7 +33,8 @@ authoritative record, not this table. Last full-group runs: `cpu` 162 passed (20
 | eABF / CZAR | ✅ 2026-10-20 `tests/eabf` (estimators + Reference runner) | n/a (local PLUMED has no DRR) | smoke 2026-10-20 ala2 GPU (A-V5) | ✅ runner crash tests (`tests/eabf/test_eabf_runner.py`) |
 | restrained string | ✅ 2026-10-21…22 `tests/string` (S-V1, S-V4, S-V3) | n/a | ✅ 2026-10-22 S-V5 | ✅ S-V4 walker / Sidecar crash resume bitwise |
 | v1 api entry (`api.Job`) | ✅ 2026-10-27 `tests/api` (CPU acceptance) | n/a | 2026-10-28: `wtmetad.py --walkers 3` smoke ✅; `umbrella.py --windows 0` ✅ (after passing `topology`) | not run at api level (walker / Sidecar crash recovery is covered for the runner layer in `tests/protocol`, `tests/metad`, `tests/string`) |
+| repo rules (static checks: no `torch.compile`, no hashing for identity, no `/tmp` outputs, TorchForce freeze / graph safety, no torch in sidecar / transport, no PUB/SUB, no placeholder backends) | ✅ 2026-12-07 `tests/lint/test_repo_rules.py` (7 passed) | n/a | n/a | n/a |
 
 Known gaps on purpose (STATUS "not covered"): pair CVs on GPU / CUDA Graphs beyond the smoke; gyrate / position /
-secondary-structure CVs on GPU (A2) and against `plumed driver` (A1); path B with cross-molecule CVs beyond one
+secondary-structure CVs on GPU beyond the A2 smoke; path B with cross-molecule CVs beyond one
 smoke; NPT on path B; large systems.

@@ -6,7 +6,7 @@
 
 ## 0. 核查基础：哪些东西已经做了
 
-2026-11-13 按本地工作区源码、原始计时 JSON 和验收日志核对；最新实现与实验到 2026-11-11。设计基准仍为 `OpenMM_ES_Plan_v0.3.md`，数学与时序以 `docs/physics_contract.md` 为准。实现状态入口是 [STATUS](docs/STATUS.md)，接手入口是 [最新交接](docs/HANDOVER_2026-11-13.md)。
+2026-11-13 按本地工作区源码、原始计时 JSON 和验收日志核对；最新实现与实验到 2026-11-11。设计基准仍为 `OpenMM_ES_Plan_v0.3.md`，数学与时序以 `docs/physics_contract.md` 为准。实现状态入口是 [STATUS](docs/STATUS.md)，接手入口是 [最新交接](docs/HANDOVER_2026-11-27.md)（2026-12-07 更新；11-13 版在 `docs/archive/handover/`）。
 
 | 路线 | 当前状态 | 证据 |
 |---|---|---|
@@ -16,8 +16,10 @@
 | A2 groups / COMBINE | COM / CENTER、组点几何与非嵌套 COMBINE 已实现 | `experiments/2026-11-10_molink_a2_groups/RESULTS.md` |
 | A3 PATHMSD | s / z 共享帧 MSD，值／力、路径 B、恢复和 5090 计时已完成 | `experiments/2026-11-11_molink_pathmsd/RESULTS.md` |
 | A5 neighbour integration | MOLINK 已提供 OpenMM 邻居对接口；hydration 已接入，已测配置下与全部对逐位一致；默认关 | `experiments/2026-11-11_molink_neighbor_hydration/RESULTS.md` |
-| A4 / A6 / P2 / P3 | secondary OPTIMAL / SIMPLE、Q4/Q6 和后续族尚未实现 | §7 |
+| A4 / A6 | （2026-12-07 更正）已完成：A4 secondary OPTIMAL / SIMPLE 于 0.8.1（11-13），A6 Q4/Q6 与 local_q4 / local_q6 于 0.8.2–0.8.5（11-13～11-14） | `docs/STATUS.md`、`experiments/2026-11-13_molink_ss_rmsd/RESULTS.md`、`experiments/2026-11-14_local_q/RESULTS.md` |
+| P2 / P3 | 后续族尚未实现 | §7 |
 
+（2026-12-07：模块现为 0.8.22，当前状态以 `docs/STATUS.md` 为准；下面这条是 11-13 时的记录。）
 - **当前模块**：`ost_geom_bias` 源码 0.8.0；采用新底座 `np-20261110T155946` 的 `tests/molink` 为 105 passed；默认旧底座为 97 passed、8 skipped（邻居表接口缺失）。这些是指定构建的已有测试结果，本次未重跑。
 - **性能分层**：WT-MetaD φ/ψ 与十万对 coordination 的循环吞吐分别为 1098、1041 ns/day（RTX 5090、DHFR，含本实现的 Sidecar / 换表 / 后台 checkpoint）；RMSD、PATHMSD、hydration 表中的增量是 CV／bias 额外开销。两种量分别使用。
 - **已有求和约束**：原子力按固定顺序 gather；邻居位图的整数 `atomicOr` 与顺序无关。已测确定性和恢复保持；不同 Context 的整条轨迹对照需匹配 `DeterministicForces`。ABI 坐标／力缓冲区是 float32，内部 double 计算不恢复输入精度。
@@ -375,7 +377,7 @@ edge_dN_dr2[i,j] = -(left[j]*right[j])*dq[j];
 
 ### 3.3 Native RMSD family：把一项修复变成三个 CV 引擎
 
-**现状**：RMSD、gyrate、PATHMSD 已实现；secondary OPTIMAL / SIMPLE 是下一个消费者。当前 native 求解器为融合在 MSD kernel 内的 double cyclic Jacobi，最多 10 轮、非对角项全零时早停；等权／非等权共用。QCP 和其他布局是候选，未采用。实现细节以 `docs/design_molink_leg.md` §3.1 和源码为准。
+**现状**：RMSD、gyrate、PATHMSD 已实现；secondary OPTIMAL / SIMPLE 是下一个消费者。当前 native 求解器为融合在 MSD kernel 内的 double cyclic Jacobi，最多 10 轮、非对角项全零时早停；等权／非等权共用。QCP 和其他布局是候选，未采用。实现细节以 `docs/archive/design_molink_leg.md` §3.1 和源码为准。
 
 - **common covariance**：一次遍历坐标得到 alignment weighted center、3×3 covariance、二阶矩；reference 的中心、norm 预处理常驻 GPU。
 - **same normalized align/displace weights**：4×4 quaternion matrix 上求最优 eigenvalue/eigenvector。只需值可走 QCP 特征值快速路径，需求力则从 quaternion 获得旋转矩阵并使用驻值原理；注意 `RMSD=0` 的非光滑归一化，优先允许 squared MSD。
@@ -512,7 +514,7 @@ execution:
 
 若试验 CUDA Graph，需要同时验证：新坐标和 box、按值 global 参数、表值及地址变化、邻居重建／原子重排、restart 后的缓冲区重建。11-03 的独立模块实验已观察到捕获后的按值 globals 保留旧值，不能只测固定输入 replay。Graph on/off 与 fusion 前后分别消融，计入 capture、update、重捕获和完整 Job 成本，保持 D1 / strict 的原有生效时序。
 
-验收模板与性能采用条件见 `docs/PAPER_POSITIONING_2026-11-06.md`；Graph 收益不作为当前已实现功能的发布前提。
+验收模板与性能采用条件见 `docs/archive/PAPER_POSITIONING_2026-11-06.md`；Graph 收益不作为当前已实现功能的发布前提。
 
 ## 6. GPU 精度、可微性、状态的验收矩阵
 
@@ -565,14 +567,14 @@ execution:
 | P3-b | SAXS/FRET/NOE/RDC | G8,G1 | 实验约束类 CV | ensemble/instantaneous 意义分离 |
 | P3-c | SOAP/ACE + frozen ML CV | G7,G11 | 能构建下一代 CV 特征库 | gradient 、模型域外检测 |
 
-上表保留族间长期优先级；2026-11-13 的近期状态和顺序如下。首批 COM/GYRATION、hydration、RMSD（含非等权）和 PATHMSD 已落地，A5 已有 hydration 接入。
+上表保留族间长期优先级；2026-11-13 的近期状态和顺序如下。首批 COM/GYRATION、hydration、RMSD（含非等权）和 PATHMSD 已落地，A5 已有 hydration 接入。（2026-12-07：模块现为 0.8.22；A4、A6 已完成，E1 接口缺口已补；当前状态与顺序见 `docs/STATUS.md`、`docs/CONSTRUCTION_PLAN_2026-12-07.md`。下图和下表保留 11-13 的规划，已完成处在格内注明。）
 
 ```mermaid
 flowchart TD
-    Current["0.8.0：几何 / 组点 / pair / DRMSD / RMSD / hydration / PATHMSD"]
-    Current --> A4["下一项 A4：secondary OPTIMAL / SIMPLE"]
+    Current["0.8.0（11-13）：几何 / 组点 / pair / DRMSD / RMSD / hydration / PATHMSD"]
+    Current --> A4["A4：secondary OPTIMAL / SIMPLE（0.8.1 已完成）"]
     Neighbor["A5：MOLINK 邻居对 + hydration 消费者已完成"]
-    Neighbor --> A6["候选 A6：Q4/Q6；角向 VJP 与归一化待验证"]
+    Neighbor --> A6["A6：Q4/Q6（0.8.2–0.8.5 已完成）"]
     A4 --> Later["后续按需求选 PIV / eRMSD / SPRINT / fields / ML"]
     A6 --> Later
     Current --> E1["并行收尾 E1：统一入口 / 证据 / 版本"]
@@ -581,10 +583,10 @@ flowchart TD
 
 | 路线 | 近期任务 | 完成依据／范围 |
 |---|---|---|
-| A4 | 接续已有 MSD 原语，补 secondary OPTIMAL / SIMPLE | 新 CV 值、VJP、E/F、PBC、恢复、代表性同卡计时；当前未开工 |
-| A6 | Q4/Q6，先冻结所选版本的邻居权重、归一化、零邻居与 LOCAL 定义 | A5 的接口可用；需验证角向导数和消费者对接口的适用性，不能沿用 hydration 验收代替 |
-| E1 | 汇总当前证据、固定模块与底座版本；搭论文框架并确定应用选题 | 11-13 用户授权框架，明确应用体系尚未决定；入口 `paper/manuscript.md`，本轮不安排应用计算 |
-| E1 接口缺口 | 设计并补齐 `api.Job` 对邻居模式的显式配置，或文档明确现有底层调用方式 | 当前只在 `PathAMolink` / `PathBMolink` 提供 `hydration_neighbor_list`；默认关，普通 `run:` 尚未暴露。未实施自动选择 |
+| A4 | 接续已有 MSD 原语，补 secondary OPTIMAL / SIMPLE | 新 CV 值、VJP、E/F、PBC、恢复、代表性同卡计时；当前未开工（2026-12-07：已完成，0.8.1） |
+| A6 | Q4/Q6，先冻结所选版本的邻居权重、归一化、零邻居与 LOCAL 定义 | A5 的接口可用；需验证角向导数和消费者对接口的适用性，不能沿用 hydration 验收代替（2026-12-07：已完成，0.8.2–0.8.5） |
+| E1 | 汇总当前证据、固定模块与底座版本；搭论文框架并确定应用选题 | 11-13 用户授权框架，明确应用体系尚未决定；入口 `paper/manuscript.md`，本轮不安排应用计算（2026-12-07：应用体系已定为 PTP1B） |
+| E1 接口缺口 | 设计并补齐 `api.Job` 对邻居模式的显式配置，或文档明确现有底层调用方式 | 当前只在 `PathAMolink` / `PathBMolink` 提供 `hydration_neighbor_list`；默认关，普通 `run:` 尚未暴露。未实施自动选择（2026-12-07：已补，`run:` 可设 `hydration_neighbor_list` / `steinhardt_neighbor_list`，见 `src/om_sampling/runtime/api.py`、`docs/archive/design_api_neighbor_list.md`） |
 | E1 覆盖缺口 | RMSD/PATHMSD 的独立 driver 力对照、组点／gyrate 计时和受影响的 runner 组合 | 使用现有 PLUMED 构建；缺 action 时不重编。按具体交付范围选检查，避免重复全量验收 |
 | E2 | 先定位 RMSD OPTIMAL 的额外成本、邻居转换固定成本，再决定共享计算／Graph 实验 | 同一实现消融，按 §5.4 处理动态状态；没有瓶颈和收益证据时不扩展实现 |
 | P2 / P3 | 保留排序、谱、核酸、场、实验量和 ML 等长期族 | 由具体科学需求、接口可用性和验收成本选择；不把 194 项当近期全实现指标 |
@@ -615,7 +617,7 @@ flowchart TD
 - `https://github.com/Cedrus810/spilopelia/blob/main/src/om_sampling/backends/molink/ost_geom_bias.cu`
 - `https://github.com/Cedrus810/spilopelia/blob/main/src/om_sampling/runtime/molink_force.py`
 - `https://github.com/Cedrus810/spilopelia/blob/main/docs/rmsd_path.md`
-- `https://github.com/Cedrus810/spilopelia/blob/main/docs/design_neighbor_hydration.md`
+- `https://github.com/Cedrus810/spilopelia/blob/main/docs/archive/design_neighbor_hydration.md`
 - `https://github.com/Cedrus810/spilopelia/blob/main/experiments/2026-11-07_molink_coordination/RESULTS.md`
 - `https://github.com/Cedrus810/spilopelia/blob/main/experiments/2026-11-07_metad_coordination/RESULTS.md`
 

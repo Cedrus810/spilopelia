@@ -3,11 +3,9 @@
 **总体设计与实施计划 v0.3.1**  
 **初版日期：2026-10-15；现状整理：2026-11-13**
 
-**状态：设计基准，已分阶段实现。本文保留带日期的早期方案／验收记录；当前实现以 `docs/STATUS.md`、具体 RESULTS 和源码为准。本版取代 v0.2（`OpenMM_ES_Plan.md`）；未实现的 adapter 不因本次整理提前开工。**
+**状态：设计基准，已分阶段实现；本版取代 v0.2（`docs/archive/OpenMM_ES_Plan.md`）。现状、进度和证据见 `docs/STATUS.md`（Current snapshot）与各 RESULTS；入口另见 `docs/HANDOVER_2026-11-27.md`、`docs/CONSTRUCTION_PLAN_2026-12-07.md`、`docs/ROADMAP_v2_2026-11-29.md`。2026-12-07 精简前的全文：`docs/archive/OpenMM_ES_Plan_v0.3_full_2026-12-07.md`。**
 
-> **当前架构：共同的 CV／bias 语义、Sidecar、提交和恢复运行层，下接默认 TorchForce 与可选原生 MOLINKForce。原生模块 0.8.0 已覆盖几何、组点、pair、DRMSD、RMSD、gyrate、hydration 和 PATHMSD；邻居对由 MOLINK 提供，hydration 已接入。TorchForce/JAX adapter 的原始接口设计留作扩展。近期路线与证据见 Atlas §0／§7、`docs/design_molink_leg.md` 和 `docs/PAPER_POSITIONING_2026-11-06.md`。**
-
-当前接手入口：`docs/HANDOVER_2026-11-13.md`。本次整理只同步文档，不改物理／协议、不运行计算。§0.1 的 PLUMED 等决定按当时日期保留；后续已授权的原生后端、openmm-plumed 对照和邻居集成优先于早期范围。
+> **当前架构：共同的 CV／bias 语义、Sidecar、提交和恢复运行层，下接默认 TorchForce 与可选原生 MOLINKForce（0.8.22，能力以 STATUS 为准）。PythonTorchForce / JAX adapter 留作扩展，不提前开工。§0.1 的早期决定按当时日期保留；后续已授权的原生后端、openmm-plumed 对照和邻居集成优先于早期范围。**
 
 **动机（用户，2026-10-15）**：在高端 GPU（4090 / 5090 这一档）上，MD 本身已经足够快，CV 和 bias 的计算（例如 PLUMED 在 CPU 上算）成了瓶颈。所以要把 CV/Bias 放到 GPU 上算。
 
@@ -20,38 +18,30 @@
 | 实时力接口 | `PythonTorchForce` | **`TorchForce`**（openmm_dev 里的 openmm-torch 1.5.1 没有 `PythonTorchForce`。它目前只在上游 main 分支，没有进任何 release，conda-forge 上也没有构建）。`PythonTorchForce` 降为将来的 runtime adapter（§4.4） |
 | 历史依赖 bias（MetaD）的提交通道 | 由 Sidecar 准备新的 GPU buffer，MD 在边界切换 | **`TorchForce`（每个 CV 一个）→ `CustomCVForce` → `table()` 网格 bias**，用 `setFunctionParameters` + `updateParametersInContext` 提交。**Phase 0 的 G0 强制验证这条路，不通过则阻断 MetaD**（§10） |
 | CV/Bias 代码约束 | 普通 Torch / autograd，可以用 `torch.compile` | **必须能过 TorchScript**；`torch.compile` 不适用；性能手段改为 TorchForce 内置的 CUDA Graphs（`useCUDAGraphs`） |
-| PLUMED 的角色 | 数值 oracle，同时作为性能基线 `T_plumed` | **只用 `plumed driver` 做离线数值验证**；不做 openmm-plumed，性能对照里不包含 PLUMED |
+| PLUMED 的角色 | 数值 oracle，同时作为性能基线 `T_plumed` | **只用 `plumed driver` 做离线数值验证**；~~不做 openmm-plumed，性能对照里不包含 PLUMED~~ **作废（2026-10-30 起 openmm-plumed 对照已授权并进入性能账本，见 §8、§12）** |
 | 性能基线 | OpenMM-only / Custom*Force / PLUMED / Torch | **纯 OpenMM、原生 CustomCVForce / Custom*Force、TorchForce** 三类为主（§12） |
 | 协议里的 hash | 配置 hash、模型 / 偏置 hash | **去掉**。身份和去重靠 `run_id` + `seq` + 单调递增的版本号（§6.1） |
 | 硬件 | 1080Ti / 3090 / 4090 | 开发和正确性检查用 2080 Ti（181）；**性能结论在 4090 / 5090 上测** |
 
 ### 0.1.1 v0.3.1（2026-10-15）
 
-- §7 重写为方法谱：按 runtime 需求把方法分成三类，分别给出 ABF 家族的 ②-a / ②-b 方案、FFS / string 的轨迹编排层，以及解析模型体系；加入"项目亮点 = 建立在 openmm-torch 上"（用户）。
-- ala2 冒烟结果见 `experiments/2026-10-15_ala2_smoke/RESULTS.md`：路径 A 和路径 B 都能跑通，CUDA Graphs 下也能用。
-- **G0 通过**（2026-10-15），见 §10 和 `experiments/2026-10-15_G0/RESULTS.md`。
-- **Phase 1 完成**（2026-10-15，功能和正确性；性能未测），代码在 `src/om_sampling`，约定在 `docs/physics_contract.md`，证据在 `experiments/2026-10-15_phase1/RESULTS.md`。
-- **Phase 2 完成**（2026-10-16，正确性）：协议在 `docs/protocol.md`，时序约定在 `docs/physics_contract.md` §4，证据在 `experiments/2026-10-16_phase2/RESULTS.md`。
+- §7 重写为方法谱（三类方法、ABF ②-a / ②-b、轨迹编排层、解析模型体系）；加入"项目亮点 = 建立在 openmm-torch 上"（用户）。Phase 0–3 的完成记录见 §10 与 STATUS。
 - **Phase 3 开工前的决定（用户 2026-10-16）**：
   - **D1 hill 生效时刻：先对齐 PLUMED，以后再超越。** PLUMED 在第 b 步的力算完之后才加 hill（`MetaD::update()`），所以 hill b 从 R_{b+1} 的力开始生效；每次启动后的第一步不沉积（`isFirstStep_`）。我们在边界 b 读 CV，先用旧网格跑 `step(1)`，再提交含 hill b 的网格。续跑不跳过沉积（保证与不中断的运行一致）。细节写进 `docs/physics_contract.md` §5。
   - **D3 Sidecar 的存储：** Sidecar 的 checkpoint 内容随 `CHECKPOINT_DONE` 交给 MD，由 MD 和自己的 checkpoint 一起写到 NFS，同步点上只有这一次 NFS 写；Sidecar 的工作目录放 `/dev/shm`，结果日志由后台线程搬回项目目录，不占同步路径；RESULT 先发送，再写日志。
   - **D2 多 walker：所有 walker 连同一个 Sidecar，由它合并 hills；用 ZeroMQ 代替 PLUMED 的 `WALKERS_MPI`**（用户 2026-10-16：“ZeroMQ 代替了 MPI。也行”）。多个 walker 怎么共用一张 GPU（NVIDIA MPS）是部署层面的问题，与 D2 无关，性能在高端卡上测。
-- **性能对照与 Phase 4 CV 设计（2026-10-16）**：读了 PLUMED 的性能教程 [10]。`plumed benchmark` 不进对照（理由见 §12：它排除了 GPU MD 里每步的 CPU–GPU 往返和同步，用户确认）；cutoff / 邻居表 / mask / 共享中间量 / 前向反向分开计时写进 Phase 4 的设计约束（§10）；测量方法写进 §12。
-- **Phase 3 进度（2026-10-16，正确性）**：单 walker 和多 walker（D2）的 strict / async WT-MetaD 完成，两轮 opus 审查（单 walker：1 P0 + 1 P1；多 walker：4 P1）都已修复并补了测试；证据在 `experiments/2026-10-16_phase3/RESULTS.md`，约定在 `docs/physics_contract.md` §5–§6，协议在 `docs/protocol.md`（esc.v2，§7）。背压 / 缓冲溢出在 2026-10-18 按 D4 完成（见下一条和 §10）。
+- **性能对照与 Phase 4 CV 设计（2026-10-16）**：`plumed benchmark` 不进对照（用户确认，理由见 §12）；Phase 4 设计约束见 §10，测量方法见 §12。
 - **D4 背压（用户 2026-10-17）**：什么都不丢，背压靠 MD 在自己的 checkpoint 处阻塞。单 walker async 下，MD 最多领先 Sidecar K 个 checkpoint（`max_lag_checkpoints`，默认 K=1），超出就在 checkpoint 等；strict 和多 walker 本来就是 K=0。async 下 Sidecar 彻底消失（relaunch 用完）时，MD 用最后一个版本跑到下一个 checkpoint，写完 checkpoint 后报错退出，用同一条命令续跑，pending 补发给新的 Sidecar。analysis 样本不丢（§5.4 的"可按配置跳过"留到 Phase 4 有重分析时再做）。细节见 `docs/protocol.md` §5。
-- **路径 B 非周期表（用户 2026-10-19，N1–N4，方案 `docs/design_nonperiodic_tables.md`）**：N1 非周期 CV 的表参数夹到网格范围（或 interval）内，段边界读数时 CV 在网格外就停止运行（与 PLUMED 一致，新错误码 `CV_OUTSIDE_GRID`）；N2 支持 PLUMED 的一维 `INTERVAL`；N3 一个 MetaD bias 里周期与非周期 CV 混用时拒绝；N4 先用解析双阱验证，再用 ala2 在 GPU 上冒烟。已实现并验证（正确性），证据在 `experiments/2026-10-19_nonperiodic_tables/RESULTS.md`，约定在 `docs/physics_contract.md` §5。开发环境用 `openmm_dev`（用户 2026-10-19）。
-- **OPES_METAD（用户 2026-10-19，P1–P4，方案 `docs/design_opes.md`）**：P1 第一版只支持固定 SIGMA（ADAPTIVE 要用每步统计量，以后用段边界样本估计，写明和 PLUMED 不同）；P2 第一版只做单 walker 的 strict / async，不做 NLIST、EXCLUDED_REGION、EXTRA_BIAS、EXPLORE、多 walker；P3 MD 端用路径 B 网格表（网格由用户给）；P4 先做 PLUMED 重放、表误差、runner 测试，FES 检查要先报计划。
-- **OPES_METAD 实现（2026-10-20）**：按 P1–P4 完成，O-V1–O-V3 和 GPU 冒烟通过（正确性），见 `experiments/2026-10-20_opes/RESULTS.md`、contract §5.1。O-V4（FES）待报计划。
-- **Restrained string（用户 2026-10-20，S1–S6，方案 `docs/design_string.md`）**：S1 采用迭代式 restrained string，带平均力和度规（Maragliano 2006）；S2 一个 image 就是一个 walker，共用一个 Sidecar，新增方法 `string`，§7.4 的编排层这次不建轨迹池和任务队列（FFS、swarms 时再建）；S3 度规在读数时由 float64 Jacobian 按质量加权算出；S4 自由端点；S5 CV 单位不同时必须给每个 CV 的 `scale`；S6 κ、T、D、Δτ、迭代数都由用户给，不设收敛阈值。**用户要求这次只落设计文档，还没开工。**
-- **方法优先级（用户 2026-10-20）**：ABF 家族（§7.3，先做 ②-a 子采样 eABF/CZAR）要做，方案 `docs/design_abf.md`，用户已定 A1–A6（第一版：eABF + CZAR，单 walker，strict/async；lag 1；只做一维；PLUMED 默认参数；λ 出网格不停止、bias 为 0；先不用 PLUMED oracle——本地 PLUMED 没编进 DRR，用 numpy 参考 + 解析 FES），还没写代码；ML-CV（§8 mlcolvar）以后从其他项目接入，这个项目里不做训练；副本交换家族（§7 没有列）这次没有纳入。
-- **跨节点（`tcp://`）的 walker 暂不做（用户 2026-10-16）**：现在没有做跨节点实验的机器，181 / 183 以后再说。协议本身不依赖 IPC，但没有测过。
+- **路径 B 非周期表（用户 2026-10-19，N1–N4，方案 `docs/archive/design_nonperiodic_tables.md`）**：N1 非周期 CV 的表参数夹到网格范围（或 interval）内，段边界读数时 CV 在网格外就停止运行（与 PLUMED 一致，新错误码 `CV_OUTSIDE_GRID`）；N2 支持 PLUMED 的一维 `INTERVAL`；N3 一个 MetaD bias 里周期与非周期 CV 混用时拒绝；N4 先用解析双阱验证，再用 ala2 在 GPU 上冒烟。已实现（contract §5）。开发环境用 `openmm_dev`（用户 2026-10-19）。
+- **OPES_METAD（用户 2026-10-19，P1–P4，方案 `docs/archive/design_opes.md`）**：P1 第一版只支持固定 SIGMA（ADAPTIVE 要用每步统计量，以后用段边界样本估计，写明和 PLUMED 不同）；P2 第一版只做单 walker 的 strict / async，不做 NLIST、EXCLUDED_REGION、EXTRA_BIAS、EXPLORE、多 walker；P3 MD 端用路径 B 网格表（网格由用户给）；P4 先做 PLUMED 重放、表误差、runner 测试，FES 检查要先报计划。已实现（§10 Phase 4、contract §5.1）。
+- **Restrained string（用户 2026-10-20，S1–S6，方案 `docs/archive/design_string.md`）**：S1 采用迭代式 restrained string，带平均力和度规（Maragliano 2006）；S2 一个 image 就是一个 walker，共用一个 Sidecar，新增方法 `string`，§7.4 的编排层这次不建轨迹池和任务队列（FFS、swarms 时再建）；S3 度规在读数时由 float64 Jacobian 按质量加权算出；S4 自由端点；S5 CV 单位不同时必须给每个 CV 的 `scale`；S6 κ、T、D、Δτ、迭代数都由用户给，不设收敛阈值。
+- **方法优先级（用户 2026-10-20）**：ABF 家族（§7.3，先做 ②-a 子采样 eABF/CZAR），方案 `docs/archive/design_abf.md`，用户定 A1–A6（第一版：eABF + CZAR，单 walker，strict/async；lag 1；只做一维；PLUMED 默认参数；λ 出网格不停止、bias 为 0；先不用 PLUMED oracle——本地 PLUMED 没编进 DRR，用 numpy 参考 + 解析 FES）；ML-CV（§8 mlcolvar）从其他项目接入，这个项目里不做训练；副本交换家族（§7 没有列）没有纳入。
+- **跨节点（`tcp://`）的 walker 暂不做（用户 2026-10-16）**：协议本身不依赖 IPC，但没有测过。
 - **MOLINKForce 作为正式的第二条力路径（用户 2026-11-05）**：
   - 用户原话：2026-11-05 "根据当前结果 我认为 MOLINKForce 已经开始大搞特搞起来了 同意吗"；2026-11-05 "你可以转起来。。。。明确 MOLINK 做起来 多个方法 都做起来"。之前（2026-11-02）是 "我们先做 试验。。。 当然 可以这么加。。。"，当时 §13 没改。
-  - 依据：同卡、同一次运行、openmm-ES 自己的脚本（`experiments/2026-11-04_molink_vs_torch_5090/RESULTS.md`）：RTX 5090、DHFR mixed，φ/ψ umbrella 每步额外开销 MOLINKForce +0.0035 ms，TorchForce 路径 A +0.246 ms，openmm-plumed +0.15–0.17 ms，原生 CustomCVForce +0.017 ms。只测了 φ/ψ。
-  - 因此 §13 那条"不为最简单的几何 CV 自研一套 CUDA OpenMM 插件"作废；§7 加了 MOLINK 这条腿的说明。怎么做见 `docs/design_molink_leg.md`。TorchForce 这条腿保留，ML-CV（TorchScript 导出的模型）仍走它。
-- **MOLINK 腿往大做（用户 2026-11-10："我 觉得 不是不可以 我们往大做一做"）**：路线图 `spilopelia_GPU_CV_Atlas_2026-11-10.md`（194 个 CV 候选、12 个 GPU 原语），采用方式和顺序见 `docs/design_molink_leg.md` §3.2。本设计稿和 contract 不变；§13 的"不复制 PLUMED 所有的 action"仍然成立：Atlas 是候选库，每项开工前单独写方案。
-
-- **2026-11-13 文档整理**：按本地 0.8.0 与截至 11-11 的证据同步 Atlas、STATUS、MOLINK 路线和论文证据；A1/A2/A3 完成、A5 hydration 已接入、下一项 A4。新增 E1（统一入口／发布证据）、E2（按瓶颈决定共享计算／Graph）跟踪项。openmm-plumed 的既有同卡对照纳入账本，遵守用户 11-10 禁止重编 PLUMED 的决定；没有新增实现或计算授权。
+  - 依据：RTX 5090、DHFR mixed，φ/ψ umbrella 每步额外开销 MOLINKForce +0.0035 ms，TorchForce 路径 A +0.246 ms，openmm-plumed +0.15–0.17 ms，原生 CustomCVForce +0.017 ms（只测了 φ/ψ；`experiments/2026-11-04_molink_vs_torch_5090/RESULTS.md`）。
+  - 因此 §13 那条"不为最简单的几何 CV 自研一套 CUDA OpenMM 插件"作废；MOLINK 腿说明见 §7，做法见 `docs/archive/design_molink_leg.md`。ML-CV（TorchScript 导出的模型）仍走 TorchForce。
+- **MOLINK 腿往大做（用户 2026-11-10："我 觉得 不是不可以 我们往大做一做"）**：路线图 `spilopelia_GPU_CV_Atlas_2026-11-10.md`（194 个 CV 候选、12 个 GPU 原语），采用方式见 `docs/archive/design_molink_leg.md` §3.2。§13 的"不复制 PLUMED 所有的 action"仍然成立：Atlas 是候选库，每项开工前单独写方案。
 
 ### 0.2 相对 v0.1 的修订（沿用 v0.2）
 
@@ -70,7 +60,7 @@
 ## 1. 最重要的架构原则
 
 1. **MD 进程独立，尽量单纯。** OpenMM 负责积分、常规势能，以及每一步都必须有的偏置力。不在力的计算里训练网络、写文件、等待远程分析结果或启动 JIT 编译。
-2. **Sidecar 是独立进程，先用 Torch，以后可换 JAX。** 它负责不需要每步同步完成的工作：CV 分析、histogram / hills 汇总、模型训练、bias 网格和模型的预计算、多 walker 协调、协助 checkpoint。
+2. **Sidecar 是独立进程，先用 Torch，以后可换 JAX。** 它负责不需要每步同步完成的工作：CV 分析、histogram / hills 汇总、模型训练、bias 网格和模型的预计算、多 walker 协调、协助 checkpoint。（本项目不做模型训练：ML-CV 由其他项目训练后接入（用户 2026-10-20，§0.1.1、§8）；全文的"训练"均按此理解。）
 3. **Torch / JAX 是数学后端，不是消息协议。** 控制消息里不放 `torch.Tensor` 或 JAX 对象的 Python pickle；一律使用明确的数值 schema，附带版本号和 buffer 元数据。
 4. **CV 和 Bias 分开建模。** `s=f(R, box)` 和 `V=V(s; state)` 分别定义，力由链式法则得到；历史依赖型 bias 另外有显式的状态转移。
 5. **物理上的依赖不能靠 ZeroMQ 消除。** 如果本步积分必须用到本步坐标下的新 bias 力，就只能等这股力算完。Sidecar 的异步化只适用于可以推迟的工作，或者明确声明了"延迟更新"语义的采样方法。
@@ -135,7 +125,7 @@ flowchart TB
 | `spec` | 选原子、拓扑、CV/Bias 定义、单位、PBC、算法参数 | 否 | 不改 |
 | `semantics` | 数学契约、步号语义、状态转移规范、验证数据 | 否 | 不改 |
 | `backends/torch` | `s(R)`、`V(s)`、梯度；**能过 TorchScript 的纯函数和模块** | 是 | 保留为正式后端 |
-| `backends/molink` / `runtime/molink_force` | 原生 CV／bias 模块、组装和表提交；已实现至 0.8.0 | 力计算不经 TorchForce；边界读数仍复用 Torch CV 图 | 保留，按共同语义对拍 |
+| `backends/molink` / `runtime/molink_force` | 原生 CV／bias 模块、组装和表提交；已实现至 0.8.22（2026-12-07 核对） | 力计算不经 TorchForce；边界读数仍复用 Torch CV 图 | 保留，按共同语义对拍 |
 | `runtime/openmm_torchforce` | `TorchForce` 和 `CustomCVForce` 的组装、global parameter、tabulated bias 提交、force group | 是 | 并存；新增 `runtime/openmm_pythontorch` |
 | `sidecar` | 独立进程、事件消费、状态更新、多 walker | Torch 内核可插拔 | 协议不动，替换 worker backend |
 | `transport` | ZeroMQ 消息，以及可选的共享 GPU buffer | 否 | 不改 |
@@ -233,7 +223,7 @@ cvforce.updateParametersInContext(context)
 - **这条路的依据**：OpenMM 自己的 MetaD 就是这样更新 bias 的。用户核对过，OpenMM-Torch v0.8 的 release notes 明确记载修复了 TorchForce 和 CustomCVForce 的兼容性问题（用户 2026-10-15）。
 - **它的代价**（写在这里，避免后面误判）：
   - 一个 CV 对应一个 `TorchForce`，多个 CV 要分别前向计算；"所有 CV 合并成一次调用"在这条路上做不到。
-  - 网格最多 3 维。
+  - 网格最多 3 维（网格表本身的限制）。超过 3 个 CV 的 OPES 由 `lowrank_opes` 用 1D 表组合实现，不依赖 `PythonTorchForce`（`docs/design_lowrank_opes.md`、`PathBLowRank`）。
   - bias 是网格插值，不是逐个 Gaussian 求和。与 PLUMED 对照时，PLUMED 那边也要开 `GRID_*`，否则语义不同。
   - CustomCVForce 内部有自己的 context，CUDA 上的额外开销要实测。
 - **G0 门**：这条路能不能用，由 Phase 0 的 G0 强制验证；G0 不通过，就阻断 Phase 3 的 MetaD，并回来重新设计（§10）。
@@ -265,7 +255,7 @@ cvforce.updateParametersInContext(context)
 
 - 根据 MD 发来的低维 CV 样本、必要的坐标快照和诊断量，更新 histogram、hills、bias 网格和训练数据。
 - 管理多 walker 数据的融合和去重。
-- 训练或更新 ML-CV，产出标准化的 `model artifact + feature spec + version`。
+- 训练或更新 ML-CV，产出标准化的 `model artifact + feature spec + version`（本项目不做训练，见 §1 第 2 条）。
 - 做昂贵但**不需要本步立即返回**的工作：CV 重算、批量轨迹分析、重加权前处理、事件过滤。
 - 生成**不可变的待提交版本**，然后通知 MD `BIAS_READY` / `MODEL_READY`。
 - 接受 checkpoint 请求，保存算法状态，在严格模式下协调重启。
@@ -359,7 +349,7 @@ Torch V1 可以试用 `torch.multiprocessing` 共享 CUDA tensor。前提是用�
 
 **项目亮点（用户 2026-10-15）**：整个框架建立在 **openmm-torch** 之上。所有 CV 都是 TorchScript 模块，在 GPU 上、在 OpenMM 进程内计算；mlcolvar 这类 ML-CV 导出后可以直接作为 CV 子图接进来。这是本项目和 PLUMED（CPU）、PySAGES（JAX）的区别所在。下面所有方法共用同一个 CV 库，不同方法只在"bias 怎么表示""数据怎么流动"上有差别。
 
-**第二条力路径 MOLINKForce（用户 2026-11-05："明确 MOLINK 做起来 多个方法 都做起来"）**：CV + bias 也可以写成 openmm-ES 自己的 C ABI 模块（`.so`），由 molink 的 `MOLINKForce("abi.module")` 在 OpenMM 的 CUDA context 里执行，不经过 TorchForce 的插件开销。方法层（Sidecar、协议、段边界时序、checkpoint）两条腿共用；CV / bias 的语义按 `docs/physics_contract.md`，每个模块都要和 TorchForce 腿对拍。ML-CV 仍走 TorchForce。路线和验证见 `docs/design_molink_leg.md`。
+**第二条力路径 MOLINKForce（用户 2026-11-05："明确 MOLINK 做起来 多个方法 都做起来"）**：CV + bias 也可以写成 openmm-ES 自己的 C ABI 模块（`.so`），由 molink 的 `MOLINKForce("abi.module")` 在 OpenMM 的 CUDA context 里执行，不经过 TorchForce 的插件开销。方法层（Sidecar、协议、段边界时序、checkpoint）两条腿共用；CV / bias 的语义按 `docs/physics_contract.md`，每个模块都要和 TorchForce 腿对拍。ML-CV 仍走 TorchForce。路线和验证见 `docs/archive/design_molink_leg.md`。
 
 **目标**：逐步高度复刻主流增强采样方法（用户："慢慢来"）。复刻的范围大致和 PySAGES 的方法集对应。
 
@@ -367,9 +357,9 @@ Torch V1 可以试用 `torch.multiprocessing` 共享 CUDA tensor。前提是用�
 
 | 类 | 方法 | bias 的形式 | 每步需要的数据 | 走哪条力路径 | 现在的状态 |
 |---|---|---|---|---|---|
-| **①** 周期更新的 bias，只依赖 s | umbrella、MetaD、WT-MetaD、OPES_METAD | 固定参数，或者是 s 上的网格 | 不需要；在段边界读一次 CV 就够 | umbrella 走路径 A；其余走路径 B | **ala2 冒烟已经跑通**（1D / 2D，开 CUDA Graphs） |
-| **②** 每步统计或子采样扩展变量统计 | eABF / CZAR；其他 ABF 变体待做 | 平均力积分后的网格，或者网络候选 | 已实现方案在段边界读弹簧力统计 | 路径 B 加扩展变量（②-a），每步统计（②-b）待接口 | 1D / 2D 子采样 eABF 已有数值和解析 FES；不推广到全部变体 |
-| **③** 不加 bias，靠编排轨迹 | forward flux（FFS）、string method（restrained / swarms / improved string） | 没有 bias，或者是路径 A 上的约束 | 只需要在段边界读 CV | 路径 A（string）；只读 CV（FFS） | restrained string 最小编排已实现并有验证；通用 FFS / swarms 编排待做 |
+| **①** 周期更新的 bias，只依赖 s | umbrella、MetaD、WT-MetaD、OPES_METAD | 固定参数，或者是 s 上的网格 | 不需要；在段边界读一次 CV 就够 | umbrella 走路径 A；其余走路径 B | 已实现 |
+| **②** 每步统计或子采样扩展变量统计 | eABF / CZAR；其他 ABF 变体待做 | 平均力积分后的网格，或者网络候选 | 已实现方案在段边界读弹簧力统计 | 路径 B 加扩展变量（②-a），每步统计（②-b）待接口 | 1D / 2D 子采样 eABF 已实现；其他变体待做 |
+| **③** 不加 bias，靠编排轨迹 | forward flux（FFS）、string method（restrained / swarms / improved string） | 没有 bias，或者是路径 A 上的约束 | 只需要在段边界读 CV | 路径 A（string）；只读 CV（FFS） | restrained string 已实现；FFS / swarms 待做 |
 
 ### 7.2 第①类：周期更新的 bias
 
@@ -379,7 +369,7 @@ Torch V1 可以试用 `torch.multiprocessing` 共享 CUDA tensor。前提是用�
 | MetaD / WT-MetaD | Sidecar 里的 hills 列表（规范状态） | 网格，`updateParametersInContext` | `plumed driver` 的 `METAD`，并且开 `GRID_*` | WT 的 hill 高度用网格上的 V(s) 算，和 PLUMED GRID 的语义对齐 |
 | OPES_METAD | Sidecar 里压缩后的 kernel 列表，以及 Z、ε | 网格 | `plumed driver` 的 `OPES_METAD`（本地编译的 PLUMED 里 `opes` 模块已开） | PLUMED 的 OPES 是直接对 kernel 求和，我们是网格插值。两者的差异要单独量化，不能当成 bug，也不能拿它掩盖 bug |
 
-**共同的限制**：最多 3 维，这是 `Continuous{1,2,3}DFunction` 的上限。
+**共同的限制**：最多 3 维，这是 `Continuous{1,2,3}DFunction` 的上限（OPES 的例外见 §4.2）。
 
 ### 7.3 第②类：ABF 家族（子采样 eABF 已实现，其余为候选）
 
@@ -387,7 +377,7 @@ Torch V1 可以试用 `torch.multiprocessing` 共享 CUDA tensor。前提是用�
 
 **难点**：ABF 要用每一步的瞬时量来估计平均力，可 TorchForce runtime 只能在段边界读数据（§5.5）。经典 ABF 还要投影整个体系的总力，等于每步都要做一次 N×3 的 D2H 传输，所以**不采用经典 ABF，而是以扩展变量 ABF（eABF / CZAR）为基础**。
 
-**②-a：子采样 eABF，走路径 B（候选方案，现在就能试）**
+**②-a：子采样 eABF，走路径 B（已实现）**
 
 - 每个 CV 配一个**虚拟粒子** λ：不参与非键作用，有自己的质量和热浴。
 - 耦合项是 `CustomCVForce("0.5*kappa*(s-lam)^2 + table(lam)")`，其中：
@@ -397,10 +387,9 @@ Torch V1 可以试用 `torch.multiprocessing` 共享 CUDA tensor。前提是用�
 - 每 n 步在段边界读一次 `(s, λ)`，统计量送到 Sidecar。Sidecar 累积 histogram 和 κ(λ−s) 的均值，做 CZAR 估计，积分成网格，再在段边界提交。
 - **语义声明**：bias 按段更新，统计量是子采样得到的，所以**和 PLUMED DRR 那种每步更新的 eABF 不是同一个动力学历史**。要按 §5.3 的 async 精神单独验证 FES，不能宣称和每步更新的版本等价。
 - 实际 oracle：本地 PLUMED 构建没有可用 DRR，已采用独立 numpy 估计量与解析 FES；不为补该模块重编 PLUMED。
-- **ala2 冒烟结果（2026-10-15，见 `experiments/2026-10-15_ala2_smoke/RESULTS.md` 冒烟 3）**：
+- **λ 的定义（2026-10-15 ala2 冒烟 3，`experiments/2026-10-15_ala2_smoke/RESULTS.md`）**：
   1. 虚拟粒子可以作为 `CustomCVForce` 的 CV，但 **λ 必须用 pair 定义**：两个虚拟粒子用 k=0 的键连成同一个分子，λ = x₂ − x₁，通过 `CustomCompoundBondForce` 读取。如果用单个粒子的 x（`CustomExternalForce("x")`），CUDA 平台把分子平移回盒子时，λ 会跳一个盒长（实测跳变量等于盒长 3.28529 nm），而且还会被 barostat 缩放。
-  2. pair 定义下，和约束、PME、MonteCarloBarostat 都没有冲突（barostat 下 λ 的相对变化约 6e-7）。CMMotionRemover 会把虚拟粒子算进质心，它对 λ 动力学的影响没有测量。
-  3. 统计误差、采样步长 n 和同步开销三者之间怎么权衡，还没测。
+  2. pair 定义下，和约束、PME、MonteCarloBarostat 都没有冲突。CMMotionRemover 会把虚拟粒子算进质心，对 λ 动力学的影响没有测量。
 
 **神经网络 / 谱方法变体**（FUNN、CFF、spectral ABF）：它们的差别只在 Sidecar 里"怎么从统计量估出平均力或自由能"——训练网络，或者拟合基函数。交给 MD 的仍然是网格（不超过 3 维）。所以它们都建立在 ②-a 之上，复用同一个提交通道。
 
@@ -431,13 +420,13 @@ ala2 只能做冒烟（用户 2026-10-15："ala2 测不出来任何意义"），
 | P2 | RMSD、path CV | OPES_METAD；restrained string | 路径 B；orchestrator 的最小版本 |
 | P3 | mlcolvar 导出的 ML-CV | 子采样 eABF（②-a）；FFS；swarms string | ②-a 的三项待验证；完整的 orchestrator |
 | P4 | 神经 / committor CV | FUNN、CFF、spectral ABF（建立在 ②-a 上）；多 walker | Sidecar 训练环境（Phase 4 前定） |
-| 4.5 | — | 每步统计的 ABF 家族（②-b）；超过 3 维的 bias | openmm-torch 正式发布 `PythonTorchForce` |
+| 4.5 | — | 每步统计的 ABF 家族（②-b）；超过 3 维的 bias（OPES 除外，见 §4.2） | openmm-torch 正式发布 `PythonTorchForce` |
 
 **OPES（用户 2026-10-15："慢慢实现"）**：OpenMM 本身没有 OPES。查过 openmm_dev：`openmm/app` 里只有 `metadynamics.py`，`openmm/`、`openmm/app/`、`openmmtools/` 的 .py 文件里都没有 "opes"。所以 OPES 要自己做，参考实现是 PLUMED 的 `src/opes/`。
 
 **兼容策略**：Python / YAML API 优先；PLUMED 输入子集的 parser 放在 P1 后期。和 PLUMED 对比时，只要求同一 CV/Bias 的语义一致，不需要第一天就支持完整的 `plumed.dat`。[2]
 2026-10-18 已补首批严格子集（基本几何 CV、非周期输出 COMBINE、静态 restraint/walls；不支持的输入按行报错），
-范围与段边界时序限制见 `docs/phase4_initial.md`；不是完整 PLUMED 执行器。
+范围与段边界时序限制见 `docs/archive/phase4_initial.md`；不是完整 PLUMED 执行器。
 
 ## 8. mlcolvar、PySAGES、PLUMED 的分工
 
@@ -445,7 +434,7 @@ ala2 只能做冒烟（用户 2026-10-15："ala2 测不出来任何意义"），
 
 **PySAGES = 增强采样方法设计和 JAX 后端的参考。** 借鉴它的 CV 微分、采样方法的 `initialize/update` 结构、bias 状态变换和 OpenMM 适配经验。但不直接套用它的完整运行时，也不假定它的所有方法在我们的 Sidecar 模式下都能保持原来的严格时序。[8]
 
-**PLUMED = 离线数值 oracle（v0.3 收窄）。** 只用 `plumed driver`（PLUMED 2.10，装在 `./plumed4dev/`）对同一 topology / 坐标 / PBC / CV 定义的帧做对照：CV 值、bias 能量、每个原子上的力、WT-MetaD 的 hill 序列重放（把我们 MD 跑出的轨迹喂给参数相同的 `METAD`，PLUMED 那边开 `GRID_*`，然后比较两边的 HILLS）。**本项目运行路径不依赖 PLUMED；既有 openmm-plumed 构建已用于独立性能对照。** 不只比较最终 FES，还核对局部数值和力；使用现有构建，不再编译 PLUMED。[2]
+**PLUMED = 离线数值 oracle（v0.3 收窄）。** 只用 `plumed driver`（PLUMED 2.10，装在 `./plumed4dev/`）对同一 topology / 坐标 / PBC / CV 定义的帧做对照：CV 值、bias 能量、每个原子上的力、WT-MetaD 的 hill 序列重放（把我们 MD 跑出的轨迹喂给参数相同的 `METAD`，PLUMED 那边开 `GRID_*`，然后比较两边的 HILLS）。**本项目运行路径不依赖 PLUMED；既有 openmm-plumed 构建用于独立性能对照（§12，构建限制见 §13）。** 不只比较最终 FES，还核对局部数值和力。[2]
 
 ## 9. Repo 结构：模块边界专门为替换后端做准备
 
@@ -506,53 +495,20 @@ openmm-ES/
     └── benchmark_method.md
 ```
 
+上面的树是 2026-10-15 的原始规划，不再更新；实际结构以 `src/om_sampling/` 为准（`orchestrator/`、`benchmarks/`、`backends/jax/`、`docs/compatibility.md`、`docs/benchmark_method.md` 没建；numpy 参考语义在 `cv/reference.py`、`bias/reference.py`，没有单独的 `semantics` 目录；hill 时序测试在 `tests/metad`，没有 `bias_timeline`）。
+
 不要在 repo 里为将来的 JAX 或 `PythonTorchForce` 写一大堆空实现；只保留接口定义、可读的技术契约、与后端无关的 golden tests，以及最小的 placeholder。
-
-**实际建成情况（截至 2026-10-16，Phase 3 进行中）**
-
-已有：
-- `pyproject.toml`（没装进环境，用 `PYTHONPATH=src` 跑）
-- `configs/ala2_umbrella.yaml`
-- `src/om_sampling/`：
-  - `spec/`：`cv.py`、`bias.py`、`config.py`
-  - `cv/`：`selection.py`、`reference.py`
-  - `bias/reference.py`
-  - `backends/torch/`：`geometry.py`、`cvset.py`、`biasset.py`
-  - `runtime/openmm_torchforce.py`：`PathABias`、`SegmentRunner`
-  - `diagnostics/`：`plumed_driver.py`、`native_mirror.py`
-- `tests/`：
-  - `torch_backend/`、`plumed_driver/`、`finite_difference/`、`restart/`
-  - `ensemble/`：系综测试，上面的树里没有，是新增的
-  - 共用的 `ala2_case.py`，以及 `data/ala2_frames.npy`
-- `examples/ala2_phi_psi/umbrella.py`
-- `docs/`：`physics_contract.md`，以及新增的 `STATUS.md`
-
-与上面的树不同的地方：
-- **还没建**：`orchestrator/`、`benchmarks/`、`docs/compatibility.md` / `benchmark_method.md`，以及 `tests/` 下的 `reference_cv`、`bias_timeline`（hill 时序测试放在 `tests/metad`）。它们按各自的 Phase 再建。
-- **Phase 2 新建（2026-10-16）**：
-  - `transport/`：`protocol.py`、`zmq.py`；没有 `cuda_ipc.py`。
-  - `sidecar/`：`worker.py`、`state_store.py`、`process.py`、`methods/`（`schedule`、`probe`、`statistics`）。
-  - `runtime/sidecar_client.py`。
-  - `docs/protocol.md`。
-  - `tests/protocol`，以及 `tests/sidecar`（上面的树里没有，是新增的）。
-- **Phase 3 新建（2026-10-16）**：
-  - `sidecar/methods/metad.py`（PLUMED METAD 网格的 numpy 移植）；`runtime/openmm_torchforce.py` 里的 `PathBMetaD`。
-  - `configs/ala2_wtmetad.yaml`、`examples/wtmetad_single_walker/wtmetad.py`。
-  - `tests/metad`（上面的树里没有，是新增的；hill 时序的测试在这里，没有单独建 `bias_timeline`）。
-  - 多 walker：`sidecar/multi.py`（共用的 Sidecar）、`runtime/multiwalker.py`（启动器）；`wtmetad.py --walkers N`；测试 `tests/protocol/test_multiwalker.py`、`tests/metad/test_metad_multiwalker.py`。没有单独建 `examples/wtmetad_multiwalker`（并入单 walker 示例）。
-- **numpy 参考语义放的位置**：放在 `cv/reference.py` 和 `bias/reference.py`，没有单独建 `semantics` 目录。
-- **路径 A 的版本时序测试放的位置**：在 `tests/restart` 里。
 
 ## 10. 分阶段开发计划与验收
 
-以下保留各日期的原始开发／验收记录；未勾选项需结合当时日期理解，当前完成状态以 STATUS 的 Current snapshot 和具体 RESULTS 为准。
+各 Phase 的定义、勾选项和完成判据保留；结果只留结论和证据路径，完整记录见各 RESULTS 与精简前全文（`docs/archive/OpenMM_ES_Plan_v0.3_full_2026-12-07.md`）。当前状态以 STATUS 为准。
 
 ### Phase 0 — 确认真实环境，建立性能账本，过 G0
 
 - [x] 记录版本：Python 3.12、OpenMM 8.5.2、openmm-torch 1.5.1、torch 2.12.0（cu129）、CUDA 驱动；记录 GPU 型号和 precision mode。 **（2026-10-15 已记：Python 3.12、OpenMM 8.5.2、openmm-torch 1.5.1、torch 2.12.0、驱动 580.178.04、2080 Ti；mixed 下 positions 为 float32，double 下为 float64）**
-- [ ] 跑 `OpenMM-only` 基线：同一 topology、dt、PME、约束和温压设定下测 ns/day。
+- [x] 跑 `OpenMM-only` 基线：同一 topology、dt、PME、约束和温压设定下测 ns/day。 **（RTX 5090：DHFR 1220 ns/day（`experiments/2026-11-04_molink_vs_torch_5090/RESULTS.md`），PTP1B 约 207–209 µs/步（`docs/TECHNICAL_REPORT.md` §6））**
 - [x] 路径 A：`TorchForce` 零 bias、harmonic distance、torsion 三个例子，确认模块签名、global parameter 怎么传进 `forward`、positions 的 dtype / device、单位和力。 **（2026-10-15 完成，全部通过，见 `experiments/2026-10-15_phase0_pathA/RESULTS.md`）**
-- [ ] 同一个简单 restraint 用 OpenMM 原生的 `Custom*Force` / `CustomCVForce` 实现一遍，作为性能和数值基准。 **（数值部分完成：与 TorchForce 在 double 下逐项相等；性能部分待测，GPU 被占用）**
+- [x] 同一个简单 restraint 用 OpenMM 原生的 `Custom*Force` / `CustomCVForce` 实现一遍，作为性能和数值基准。 **（数值：与 TorchForce 在 double 下逐项相等；性能：RTX 5090 上 φ/ψ 原生 CustomCVForce +0.016 ms/步，`experiments/2026-11-04_molink_vs_torch_5090/RESULTS.md`）**
 - [x] 同一批帧交给 `plumed driver`，对照 CV 值、bias 能量和力。 **（2026-10-15 完成：CV 值差 1.2e-11 rad；路径 A 总能量差 1.1e-10、逐原子力差 2.5e-9）**
 - [ ] 打开 `useCUDAGraphs` 后，确认 `context.setParameter` 仍然生效，并比较 ms/step。 **（setParameter 生效已确认，无一步滞后；ms/step 待测）**
 - [x] **G0（强制门，用户 2026-10-15 定）**：在 openmm_dev 的 CUDA 平台上验证路径 B。四项都通过才算 G0 通过：
@@ -567,16 +523,12 @@ openmm-ES/
   
   **G0 不通过 → 阻断 Phase 3 的 MetaD**，回到设计层面重新选方案（候选：每次沉积后 reinitialize、等 §4.4），不在路径 B 上一层层叠补丁。
 
-  **G0 结果（2026-10-15，181 / 2080 Ti，ala2，torsion CV，1–3D 周期表，mixed/double × graphs 开/关）：通过。** 四项全部在噪声推出的容差内；double 下路径 B 与原生实现的力完全相等；在段边界提交后，版本 k 管第 (k·n, (k+1)·n] 步，与 setParameter 切换逐位一致，迟一步的对照能检测出来。证据见 `experiments/2026-10-15_G0/RESULTS.md`。Phase 3 MetaD 不再被阻断。未覆盖：非周期表、跨分子 CV 的路径 B、NPT 下的路径 B；性能数字这次 GPU 被别的任务占用，不可用。
-- [ ] 用 Nsight Systems（181 上有 `/usr/bin/nsys`）看 Force 计算、kernel launch、D2D / CPU 传输和同步点，不预先承诺加速比。
+  **G0 结果（2026-10-15，2080 Ti，ala2，1–3D 周期表，mixed/double × graphs 开/关）：通过。** 四项全部在噪声推出的容差内；版本 k 管第 (k·n, (k+1)·n] 步，与 setParameter 切换逐位一致，迟一步的对照能检测出来（`experiments/2026-10-15_G0/RESULTS.md`）。当时未覆盖：非周期表、跨分子 CV 的路径 B、NPT 下的路径 B。
+- [x] 用 Nsight Systems（181 上有 `/usr/bin/nsys`）看 Force 计算、kernel launch、D2D / CPU 传输和同步点，不预先承诺加速比。 **（RTX 5090 nsys：`experiments/2026-11-10_molink_perf/run_fulda/`、`experiments/2026-11-24_layer_streams/`、`experiments/2026-11-27_boundary_perf/`；拆分见 `docs/ACCELERATION_ROADMAP_2026-12-06.md` §2）**
 
 **完成判据**：给出同一体系 `T_base` / `T_native` / `T_torchA` / `T_torchB` 的可重现实测值，并注明 GPU 型号；Torch 的力与原生实现、`plumed driver` 精确对齐；G0 有明确的通过 / 不通过结论和证据。
 
-**Phase 0 现状（2026-10-15）**：
-- **数值部分和 G0 已完成。**
-- **性能账本还没测**，原因是 181 的 GPU 一直被别的窗口的任务占用：先是 PID 6479 的 `long_run_1aki.py`，后来是 PID 286642 的 `replay_s1.py`。
-- **T_native 怎么测**：Phase 1 的 `diagnostics/native_mirror.py` 可以对任意配置生成原生实现。但它只能用来测性能和估计 mixed 精度的噪声，不能当 double 精度的参考（见 §14）。
-- **在哪张卡上测**：按 §12，到 4090 / 5090 上测，等用户安排。
+`T_native` 可用 `diagnostics/native_mirror.py` 从同一配置生成，只用来测性能和估计 mixed 精度噪声，不能当 double 参考（§14）。
 
 ### Phase 1 — Torch CV/Bias 能用（最高优先级）
 
@@ -588,19 +540,7 @@ openmm-ES/
 
 **完成判据**：用户不用自己写 TorchScript，只要声明 2D φ/ψ 或 distance CV，就能在 OpenMM 里跑 umbrella sampling，并且有物理正确性测试。
 
-**Phase 1 结果（2026-10-15，181 / 2080 Ti，GPU 与别的窗口共用，所以没有性能数字）：功能和正确性完成。** 用 YAML 声明 φ/ψ，再跑 `examples/ala2_phi_psi/umbrella.py` 就能跑 umbrella 窗口（2 个窗口冒烟加续跑已验证；生产规模的 144 窗口 × 1 ns 和 WHAM/MBAR 都没跑，要先报计划）。
-
-正确性证据：
-- CV 和 bias 与 numpy 一致（≤2.7e-15）；
-- 与 `plumed driver` 一致（CV ≤1.6e-12，能量 8.0e-10，逐原子力 9.3e-9）；
-- FD 比值 0.033；
-- mixed 精度在噪声的 1/7 以内；
-- 平移晶格像后 CV 不变；
-- 崩溃后续跑与不中断的运行逐位一致；
-- 版本时序可以逐段核对；
-- 解析双阱模型上 umbrella 窗口的 ⟨r⟩ 和 Var(r) 与精确分布一致（最大 |z| 1.55）。
-
-反向对照（同一批数据对错误的参考值）："漏掉 ½" 偏离到 16.6σ；漏掉 r² Jacobian 只偏离到 5.0σ，这类错误这个测试只能勉强看出来。
+**Phase 1 结果（2026-10-15，2080 Ti）：功能和正确性完成**（numpy、`plumed driver`、FD、PBC、续跑逐位、解析双阱系综均通过；`experiments/2026-10-15_phase1/RESULTS.md`）。umbrella 只做了 2 个窗口冒烟加续跑，生产规模窗口和 WHAM/MBAR 没跑。系综测试对"漏掉 r² Jacobian"这类错误只偏离 5.0σ，灵敏度有限。
 
 ### Phase 2 — Sidecar + ZeroMQ 基础闭环（不要跳过）
 
@@ -610,25 +550,7 @@ openmm-ES/
 - [x] MD 在 step 分段边界安全提交；消息有序号、ACK、去重、超时和重连。 **（丢包靠 PING/PONG 判定，不用超时阈值；`wait_timeout_s` 可选）**
 - [x] 验证 Sidecar 很慢、暂停或崩溃时，strict 和 async 两种模式的行为都符合契约。 **（strict 下与本地 Phase 1 逐位一致）**
 
-**Phase 2 结果（2026-10-16，181 / 2080 Ti，只做正确性）**：
-
-- **测试**：`tests/protocol` 7 项、`tests/sidecar` 8 项，全部通过。
-- **strict 模式**：下列情况都与本地 schedule 逐位一致，Sidecar 的日志也与不中断的运行一致：
-  - Sidecar 慢、暂停（SIGSTOP）、崩溃后 relaunch；
-  - MD 崩溃后续跑；
-  - 起点步数不是 n 的倍数。
-- **async 模式**：
-  - 滞后的提交记录了 `produced_at_step`；
-  - MD 只在开始和结束处等待；
-  - Sidecar 永久消失时 MD 照常跑完，pending 消息保存在 `state.json`；
-  - 带 pending 续跑时，每个样本恰好到达一次。
-- **opus 审查**：发现 1 个 P0（更新边界原来按 `step % n` 判定，起点不对齐时 bias 会悄悄停止更新）和 4 个 P1，都已修复，并补了反向对照测试。
-- **未做**：
-  - 本地 fallback；
-  - backpressure（留到 Phase 3）；
-  - 多 walker；
-  - tcp。
-- **已知代价**：strict 模式下，analysis lane 会卡住 checkpoint；Sidecar 的输出目录放在 NFS 上时，同步点会被拖慢。
+**Phase 2 结果（2026-10-16，2080 Ti，正确性）**：strict 下 Sidecar 慢 / 暂停 / 崩溃 relaunch、MD 崩溃续跑、起点不对齐都与本地 schedule 逐位一致；async 下滞后提交有 `produced_at_step`，带 pending 续跑每个样本恰好一次（`experiments/2026-10-16_phase2/RESULTS.md`）。没有本地 fallback；tcp 未做。
 
 **完成判据**：Sidecar 真的是另一个进程；它的运行时长、独立的 GC 和日志不会无故阻塞 MD 的每一步，只在定义好的参数依赖点同步。
 
@@ -638,15 +560,9 @@ openmm-ES/
 - [x] Sidecar 持有并合并 hills，更新 MD 侧的网格。 **（单 walker 和多 walker）**
 - [x] 单 walker `strict`：用 `plumed driver` 重放（`METAD` 参数相同，并开 `GRID_*`），对比 hill 历史和 bias 力。 **（hill 中心、高度、V(s)、dV/ds 都在舍入误差界内一致；表格插值与 PLUMED 网格插值的差异已量化）**
 - [x] 多 walker `strict` 的一致性；`async-lagged` 的版本记录；replay 测试。 **（2026-10-16，按 D2：共用一个 Sidecar（`sidecar/multi.py`），启动器 `runtime/multiwalker.py`；strict 与 PLUMED `WALKERS_MPI` 的 hill 完全一致，walker / Sidecar 崩溃续跑逐位一致；见 `docs/physics_contract.md` §6、`docs/protocol.md` §7）**
-- [x] 模拟 Sidecar 迟到、消息乱序、缓冲溢出和重启恢复。 **（迟到、乱序、重启恢复已有测试；背压按 D4 实现（2026-10-18）：Sidecar 暂停时 pending 峰值 5 ≤ 推导上界 8，不设上界的反向对照为 14；证据见 `experiments/2026-10-17_phase3_backpressure/RESULTS.md`。两项 PLUMED 重放对照因 180 上 plumed 起不来，待在 181 补跑）**
+- [x] 模拟 Sidecar 迟到、消息乱序、缓冲溢出和重启恢复。 **（背压按 D4 实现（2026-10-18）：pending 峰值 5 ≤ 推导上界 8，不设上界的反向对照为 14；`experiments/2026-10-17_phase3_backpressure/RESULTS.md`）**
 
-**Phase 3 进度（2026-10-16，181 / 2080 Ti，只做正确性）**：单 walker 和多 walker 的 strict / async WT-MetaD 完成，证据见 `experiments/2026-10-16_phase3/RESULTS.md`；缓冲溢出 / 背压 2026-10-18 按 D4 完成，证据见 `experiments/2026-10-17_phase3_backpressure/RESULTS.md`。
-- hill 时序按 D1 对齐 PLUMED：边界 b 读 CV，`step(1)` 后提交含 hill b 的网格；strict 运行与测试里独立写的参考逐位一致，提前一步提交的反向对照在第一个 hill 之后的边界就分开。
-- Sidecar 的 METAD 网格是 PLUMED 源码的 numpy 移植，与 `plumed driver` 重放在舍入误差界内一致。
-- 协议升级到 esc.v2（D3）：Sidecar 状态存在 MD 的 checkpoint 里，Sidecar 工作目录在 `/dev/shm`。
-- MD 崩溃（含待提交的 hill）、Sidecar 崩溃、续跑延长都与不中断的运行逐位一致。
-- 多 walker（D2）：共用一个 Sidecar，strict 按 PLUMED `WALKERS_MPI` 的轮次沉积，与 `plumed driver --multi` 的 hill 完全相同；walker 崩溃（含停在不同 checkpoint）、Sidecar 崩溃后续跑都与不中断的运行逐位一致；async 多 walker 不保证续跑后逐位复现（每个 hill 仍恰好一次）。
-- 限制：只支持周期 CV；`pace` 必须等于 `segment_steps × update_stride`；表格力是 OpenMM 的样条，不是 PLUMED 的；跨节点 `tcp://` 暂不做（用户 2026-10-16）。
+**Phase 3 结果（2026-10-16，2080 Ti，正确性；`experiments/2026-10-16_phase3/RESULTS.md`）**：hill 时序按 D1 对齐 PLUMED，提前一步提交的反向对照能分开；METAD 网格是 PLUMED 源码的 numpy 移植；async 多 walker 不保证续跑逐位复现（每个 hill 仍恰好一次）。限制：`pace` 必须等于 `segment_steps × update_stride`；表格力是 OpenMM 的样条，不是 PLUMED 的（非周期 CV 后来按 N1–N4 支持）。
 
 **完成判据**：从 checkpoint 恢复后得到同一逻辑下的 bias 历史；不会因为网络波动而无声地丢 hill。
 
@@ -665,10 +581,10 @@ PLUMED RATIONAL 的 D_MAX stretch，不能直接声称数值等价。前向使�
 后续若改为稀疏邻居表，必须先补 skin、每步位移/盒子失效检测和容量溢出拒绝的完整协议；
 仅在段边界重建不足以保证段内不漏 pair。首版不把稀疏邻居表或 Phase 4 整体标为完成。
 
-- [x] 首批 coordination / 显式 contacts / contact-map 标量分量（2026-10-18，CPU 数值与梯度验证；`docs/phase4_initial.md`）。
+- [x] 首批 coordination / 显式 contacts / contact-map 标量分量（2026-10-18，CPU 数值与梯度验证；`docs/archive/phase4_initial.md`）。
 - [x] RMSD / path CV（2026-10-19，PLUMED RMSD / PATHMSD 语义，与 `plumed driver` 对照；`docs/rmsd_path.md`，`experiments/2026-10-19_rmsd_path/RESULTS.md`）。发现 openmm-torch 的 `torch.jit.freeze` 会去掉 `.detach()`，规则写进 contract §1.2。
-- [x] OPES_METAD（2026-10-20，PLUMED 语义，固定 SIGMA，单 walker，路径 B 网格表；用户决定 P1–P4）：Sidecar 与 `plumed driver` 重放在测得的舍入噪声内一致、每次合并决策一致；strict 逐位一致、续跑逐位一致；ala2 GPU 冒烟。PLUMED 的力不等于 −∂V/∂s、表在 kernel cutoff 处的误差写为已知差异（contract §5.1；`experiments/2026-10-20_opes/RESULTS.md`）。FES 检查（O-V4，2026-10-20，183，32 × 8 ns）：重加权 FES 在统计误差内等于精确解，表与直接求和的差别在 FES 上不可见（`experiments/2026-10-20_opes_fes/RESULTS.md`）。
-- [x] 子采样 eABF + CZAR（§7.3 ②-a，2026-10-20，一维，用户决定 A1–A6）：估计量与独立 numpy 参考一致，力与解析一致，strict 逐位一致、续跑逐位一致，ala2 GPU 冒烟（`experiments/2026-10-20_eabf/RESULTS.md`，contract §5.2）。FES 检查（A-V4，183，32 × 48 ns）：CZAR 的 FES 在统计误差内等于精确解（RMSE 0.020 kJ/mol，分辨率 0.11 kJ/mol，`experiments/2026-10-20_eabf_fes/RESULTS.md`）；二维要 Poisson 积分，下一步。
+- [x] OPES_METAD（2026-10-20，PLUMED 语义，固定 SIGMA，单 walker，路径 B 网格表；用户决定 P1–P4）：`plumed driver` 重放、strict / 续跑逐位、GPU 冒烟、O-V4 FES 均通过；PLUMED 的力不等于 −∂V/∂s、表在 kernel cutoff 处的误差是已知差异（contract §5.1；`experiments/2026-10-20_opes/RESULTS.md`、`experiments/2026-10-20_opes_fes/RESULTS.md`）。
+- [x] 子采样 eABF + CZAR（§7.3 ②-a，2026-10-20，一维，用户决定 A1–A6）：numpy 参考、解析力、strict / 续跑逐位、GPU 冒烟、A-V4 FES 均通过（contract §5.2；`experiments/2026-10-20_eabf/RESULTS.md`、`experiments/2026-10-20_eabf_fes/RESULTS.md`）；二维见 STATUS。
 - [ ] 新 pair CV 的 CUDA Graphs 实测；RMSD 的性能实测（Jacobi 的 kernel 数）。
   **设计约束（2026-10-16，参考 PLUMED 团队的性能教程 [10]）：**
   - **cutoff 与邻居表。** coordination / contact 这类成对 CV 不加 cutoff 是 O(N²)；PLUMED 用开关函数的 `D_MAX` 让函数在 cutoff 外严格为 0，再配 linked-cell 和稀疏存储，降到 O(N)。我们的难点是 **CUDA Graphs 要求形状固定，而邻居表的长度是动态的**。候选做法：固定容量的邻居表加 mask（溢出时显式报错或重建 Context，不能悄悄截断），或者只在段边界重建邻居表。动手前先在设计稿里定方案，并测 graphs 开 / 关的代价。
@@ -733,7 +649,7 @@ PLUMED RATIONAL 的 D_MAX stretch，不能直接声称数值等价。前向使�
 
 第 2 项可以用 `src/om_sampling/diagnostics/native_mirror.py` 从同一份配置生成（一个 CustomCVForce，全局参数名和路径 A 一样）。限制：组中心不能跨分子。
 
-**后续范围更新（2026-10-30 起）**：用户已授权 openmm-plumed 对照，已有可移植构建与多线程同卡结果；它与原生 OpenMM、TorchForce、MOLINK 一并进入账本。用户 2026-11-10 禁止再编译 PLUMED；某 action 在现有目标机构建中缺失时，记录缺口并保留能做的数值对拍，不为它重建依赖。
+**openmm-plumed（2026-10-30 起用户授权）**进入账本；用现有构建（§13），某 action 在目标机构建中缺失时记录缺口，不为它重建依赖。
 
 **为什么不拿 `plumed benchmark` 当对照（2026-10-16，用户确认）**：PLUMED 2.10 自带 `plumed benchmark`（本地 `plumed4dev` 里有），它在内存里的固定坐标上反复算一份 input，测的是 CV 本身的计算代价 [10]。但在 GPU MD 里接 PLUMED，每一步都要：坐标 GPU→CPU、CPU 算 CV 和 bias、力 CPU→GPU，并且每步都有一次同步，打断 GPU 的 kernel 队列。这一来回和同步的代价不随 CPU 优化而消失，卡越快、单步越短占比越大，5090 上最不能容忍（用户 2026-10-16）。`plumed benchmark` 恰好把这部分排除在外，拿它对照会让 PLUMED 显得比实际快。所以不用。
 
@@ -748,7 +664,7 @@ PLUMED RATIONAL 的 D_MAX stretch，不能直接声称数值等价。前向使�
 - 重复测量，用 bootstrap 给误差；没有误差的数字不用来下结论；
 - 每个数字注明 GPU 型号、体系规模、CV 数量、precision 和 graphs 开关。
 
-**硬件**：性能结论要在 4090 / 5090 上测，因为项目的动机就是"高端卡上 CV 成了瓶颈"。2080 Ti 上的性能数字只能作为开发参考，**不能拿来否决方案**。每个数字都注明 GPU 型号。
+**硬件**：性能结论在 4090 / 5090 上测（§0.1）；2080 Ti 的数字只作开发参考，**不能拿来否决方案**。
 
 **关于 GPU 很难算满**：SM 利用率低，可能是 CPU 调度、同步、kernel 太短、SM 并发受限造成的，也可能只是小体系在单卡上本来就用不满。要看时间线，不能只看 GPU 利用率的百分比。
 
@@ -774,21 +690,16 @@ PLUMED RATIONAL 的 D_MAX stretch，不能直接声称数值等价。前向使�
 7) PythonTorchForce adapter（openmm-torch 发版后）；JAX backend（接口可用后）
 ```
 
-**进度（2026-10-16）**：
-- 第 0 步：数值部分和 G0 已完成，性能没测。
-- 第 1、2 步：已完成，在 ala2 上做过冒烟，并有正确性和系综测试。
-- 第 3 步（Sidecar）：已完成（2026-10-16），见 `experiments/2026-10-16_phase2/RESULTS.md`。
-- 第 4 步（strict WT-MetaD）：单 walker 和多 walker 已完成（2026-10-16，正确性），见 `experiments/2026-10-16_phase3/RESULTS.md`；背压 2026-10-18 完成（D4）。第 5 步里的多 walker 因此已经提前完成。
-- 当前状态以 `docs/STATUS.md` 为准。
+进度见 `docs/STATUS.md`。
 
-**V1 发布门槛**：`Torch CV/Bias`、`TorchForce`（路径 A + 路径 B）、`basic Sidecar`、`strict umbrella`、`strict single-walker WT-MetaD`、`checkpoint/restart`、`plumed driver 数值对照`、`在高端卡上的性能基准`，全部完成。**现状（2026-10-16）**：除"在高端卡上的性能基准"外，其余各项的功能和正确性都已完成（ala2 上验证；umbrella 只做了 2 个窗口的冒烟，没有生产规模的运行）。
+**V1 发布门槛**：`Torch CV/Bias`、`TorchForce`（路径 A + 路径 B）、`basic Sidecar`、`strict umbrella`、`strict single-walker WT-MetaD`、`checkpoint/restart`、`plumed driver 数值对照`、`在高端卡上的性能基准`，全部完成。各项均已完成（性能基准在 RTX 5090 上，`docs/TECHNICAL_REPORT.md` §6；umbrella 只做了 2 个窗口冒烟，没有生产规模运行）。
 
 ### 首先明确不做
 
 - 不等 JAX 或 `PythonTorchForce` 完善才开工；不提前开发依赖于不存在或未验证接口的 adapter。
 - 本项目实际采样不依赖 PLUMED；openmm-plumed 仅用于已授权对照。使用现有构建，禁止再编译 PLUMED（用户 2026-11-10）。
 - 不复制 PLUMED 所有的 action，也不把完整的 PLUMED parser 当成 V1 的前提。
-- ~~不为最简单的几何 CV 自研一套 CUDA OpenMM 插件。~~ **作废（用户 2026-11-05："明确 MOLINK 做起来 多个方法 都做起来"；见 §0.1.1 和 `docs/design_molink_leg.md`）。**
+- ~~不为最简单的几何 CV 自研一套 CUDA OpenMM 插件。~~ **作废（用户 2026-11-05："明确 MOLINK 做起来 多个方法 都做起来"；见 §0.1.1 和 `docs/archive/design_molink_leg.md`）。**
 - 不在 ZeroMQ 里传每一步的完整 GPU 坐标和力，假装这样能加速积分。
 - 不把 `torch.multiprocessing` 共享 CUDA tensor 直接当成将来 JAX 也能用的通用跨进程协议。
 - 不把 Sidecar 的 async-lagged 更新冒充严格同步的 Metadynamics。
@@ -797,8 +708,8 @@ PLUMED RATIONAL 的 D_MAX stretch，不能直接声称数值等价。前向使�
 
 ## 14. 还需要小实验确定的工程细节（不能想当然）
 
-- TorchForce 1.5.1：global parameter 以什么顺序、什么形式传进 `forward`；positions 实际的 dtype（float32 还是 float64，和 precision mode 有没有关系）；`setUsesPeriodicBoundaryConditions` 打开后 box 的格式。
-- `useCUDAGraphs`：哪些模块能被捕获；开了之后 `setParameter` 是否仍然生效；warmup 步数怎么定。
+- TorchForce 1.5.1：`setUsesPeriodicBoundaryConditions` 打开后 box 的格式（global parameter 与 positions dtype 已查明，见下文与 Phase 0）。
+- `useCUDAGraphs`：哪些模块能被捕获；warmup 步数怎么定（`setParameter` 仍生效，Phase 0 已确认）。
 - 路径 B（G0）：TorchForce 放在 CustomCVForce 里的 CUDA 开销；`updateParametersInContext` 的耗时随网格大小怎么变；有多个 CV 时的开销。
 - **CUDA 平台会把分子整体平移回盒子里，TorchForce 收到的就是平移后的坐标**（冒烟 3、4 已实测）。TorchForce 不管单独用还是放在 `CustomCVForce` 里、开不开 graphs，看到的都是平移后的坐标；`setPositions` 时就平移一次，运行中还会再平移，平移以 OpenMM 意义上的"分子"为单位（任何 Force 里的 bond 都会把原子连成同一个分子）。**因此：凡是跨分子的 CV，在 TorchScript 里必须用 `boxvectors` 做最小镜像**（TorchForce 要设 `setUsesPeriodicBoundaryConditions(True)`）；同一分子内部的 CV 不需要。最小镜像的 TorchScript 实现（三斜约化形式）已和 numpy、原生带 PBC 的 `CustomBondForce` 对过，NVT、NPT 下都一致（距离差 ≤3.7e-7 nm）。注意：在 System 里给 CV 原子加 bond（哪怕 k=0）会改变分子划分，也会改变平移行为。这正是 eABF 的 pair λ 能用的原因，但不要无意中引入。
 - **重复 `setPositions`（坐标完全相同）也会改变 DeterministicForces 轨迹**（2026-10-15 实测：1 步后差 2.3e-7 nm，500 步混沌放大到 0.32 nm；只调 `getState` 不影响；内部原因未查）。所以：比轨迹的测试，各 context 的 API 调用序列必须完全一致；Phase 3 的 restart 应走 `createCheckpoint` / `loadCheckpoint`，不能假定 `setState` / `setPositions` 能逐步复现（建 restart 时验证）。见 `experiments/2026-10-15_phase0_pathA/RESULTS.md`。
@@ -827,9 +738,8 @@ PLUMED RATIONAL 的 D_MAX stretch，不能直接声称数值等价。前向使�
 
 ## 当前实施原则（2026-11-13 整理）
 
-- 保留 TorchForce 默认路径与原生 MOLINKForce；数学语义、Sidecar、提交／恢复运行层共用。原生模块当前为 0.8.0，能力和覆盖以 STATUS / RESULTS 为准。
-- A1 hydration、A2 groups、A3 PATHMSD、A5 hydration 邻居接入已完成。近期 A4 secondary OPTIMAL / SIMPLE，A6 Q4/Q6 按接口和科学需求接续；Atlas 的其余 194 项保留长期候选身份。
+现状、模块版本与 Atlas 进度见 `docs/STATUS.md`。仍约束设计的几条：
+
 - 每步力与历史状态更新分开；D1、strict/async、D4 和联合 checkpoint 按现有 contract / esc.v2 执行，不以性能优化改写方法语义。
-- E1 整理入口、版本和论文证据，按 11-13 授权搭框架；应用体系用户尚未决定，见 `paper/`；E2 仅在瓶颈证据支持时探索共享计算／原生 Graph。当前文档整理不启动实现、构建或占卡。
-- 性能分别报告 CV／bias 增量、积分循环和完整 Job，使用同机对照。PLUMED 作独立数值／性能参照，使用现有构建；禁止重编。
-- ML 模型由其他项目提供；JAX / PythonTorchForce 在约定接口可用后再接，不提前写空 adapter。
+- Atlas 未实现的项保留长期候选身份（§0.1.1）；共享计算／原生 Graph 只在瓶颈证据支持时做。应用体系 PTP1B（用户已选定）。
+- 性能分别报告 CV／bias 增量、积分循环和完整 Job，使用同机对照（§12）。
