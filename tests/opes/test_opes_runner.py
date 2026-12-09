@@ -249,7 +249,8 @@ def test_kernels_vs_plumed(ref):
           f"(tol {tol_s:.1e}), heights rel {rel_h:.1e} (tol {tol_h:.1e}); heights {ours[:, 2].min():.3g}.."
           f"{ours[:, 2].max():.3g}")
     assert dc == 0.0 and rel_s <= tol_s and rel_h <= tol_h
-    assert int(pl["colvar"][-1, -1]) == len(json.load(open(os.path.join(d, "state.json")))
+    from molink.runtime.sidecar_runner import read_checkpoint_state   # kernels live in tables_<step>.npz since C2/C3
+    assert int(pl["colvar"][-1, -1]) == len(read_checkpoint_state(os.path.join(d, "state.json"))
                                                ["sidecar"]["state"]["lanes"]["method"]["method"]["kernels"])
 
 
