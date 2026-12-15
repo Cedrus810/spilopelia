@@ -23,7 +23,7 @@
  * "per_particle": [] (none), "config": flat numeric lists, one entry per CV / per term:
  *   cv_kind   0 distance, 1 angle, 2 torsion, 3 position x, 4 position y, 5 position z
  *   cv_atoms  4 per CV (unused slots -1);  cv_pbc  0 / 1
- *   term_cv, term_kind (0 harmonic, 1 upper_wall, 2 lower_wall), term_exp, term_eps, term_offset, term_period,
+ *   term_cv, term_kind (0 harmonic, 1 upper_wall, 2 lower_wall, 3 linear: kappa d, 0.8.23), term_exp, term_eps, term_offset, term_period,
  *   term_kappa, term_at (indices into "globals")
  * Buffers: positions (read, device float[3N]), forces (write, device float[3N]), energy (write, device double[1]),
  * globals (read, host double[G]; required if G > 0), box (read, host double[9]; required if any cv_pbc = 1),
@@ -56,6 +56,35 @@
  *   geomBiasKernel    as before; reads the pair CVs' s, writes their dE/ds;
  *   pairForceKernel   one warp per atom in a pair: lanes take its pairs strided (fixed), then a fixed shuffle tree;
  *                     -sum of dE/ds * +-grad, added to the forces geomBiasKernel wrote.
+ * 0.8.26 (2026-12-15, asked by IBS-OPES, user chose "openmm-ES 放宽维数" for the 6D/7D mainline bias): ok_* kernel
+ * dimension d (ok_cv without ok_dz, or ok_dz) 1-8 (was 1-4); table layout and formula unchanged. The per-thread G_j go
+ * through lrD (64 threads x 4) in batches of 4: d <= 4 is one batch, the 0.8.25 arithmetic and order (bitwise);
+ * d = 5-8 merges G_0..3, syncs, then G_4..7 with the same per-thread factors. No new shared arrays (okG 4 -> 8).
+ * 0.8.25 (2026-12-12, user "3d表他做了torch版本没坐上molink版本"; IBS-OPES online 3D OPES, their LiveOPES3DModule):
+ * optional kernel-sum OPES on ok_cv (1-4 module CVs y, usually COMBINE rows), ok_cap [K]: E = pref logaddexp(log p -
+ * log Z, log eps), log p = logsumexp_k (logw_k - 1/2 sum_j is_kj (y_j - c_kj)^2), diagonal widths, every kernel (no
+ * cutoff). `tables` = [n, log Z, log eps, pref, K x (c (d), is (d), logw)] (n <= K kernels in use, the first n rows);
+ * an update is one table upload (no globals, so it also works inside a CustomCVForce: write the inner clone). One
+ * online log-sum-exp per thread over its kernels, merged by thread 0 (block order fixed: deterministic). Exclusive
+ * with table_* / pb_* / lr_* (shares the lowrank shared arrays). Without ok_*: 0.8.24 unchanged.
+ * Optional ok_dz [d] (1-4, 12-12, asked by IBS-OPES: the projection is fitted after the Context exists): ok_cv are then
+ * n inputs r (up to kMaxCV module CVs) and y = A r + b with A (d x n) and b (d) in the table after the header:
+ * `tables` = [n, log Z, log eps, pref, A (d x n), b (d), K x (c, is, logw)]; dE/dr_i = sum_j dE/dy_j A_ji.
+ * 0.8.24 (docs/design_lowrank_opes.md 子空间模式, 2026-12-09): optional lr_dz [dz] (1 <= dz <= non-periodic CVs, no
+ * angle CVs): factors are dz projections z_kf = sum_i Q_k[i, f] (s_i / scale_i - mu_k[i]); `tables` Q is K x dn x dz
+ * (readout-as-bias: the projection W lives in Q, replaced at every commit). Without lr_dz: 0.8.23 unchanged.
+ * 0.8.23 (docs/design_lowrank_opes.md, 2026-12-09): term_kind 3 linear, E = kappa d (d = s - at, wrapped if
+ * term_period > 0), dE/ds = kappa: with kappa 1, at 0 the module's energy is the CV value, so a MOLINKForce can be a
+ * CustomCVForce collective variable (lowrank_opes MOLINK leg). Kinds 0..2 unchanged.
+ * 0.8.23 also: optional lowrank_opes density (exclusive with table_* / pb_*): lr_cv (module CV per bias CV, d), lr_per
+ * (flags), lr_scale (d; periodic entries ignored), lr_rank [R], lr_clusters [K] (R % K == 0, R <= 64, R d <= 256), lr_basis
+ * [NB, lo, hi, h], lr_kp [kT (1 - 1/gamma)], lr_eps [eps]. `tables` = [on, zed, pi (R), mu (K x dn), Q (K x dn x dn),
+ * w (R x d x NB)], dn = non-periodic CVs. V = on kp ln(sum_r pi_r prod_j g_rj(z_{k(r) j}) / zed + eps) with
+ * z_kj = sum_i Q_k[i, j] (s_i / scale_i - mu_k[i]) over the non-periodic block, z = wrap(s) for angles, g_rj =
+ * max(sum_b w_rjb N(z; c_b, h), 1e-300) (periodic: NB wrapped Gaussians on [-pi, pi), width 2 pi / NB, images
+ * -1, 0, 1): the Sidecar's direct evaluation (sidecar/methods/lowrank_opes.py), no spline. One thread per factor
+ * (r, j) summing the basis terms within 10 widths of z (omitted terms < exp(-50) relative), one thread per component
+ * for pi_r prod_j g_rj, thread 0 forms V and dV/ds.
  * 0.8.22 (docs/design_opes_gpu_table.md, user "可" 2026-11-27): optional table_src (one flag) with opes_scale (kT prefactor),
  * opes_eps, opes_cut2, opes_vac, opes_cap (kernel capacity), opes_n (a "globals" index: kernels in use, -1 = all-zero
  * table), opes_x (the Sidecar grid's node coordinates, nx + ny), opes_dx (its spacings). table_src 1 (needs table_fit 1):
@@ -370,6 +399,9 @@ const int kMaxSprings = 8;
 const int kMaxCvPaths = 8;            // 0.8.14: CV-space paths per module
 const int kMaxCvPathArgs = 8;
 const int kMaxCvPathFrames = 64;
+const int kMaxLR = 256;              // 0.8.23: lowrank factors R x d
+const int kMaxLRRank = 64;           // 0.8.23: lowrank components R (shared memory: geomBiasKernel is near 48 KB)
+const double kLrCut = 10.0;          // 0.8.23: lowrank basis terms with |x| <= 10 widths (the rest < exp(-50))
 const int kGeomThreads = 64;          // 0.8.15: threads of geomBiasKernel (one block; = kMaxCV)
 const int kMaxGroups = 128;           // group points per module (0.6.0)
 
@@ -408,6 +440,14 @@ struct GeomParams {                   // passed by value (CUDA >= 12.1 allows 32
     int n_pb;
     int pb_cv[kMaxCV], pb_n[kMaxCV], pb_periodic[kMaxCV], pb_off[kMaxCV];
     double pb_min[kMaxCV], pb_max[kMaxCV], pb_lo[kMaxCV], pb_hi[kMaxCV], pb_kbt;
+    // 0.8.23: lowrank_opes density (parameters in `table`), exclusive with table_dim > 0 and n_pb > 0
+    int n_lr, lr_R, lr_K, lr_dn, lr_nb, lr_nf, lr_dz;   // 0.8.24: nf factors per component, dz projections
+    // per factor f: lr_jj[f] = its projection (column of Q_k) or -1 for an angle factor on CV slot lr_fcv[f]
+    int lr_cv[kMaxCV], lr_jj[kMaxCV], lr_fcv[kMaxCV], lr_ni[kMaxCV];
+    int lr_cvii[kMaxCV], lr_cvf[kMaxCV];   // per CV slot: position in the non-periodic block / angle factor (-1: none)
+    double lr_scale[kMaxCV], lr_lo, lr_dc, lr_h, lr_kp, lr_eps;
+    // 0.8.25: kernel-sum OPES (parameters and kernels in `table`), exclusive with table_dim, n_pb and n_lr
+    int n_ok, ok_d, ok_proj, ok_cap, ok_cv[kMaxCV];   // ok_proj: y = A r + b from the table (ok_dz)
     // 0.8.16: per point k (atoms 0 .. n_unique - 1, then group points) its (CV, slot) entries c * 4 + a, CV then slot
     // ascending: entries fa_ca[fa_off[k] .. fa_off[k + 1])
     short fa_off[kMaxUnique + kMaxGroups + 1];
@@ -2586,6 +2626,8 @@ __global__ void geomBiasKernel(const float* __restrict__ pos, const GeomParams p
         tOn[t] = 0;
         if (p.term_kind[t] == 0) {
             tA[t] = 0.5 * kap * d; tB[t] = d; tC[t] = kap; tD[t] = d; tOn[t] = 1;
+        } else if (p.term_kind[t] == 3) {
+            tA[t] = kap; tB[t] = d; tC[t] = kap; tD[t] = 1.0; tOn[t] = 1;
         } else if (p.term_kind[t] == 1) {
             const double v = (d + p.term_offset[t]) / p.term_eps[t];
             if (v > 0) {
@@ -2599,6 +2641,162 @@ __global__ void geomBiasKernel(const float* __restrict__ pos, const GeomParams p
                 tA[t] = kap; tB[t] = powi_fast(-l, p.term_exp[t]);
                 tC[t] = -kap * p.term_exp[t] * powi_fast(-l, p.term_exp[t] - 1.0) / p.term_eps[t]; tD[t] = 1.0;
                 tOn[t] = 1;
+            }
+        }
+    }
+    // 0.8.23: lowrank_opes factors g_rj(z) and dg_rj/dz, one thread per (r, j)
+    __shared__ double lrG[kMaxLR], lrD[kMaxLR], lrP[kMaxLRRank], lrE[kMaxCV], lrQv;
+    if (p.n_lr > 0) {
+        const int d = p.lr_nf, R = p.lr_R, dn = p.lr_dn, dz = p.lr_dz, NB = p.lr_nb, per_k = p.lr_R / p.lr_K;
+        const double* mu = p.table + 2 + R;
+        const double* Q = mu + p.lr_K * dn;
+        const double* W = Q + p.lr_K * dn * dz;
+        const double PI = 3.141592653589793, TWO_PI = 6.283185307179586;
+        for (int q = tid; q < R * d; q += nth) {
+            const int r = q / d, j = q - r * d, k = r / per_k, jj = p.lr_jj[j];
+            const double* w = W + (size_t) q * NB;
+            double g = 0.0, dg = 0.0;
+            if (jj < 0) {
+                const double y = s[p.lr_cv[p.lr_fcv[j]]] + PI;
+                const double z = y - floor(y / TWO_PI) * TWO_PI - PI;
+                // centre b, image m <-> unwrapped index u = b - m NB in [-NB, 2 NB); only |x| <= kLrCut
+                const double hp = TWO_PI / NB, nrm = 1.0 / (hp * 2.5066282746310002), t = (z + PI) / hp;
+                int u0 = (int) ceil(t - kLrCut), u1 = (int) floor(t + kLrCut);
+                u0 = u0 < -NB ? -NB : u0;
+                u1 = u1 > 2 * NB - 1 ? 2 * NB - 1 : u1;
+                for (int uu = u0; uu <= u1; uu++) {
+                    const int b = uu < 0 ? uu + NB : (uu >= NB ? uu - NB : uu);
+                    const int m = (b - uu) / NB;
+                    const double cb = -PI + TWO_PI * b / NB;
+                    const double x = (z + TWO_PI * m - cb) / hp, e = exp(-0.5 * x * x) * nrm;
+                    g += w[b] * e;
+                    dg -= w[b] * x / hp * e;
+                }
+            } else {
+                double z = 0.0;
+                for (int ii = 0; ii < dn; ii++) {
+                    const int i = p.lr_ni[ii];
+                    z += Q[(k * dn + ii) * dz + jj] * (s[p.lr_cv[i]] / p.lr_scale[i] - mu[k * dn + ii]);
+                }
+                const double h = p.lr_h, nrm = 1.0 / (h * 2.5066282746310002);
+                int b0 = (int) ceil((z - kLrCut * h - p.lr_lo) / p.lr_dc), b1 = (int) floor((z + kLrCut * h - p.lr_lo) / p.lr_dc);
+                b0 = b0 < 0 ? 0 : b0;
+                b1 = b1 > NB - 1 ? NB - 1 : b1;
+                for (int b = b0; b <= b1; b++) {
+                    const double x = (z - (p.lr_lo + b * p.lr_dc)) / h, e = exp(-0.5 * x * x) * nrm;
+                    g += w[b] * e;
+                    dg -= w[b] * x / h * e;
+                }
+            }
+            lrG[q] = g > 1e-300 ? g : 1e-300;
+            lrD[q] = dg;
+        }
+        __syncthreads();                                  // n_lr is uniform over the block
+        for (int r = tid; r < R; r += nth) {              // pi_r prod_j g_rj, one thread per component
+            double lp = 0.0;
+            for (int j = 0; j < d; j++) lp += log(lrG[r * d + j]);
+            lrP[r] = p.table[2 + r] * exp(lp);
+        }
+        __syncthreads();
+        // 0.8.24: dV/ds per CV slot on its own thread (was thread 0 over R x factors x dn, ~170 us with 40 readouts)
+        double psum = 0.0;
+        for (int r = 0; r < R; r++) psum += lrP[r];
+        const double on = p.table[0], zed = p.table[1], qv = psum / zed + p.lr_eps;
+        const double dvdp = on * p.lr_kp / (qv * zed);
+        if (tid == 0) lrQv = qv;
+        for (int j = tid; j < p.n_lr; j += nth) {
+            double acc = 0.0;
+            const int ii = p.lr_cvii[j], fa = p.lr_cvf[j];
+            for (int r = 0; r < R; r++) {
+                const double pr = dvdp * lrP[r];
+                const int k = r / per_k;
+                if (fa >= 0) {
+                    acc += pr * lrD[r * d + fa] / lrG[r * d + fa];
+                } else if (ii >= 0) {
+                    for (int f = 0; f < d; f++) {
+                        const int jj = p.lr_jj[f];
+                        if (jj >= 0) acc += pr * lrD[r * d + f] / lrG[r * d + f] * Q[(k * dn + ii) * dz + jj];
+                    }
+                }
+            }
+            lrE[j] = ii >= 0 ? acc / p.lr_scale[j] : acc;
+        }
+    }
+    // 0.8.25: kernel-sum OPES. Per thread an online log-sum-exp over kernels tid, tid + nth, ... (max m, sum S of
+    // exp(a - m), G_j = sum exp(a - m) da/dy_j); thread 0 merges the threads in order. lrG / lrD are free (no lr_*).
+    __shared__ double okB, okG[8];
+    if (p.n_ok > 0) {
+        const int d = p.ok_d, stride = 2 * d + 1, nin = p.n_ok;
+        int n = (int) p.table[0];
+        n = n < 0 ? 0 : (n > p.ok_cap ? p.ok_cap : n);
+        const double* ker = p.table + 4 + (p.ok_proj ? d * nin + d : 0);
+        double y[8], G[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};   // 0.8.26: d up to 8
+        if (p.ok_proj) {                                  // y = A r + b (A row-major d x n, then b)
+            const double* A = p.table + 4;
+            for (int j = 0; j < d; j++) {
+                double acc = A[d * nin + j];
+                for (int i = 0; i < nin; i++) acc += A[j * nin + i] * s[p.ok_cv[i]];
+                y[j] = acc;
+            }
+        } else {
+            for (int j = 0; j < d; j++) y[j] = s[p.ok_cv[j]];
+        }
+        double m = -INFINITY, S = 0.0;
+        for (int k = tid; k < n; k += nth) {
+            const double* c = ker + (size_t) k * stride;
+            double a = c[2 * d], g[8];
+            for (int j = 0; j < d; j++) {
+                const double dj = y[j] - c[j];
+                a -= 0.5 * c[d + j] * dj * dj;
+                g[j] = -c[d + j] * dj;
+            }
+            if (a > m) {
+                const double f = exp(m - a);
+                S = S * f + 1.0;
+                for (int j = 0; j < d; j++) G[j] = G[j] * f + g[j];
+                m = a;
+            } else {
+                const double w = exp(a - m);
+                S += w;
+                for (int j = 0; j < d; j++) G[j] += w * g[j];
+            }
+        }
+        lrG[tid] = m;
+        lrG[kGeomThreads + tid] = S;
+        for (int j = 0; j < 4; j++) lrD[4 * tid + j] = j < d ? G[j] : 0.0;
+        __syncthreads();                                  // n_ok is uniform over the block
+        double M = -INFINITY, St = 0.0, Gt[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};   // thread 0's merge
+        if (tid == 0) {
+            for (int t = 0; t < nth; t++) M = lrG[t] > M ? lrG[t] : M;
+            if (M > -INFINITY)
+                for (int t = 0; t < nth; t++) {
+                    if (!(lrG[kGeomThreads + t] > 0.0)) continue;
+                    const double f = exp(lrG[t] - M);
+                    St += lrG[kGeomThreads + t] * f;
+                    for (int j = 0; j < d && j < 4; j++) Gt[j] += lrD[4 * t + j] * f;
+                }
+        }
+        if (d > 4) {                                      // 0.8.26: G_4..7 through lrD after thread 0 read G_0..3
+            __syncthreads();
+            for (int j = 0; j < 4; j++) lrD[4 * tid + j] = 4 + j < d ? G[4 + j] : 0.0;
+            __syncthreads();
+            if (tid == 0 && M > -INFINITY)
+                for (int t = 0; t < nth; t++) {
+                    if (!(lrG[kGeomThreads + t] > 0.0)) continue;
+                    const double f = exp(lrG[t] - M);
+                    for (int j = 4; j < d; j++) Gt[j] += lrD[4 * t + j - 4] * f;
+                }
+        }
+        if (tid == 0) {
+            const double logz = p.table[1], logeps = p.table[2], pref = p.table[3];
+            if (St > 0.0) {
+                const double x = M + log(St) - logz, hi = x > logeps ? x : logeps;
+                okB = pref * (hi + log(exp(x - hi) + exp(logeps - hi)));
+                const double dbdl = pref / (1.0 + exp(logeps - x));   // dB / d log p
+                for (int j = 0; j < d; j++) okG[j] = dbdl * Gt[j] / St;
+            } else {                                      // no kernel: B = pref log eps, flat
+                okB = pref * logeps;
+                for (int j = 0; j < d; j++) okG[j] = 0.0;
             }
         }
     }
@@ -2724,6 +2922,23 @@ __global__ void geomBiasKernel(const float* __restrict__ pos, const GeomParams p
         }
         e += B - p.pb_kbt * log(E / p.n_pb);
         for (int q = 0; q < p.n_pb; q++) dEds[p.pb_cv[q]] += v[q] / E * dv[q];
+    }
+    if (p.n_lr > 0) {                                     // 0.8.23: lowrank_opes (factors from the threads above)
+        e += p.table[0] * p.lr_kp * log(lrQv);
+        for (int j = 0; j < p.n_lr; j++) dEds[p.lr_cv[j]] += lrE[j];
+    }
+    if (p.n_ok > 0) {                                     // 0.8.25: kernel-sum OPES (merged above)
+        e += okB;
+        if (p.ok_proj) {
+            const double* A = p.table + 4;
+            for (int i = 0; i < p.n_ok; i++) {
+                double acc = 0.0;
+                for (int j = 0; j < p.ok_d; j++) acc += okG[j] * A[j * p.n_ok + i];
+                dEds[p.ok_cv[i]] += acc;
+            }
+        } else {
+            for (int j = 0; j < p.n_ok; j++) dEds[p.ok_cv[j]] += okG[j];
+        }
     }
     e_sh = e;
     }
@@ -4460,17 +4675,22 @@ std::string parse_create(const std::string& json, GeomModule* s) {
     std::vector<double> pbcv, pbn, pbmin, pbmax, pbper, pblo, pbhi, pbkbt;   // 0.8.7 PBMetaD families
     std::vector<double> tbfit, tbseq, tbx;                                  // 0.8.21 device fit of a 2D table
     std::vector<double> tbsrc, oscale, oeps, ocut2, ovac, ocap, ox, odx, on; // 0.8.22 OPES table from kernels
+    std::vector<double> lrcv, lrper, lrscale, lrrank, lrcl, lrbasis, lrkp, lreps;   // 0.8.23 lowrank_opes
+    std::vector<double> lrdz;                                                        // 0.8.24 subspace mode
+    std::vector<double> okcv, okcap, okdz;                                           // 0.8.25 kernel-sum OPES
     const char* keys[] = {"cv_kind", "cv_atoms", "cv_pbc", "term_cv", "term_kind", "term_exp", "term_eps",
                           "term_offset", "term_period", "term_kappa", "term_at", "spring_a", "spring_b",
                           "spring_kappa", "spring_period", "table_cv", "table_min", "table_max", "table_n",
                           "table_periodic", "table_lo", "table_hi", "pb_cv", "pb_n", "pb_min", "pb_max",
                           "pb_periodic", "pb_lo", "pb_hi", "pb_kbt", "table_fit", "table_seq", "table_x",
                           "table_src", "opes_scale", "opes_eps", "opes_cut2", "opes_vac", "opes_cap", "opes_x",
-                          "opes_dx", "opes_n"};
+                          "opes_dx", "opes_n", "lr_cv", "lr_per", "lr_scale", "lr_rank", "lr_clusters", "lr_basis",
+                          "lr_kp", "lr_eps", "lr_dz", "ok_cv", "ok_cap", "ok_dz"};
     std::vector<double>* lists[] = {&kind, &atoms, &pbc, &tcv, &tkind, &texp, &teps, &toff, &tper, &tk, &ta,
                                     &sa, &sb, &sk, &sper, &tbcv, &tbmin, &tbmax, &tbn, &tbper, &tblo, &tbhi,
                                     &pbcv, &pbn, &pbmin, &pbmax, &pbper, &pblo, &pbhi, &pbkbt, &tbfit, &tbseq, &tbx,
-                                    &tbsrc, &oscale, &oeps, &ocut2, &ovac, &ocap, &ox, &odx, &on};
+                                    &tbsrc, &oscale, &oeps, &ocut2, &ovac, &ocap, &ox, &odx, &on, &lrcv, &lrper,
+                                    &lrscale, &lrrank, &lrcl, &lrbasis, &lrkp, &lreps, &lrdz, &okcv, &okcap, &okdz};
     static_assert(sizeof(keys) / sizeof(keys[0]) == sizeof(lists) / sizeof(lists[0]), "keys / lists");
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         std::string pr = i < 3 ? number_list(config, keys[i], *lists[i]) : optional_list(config, keys[i], *lists[i]);
@@ -4486,7 +4706,13 @@ std::string parse_create(const std::string& json, GeomModule* s) {
     if (n_pb > kMaxCV)
         return "at most " + std::to_string(kMaxCV) + " PBMetaD families (pb_cv), got " + std::to_string(n_pb);
     if (n_pb > 0 && n_tb > 0) return "pb_* (PBMetaD families) and table_* cannot be used together in one module";
-    if (n_t + n_s + n_tb + n_pb == 0) return "nothing to compute: no term, spring, table or PBMetaD family";
+    const int n_lr = static_cast<int>(lrcv.size());   // 0.8.23
+    if (n_lr > 0 && (n_tb > 0 || n_pb > 0)) return "lr_* (lowrank_opes) cannot be used together with table_* or pb_*";
+    const int n_ok = static_cast<int>(okcv.size());   // 0.8.25
+    if (n_ok > 0 && (n_tb > 0 || n_pb > 0 || n_lr > 0))
+        return "ok_* (kernel-sum OPES) cannot be used together with table_*, pb_* or lr_*";
+    if (n_t + n_s + n_tb + n_pb + n_lr + n_ok == 0)
+        return "nothing to compute: no term, spring, table, PBMetaD family, lowrank or kernel-sum OPES";
     if (static_cast<int>(atoms.size()) != 4 * n_cv || static_cast<int>(pbc.size()) != n_cv)
         return "cv_atoms must hold 4 entries per CV and cv_pbc one per CV";
     for (auto* l : {&tkind, &texp, &teps, &toff, &tper, &tk, &ta})
@@ -4567,7 +4793,7 @@ std::string parse_create(const std::string& json, GeomModule* s) {
     for (int t = 0; t < n_t; t++) {
         const int c = static_cast<int>(tcv[t]), k = static_cast<int>(tkind[t]);
         if (tcv[t] != c || c < 0 || c >= n_cv) return "term " + std::to_string(t) + ": term_cv out of range";
-        if (tkind[t] != k || k < 0 || k > 2) return "term " + std::to_string(t) + ": term_kind must be 0..2";
+        if (tkind[t] != k || k < 0 || k > 3) return "term " + std::to_string(t) + ": term_kind must be 0..3";
         const int ks = static_cast<int>(tk[t]), as = static_cast<int>(ta[t]);
         if (tk[t] != ks || ta[t] != as || ks < 0 || as < 0 || ks >= G || as >= G)
             return "term " + std::to_string(t) + ": term_kappa / term_at must index \"globals\" (" + std::to_string(G) + " names)";
@@ -4854,6 +5080,97 @@ std::string parse_create(const std::string& json, GeomModule* s) {
         }
         s->table_len = off;
     }
+    P.n_lr = n_lr;                                        // 0.8.23: lowrank_opes density
+    if (n_lr > 0) {
+        if (n_lr > kMaxCV) return "lr_cv: at most " + std::to_string(kMaxCV) + " CVs";
+        if (static_cast<int>(lrper.size()) != n_lr || static_cast<int>(lrscale.size()) != n_lr)
+            return "lr_per and lr_scale must hold one entry per lr_cv";
+        if (lrrank.size() != 1 || lrcl.size() != 1 || lrbasis.size() != 4 || lrkp.size() != 1 || lreps.size() != 1)
+            return "lr_rank, lr_clusters, lr_kp, lr_eps need one value each, lr_basis four (NB, lo, hi, h)";
+        const int R = static_cast<int>(lrrank[0]), K = static_cast<int>(lrcl[0]), NB = static_cast<int>(lrbasis[0]);
+        if (lrrank[0] != R || lrcl[0] != K || R < 1 || K < 1 || R % K != 0) return "lr_rank must be a multiple of lr_clusters";
+        if (lrbasis[0] != NB || NB < 2 || !(lrbasis[2] > lrbasis[1]) || !(lrbasis[3] > 0))
+            return "lr_basis: NB >= 2, hi > lo, h > 0";
+        int dn = 0, np_ = 0;
+        for (int j = 0; j < n_lr; j++) {
+            const int c = static_cast<int>(lrcv[j]);
+            if (lrcv[j] != c || c < 0 || c >= n_cv) return "lr_cv out of range";
+            P.lr_cv[j] = c;
+            P.lr_scale[j] = lrscale[j];
+            if (lrper[j] != 0) {
+                np_++;
+            } else {
+                if (!(lrscale[j] > 0)) return "lr_scale must be > 0 for non-periodic CVs";
+                P.lr_ni[dn++] = j;
+            }
+        }
+        // factors: without lr_dz one per CV in CV order (angle -> wrapped angle, non-periodic -> its column of Q_k,
+        // dz = dn: 0.8.23); with lr_dz (0.8.24, subspace mode) dz projections of the non-periodic CVs, no angles
+        int nf = 0, dz = dn;
+        if (lrdz.empty()) {
+            int col = 0;
+            for (int j = 0; j < n_lr; j++) {
+                P.lr_fcv[nf] = j;
+                P.lr_jj[nf++] = lrper[j] != 0 ? -1 : col++;
+            }
+        } else {
+            dz = static_cast<int>(lrdz[0]);
+            if (lrdz.size() != 1 || lrdz[0] != dz || dz < 1 || dz > dn) return "lr_dz: one integer in 1 .. non-periodic CVs";
+            if (np_ > 0) return "lr_dz (subspace mode) needs non-periodic CVs only";
+            for (int f = 0; f < dz; f++) {
+                P.lr_fcv[nf] = -1;
+                P.lr_jj[nf++] = f;
+            }
+        }
+        for (int j = 0; j < n_lr; j++) {
+            P.lr_cvii[j] = -1;
+            P.lr_cvf[j] = -1;
+        }
+        for (int ii = 0; ii < dn; ii++) P.lr_cvii[P.lr_ni[ii]] = ii;
+        for (int f = 0; f < nf; f++)
+            if (P.lr_jj[f] < 0) P.lr_cvf[P.lr_fcv[f]] = f;
+        if (R * nf > kMaxLR || R > kMaxLRRank)
+            return "lowrank: rank <= " + std::to_string(kMaxLRRank) + " and rank x factors <= " + std::to_string(kMaxLR);
+        P.lr_nf = nf;
+        P.lr_dz = dz;
+        P.lr_R = R;
+        P.lr_K = K;
+        P.lr_dn = dn;
+        P.lr_nb = NB;
+        P.lr_lo = lrbasis[1];
+        P.lr_dc = (lrbasis[2] - lrbasis[1]) / (NB - 1);
+        P.lr_h = lrbasis[3];
+        P.lr_kp = lrkp[0];
+        P.lr_eps = lreps[0];
+        s->table_len = 2 + static_cast<size_t>(R) + static_cast<size_t>(K) * dn * (1 + dz) +
+                       static_cast<size_t>(R) * nf * NB;
+    }
+    P.n_ok = n_ok;                                        // 0.8.25: kernel-sum OPES
+    if (n_ok > 0) {
+        int d = n_ok;
+        P.ok_proj = 0;
+        if (!okdz.empty()) {                              // y = A r + b from the table
+            d = static_cast<int>(okdz[0]);
+            if (okdz.size() != 1 || okdz[0] != d || d < 1 || d > 8) return "ok_dz: one integer in 1 .. 8";   // 0.8.26
+            P.ok_proj = 1;
+        } else if (n_ok > 8) {
+            return "ok_cv: 1-8 CVs without ok_dz, got " + std::to_string(n_ok);
+        }
+        if (n_ok > kMaxCV) return "ok_cv: at most " + std::to_string(kMaxCV) + " CVs";
+        P.ok_d = d;
+        for (int j = 0; j < n_ok; j++) {
+            const int c = static_cast<int>(okcv[j]);
+            if (okcv[j] != c || c < 0 || c >= n_cv) return "ok_cv out of range";
+            P.ok_cv[j] = c;
+        }
+        const int cap = okcap.size() == 1 ? static_cast<int>(okcap[0]) : 0;
+        if (okcap.size() != 1 || okcap[0] != cap || cap < 1 || cap > (1 << 22))
+            return "ok_cap: one integer in 1 .. 4194304 (kernel capacity)";
+        P.ok_cap = cap;
+        s->table_len = 4 + (P.ok_proj ? static_cast<size_t>(d) * n_ok + d : 0) + static_cast<size_t>(cap) * (2 * d + 1);
+    } else if (!okcap.empty() || !okdz.empty()) {
+        return "ok_cap / ok_dz without ok_cv";
+    }
     P.use_box = s->any_pbc ? 1 : 0;
     // 0.7.0: the runtime's neighbor lists ("neighbor_lists": [{"name", "n_a", "n_b", "d_max"}, ...], top level)
     p = find_key(top, "neighbor_lists");
@@ -4924,12 +5241,12 @@ molink_status molink_module_create(const molink_manifest_desc* desc, molink_modu
         delete s;
         return MOLINK_ERR_INVALID_ARG;
     }
-    s->describe_json = "{\"name\":\"ost_geom_bias\",\"version\":\"0.8.22\",\"variant\":\"native_cuda\",\"abi\":\"0.1\","
+    s->describe_json = "{\"name\":\"ost_geom_bias\",\"version\":\"0.8.26\",\"variant\":\"native_cuda\",\"abi\":\"0.1\","
                        "\"n_atoms\":" + std::to_string(s->n_atoms) + ",\"n_cv\":" + std::to_string(s->p.n_cv) +
                        ",\"n_terms\":" + std::to_string(s->p.n_terms) + ",\"n_globals\":" +
                        std::to_string(s->global_names.size()) + ",\"pbc\":" + (s->any_pbc ? "true" : "false") + ",\"n_springs\":" +
                        std::to_string(s->p.n_springs) + ",\"table_dim\":" + std::to_string(s->p.table_dim) +
-                       ",\"n_pb\":" + std::to_string(s->p.n_pb) + ",\"table_fit\":" + std::to_string(s->table_fit) + ",\"table_src\":" + std::to_string(s->table_src) + ",\"table_len\":" + std::to_string(s->table_len) + ",\"n_pair_cv\":" +
+                       ",\"n_pb\":" + std::to_string(s->p.n_pb) + ",\"n_lr\":" + std::to_string(s->p.n_lr) + ",\"n_ok\":" + std::to_string(s->p.n_ok) + ",\"table_fit\":" + std::to_string(s->table_fit) + ",\"table_src\":" + std::to_string(s->table_src) + ",\"table_len\":" + std::to_string(s->table_len) + ",\"n_pair_cv\":" +
                        std::to_string(s->q.n_pcv) + ",\"n_pairs\":" + std::to_string(s->q.n_pairs) + ",\"n_unique_pairs\":" + std::to_string(s->q.n_pu) + ",\"n_rmsd\":" +
                        std::to_string(s->q.fent0) + ",\"n_path\":" + std::to_string(s->q.n_path) + ",\"n_path_frames\":" +
                        std::to_string(s->q.n_fent) + ",\"n_steinhardt\":" + std::to_string(s->q.n_st) + ",\"n_hydration\":" + std::to_string(s->q.n_hyd) +

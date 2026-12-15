@@ -567,6 +567,41 @@ def term_entries(cfg: dict, biases, byname, index: dict, param_names) -> None:
             cfg["term_at"].append(param_names.index(b.global_name("at", cv)))
 
 
+TERM_LINEAR = 3   # module 0.8.23: E = kappa (s - at); not a spec bias kind (only cv_value_force uses it)
+
+
+def cv_value_force(pa, byname: dict, cv: str, prefix: str):
+    """A MOLINKForce whose energy is the value of CV `cv` (module >= 0.8.23: one linear term, kappa 1, at 0, period 0,
+    so a torsion gives atan2's value): the MOLINK-leg counterpart of openmm_torchforce._cv_torchforce, as a
+    CustomCVForce collective variable (lowrank_opes, docs/design_lowrank_opes.md). Combine CVs bring their closure
+    (_cv_entries). Global parameters <prefix>one / <prefix>zero. Not periodic itself: the CustomCVForce must also hold
+    a periodic collective variable (periodic_marker) so that its inner System is periodic and MOLINK passes the box."""
+    cfg = {k: [] for k in ("cv_kind", "cv_atoms", "cv_pbc", "term_cv", "term_kind", "term_exp", "term_eps",
+                           "term_offset", "term_period", "term_kappa", "term_at")}
+    _cv_entries(cfg, [cv], byname, pa.use_pbc, pa.masses)
+    finish_config(cfg)
+    lists = cfg.pop("_hyd_lists", [])
+    names = [prefix + "one", prefix + "zero"]
+    for k, v in (("term_cv", 0), ("term_kind", TERM_LINEAR), ("term_exp", 1.0), ("term_eps", 1.0),
+                 ("term_offset", 0.0), ("term_period", 0.0), ("term_kappa", 0), ("term_at", 1)):
+        cfg[k].append(v)
+    f = molinkforce().MOLINKForce("abi.module")
+    f.setModuleLibrary(module_library("ost_geom_bias"))
+    f.setModuleConfig(json.dumps(cfg))
+    _attach_lists(f, lists)
+    f.addGlobalParameter(names[0], 1.0)
+    f.addGlobalParameter(names[1], 0.0)
+    return f
+
+
+def periodic_marker():
+    """An empty periodic Force for a CustomCVForce that holds MOLINKForce collective variables: the inner System is
+    then periodic, so MOLINK unwraps the coordinates and binds the box (AbiToolSCuda: unwrap = System PBC)."""
+    m = mm.CustomBondForce("0")
+    m.setUsesPeriodicBoundaryConditions(True)
+    return m
+
+
 class PathAMolink(PathABias):
     """PathABias with the static biases on a MOLINKForce (module ost_geom_bias). Attributes as PathABias; `force` is
     the MOLINKForce, `module_config` its configuration, `backend` = "molink".
@@ -1038,3 +1073,159 @@ class PathBEABFMolink(PathBEABF):
 
 
 __all__ = ["PathAMolink", "PathBMolink", "PathBEABFMolink", "geom_bias_config", "molinkforce", "module_library", "spline_coefficients"]
+
+
+class OpesKernelsNative:
+    """Kernel-sum OPES on one MOLINKForce (module 0.8.25 ok_*, 2026-12-12; d up to 8 needs 0.8.26, 12-15; the MOLINK form of IBS-OPES's
+    LiveOPES3DModule): B(y) = pref logaddexp(log p(y) - log Z, log eps), log p = logsumexp_k (logw_k - 1/2 sum_j
+    is_kj (y_j - c_kj)^2), y = the d (1-8) non-periodic CVs `cv_names` of pa (e.g. COMBINE projections of native
+    features), or with dz (module ok_dz) y = A r + b, r = the `cv_names` (up to 64), A / b in the table, so the
+    projection can be set after the Context exists; diagonal widths, every kernel. The caller owns deposition / merging / Z; set_values uploads the whole
+    kernel table [n, log Z, log eps, pref, capacity x (c (d), is (d), logw)] - no globals, so inside a CustomCVForce it
+    is enough to write the inner clone (inner_force). Without `system` the force is only built (self.force), e.g. to be
+    added to a CustomCVForce as a collective variable."""
+
+    backend = "molink"
+
+    def __init__(self, pa: PathABias, cv_names, capacity: int, system: mm.System | None = None, *,
+                 dz: int | None = None, force_group: int | None = None, hydration_neighbor_list: bool = False,
+                 steinhardt_neighbor_list: bool = False, pair_share: bool = False, **ignored):
+        self.cv_names = list(cv_names)
+        self.n_in, self.cap = len(self.cv_names), int(capacity)
+        self.proj = dz is not None          # 12-12 (IBS-OPES): y = A r + b with A, b in the table (module ok_dz)
+        self.d = int(dz) if self.proj else self.n_in
+        if not 1 <= self.d <= 8:          # 12-15 (IBS-OPES 6D/7D): 1-8 with module 0.8.26 (0.8.25: 1-4)
+            raise ValueError(f"OpesKernelsNative: 1-8 kernel dimensions, got {self.d}")
+        byname = {c.name: c for c in pa.cvs}
+        per = [n for n in self.cv_names if byname[n].period > 0]
+        if per:
+            raise ValueError(f"OpesKernelsNative: kernels are not wrapped, periodic CVs {per} are not supported")
+        cfg = {k: [] for k in ("cv_kind", "cv_atoms", "cv_pbc")}
+        _table_module_cvs(cfg, self.cv_names, pa, byname, hydration_neighbor_list, steinhardt_neighbor_list, pair_share)
+        set_pair_share(cfg, pair_share)
+        lists = cfg.pop("_hyd_lists", [])
+        cfg.update({"ok_cv": list(range(self.n_in)), "ok_cap": [self.cap]})
+        if self.proj:
+            cfg["ok_dz"] = [self.d]
+        self.module_config = cfg
+        empty = self.pack(np.zeros((0, self.d)), np.ones((0, self.d)), np.zeros(0), 0.0, 0.0, 0.0)
+        f = molinkforce().MOLINKForce("abi.module")
+        f.setModuleLibrary(module_library("ost_geom_bias"))
+        f.setModuleConfig(json.dumps(cfg))
+        self.table_index = f.addTable("okernels", [len(empty)])
+        f.setTableValues(self.table_index, empty)
+        _attach_lists(f, lists)
+        _merged_globals(f, pa)
+        if force_group is not None:
+            f.setForceGroup(force_group)
+        self.force = f
+        self.force_index = None if system is None else system.addForce(f)
+
+    def pack(self, centers, inv_s2, logw, log_z: float, log_eps: float, pref: float, A=None, b=None) -> np.ndarray:
+        """the module table: the first n = len(logw) rows hold the kernels, the rest of the capacity is zero. With dz
+        (projection mode) also A (dz x n_in) and b (dz): y = A r + b; None = zeros (before the fit; with no kernels
+        and pref 0 the bias is 0 everywhere)."""
+        c = np.asarray(centers, dtype=np.float64).reshape(-1, self.d)
+        n = len(c)
+        if n > self.cap:
+            raise ValueError(f"OpesKernelsNative: {n} kernels exceed the capacity {self.cap}")
+        head = 4 + (self.d * self.n_in + self.d if self.proj else 0)
+        buf = np.zeros(head + self.cap * (2 * self.d + 1))
+        buf[:4] = (float(n), float(log_z), float(log_eps), float(pref))
+        if self.proj:
+            if A is not None:
+                buf[4:4 + self.d * self.n_in] = np.asarray(A, dtype=np.float64).reshape(self.d, self.n_in).ravel()
+            if b is not None:
+                buf[4 + self.d * self.n_in:head] = np.asarray(b, dtype=np.float64).reshape(self.d)
+        elif A is not None or b is not None:
+            raise ValueError("OpesKernelsNative: A / b need the projection mode (dz)")
+        rows = buf[head:].reshape(self.cap, 2 * self.d + 1)
+        rows[:n, :self.d] = c
+        rows[:n, self.d:2 * self.d] = np.asarray(inv_s2, dtype=np.float64).reshape(n, self.d)
+        rows[:n, 2 * self.d] = np.asarray(logw, dtype=np.float64).reshape(n)
+        return _table_array(buf)
+
+    def set_values(self, context: mm.Context, packed, force=None) -> None:
+        """upload a packed table (only between step() calls). Inside a CustomCVForce pass the inner context and its
+        own force: f, inner = OpesKernelsNative.inner_force(cvforce, outer_context, index)."""
+        f = self.force if force is None else force
+        f.setTableValues(self.table_index, np.asarray(packed, dtype=np.float64))
+        f.updateParametersInContext(context)
+
+    @staticmethod
+    def inner_force(cvforce, outer_context: mm.Context, index: int):
+        """(the MOLINKForce clone that the inner Context of `cvforce` evaluates, that inner Context). The inner
+        Context holds clones of the collective variables, so the Python object that was added cannot update it
+        (OpenMM: "This Force is not present in the Context"); globals of inner forces follow the outer Context."""
+        inner = cvforce.getInnerContext(outer_context)
+        return molinkforce().MOLINKForce.cast(inner.getSystem().getForce(int(index))), inner
+
+
+class PathBLowRankNative:
+    """lowrank_opes on one MOLINKForce (module 0.8.23 lr_*; subspace mode needs 0.8.24 lr_dz, docs/design_lowrank_opes.md, 2026-12-09): the module
+    evaluates the Sidecar's density directly (basis sums, no tables to fit; one thread per factor), so there is no
+    CustomCVForce. CVs are the bias CVs at module indices 0..d-1 (_table_module_cvs). The runtime table "lowrank" holds
+    [on, zed, pi (R), mu (K x dn), Q (K x dn x dn), w (R x d x NB)] of the committed target {mu, Q, pi, w, zed, fitted};
+    set_values uploads it. CV readout is the PathABias readout (§5.5), as PathBMolink."""
+
+    method = "lowrank_opes"
+    backend = "molink"
+
+    def __init__(self, pa: PathABias, spec, system: mm.System, *, force_group: int | None = None,
+                 hydration_neighbor_list: bool = False, steinhardt_neighbor_list: bool = False,
+                 pair_share: bool = False, **ignored):
+        from ..sidecar.methods.lowrank_opes import lowrank_constants
+        self.spec, self.name, self.cv_names = spec, spec.name, list(spec.cvs)
+        byname = {c.name: c for c in pa.cvs}
+        p = spec.parameters
+        c = lowrank_constants(p)
+        d, R, K, nb = len(self.cv_names), int(p["rank"]), int(p["clusters"]), int(p["basis_n"])
+        self.d, self.R, self.K = d, R, K
+        self.per = [byname[cv].period > 0 for cv in self.cv_names]
+        dn = sum(1 for x in self.per if not x)
+        sub = p.get("subspace")                 # subspace mode (module 0.8.24 lr_dz): dz projections are the factors
+        dz = dn if sub is None else int(sub)
+        nf = d if sub is None else dz
+        cfg = {k: [] for k in ("cv_kind", "cv_atoms", "cv_pbc")}
+        _table_module_cvs(cfg, self.cv_names, pa, byname, hydration_neighbor_list, steinhardt_neighbor_list, pair_share)
+        set_pair_share(cfg, pair_share)
+        lists = cfg.pop("_hyd_lists", [])
+        cfg.update({"lr_cv": list(range(d)), "lr_per": [1 if x else 0 for x in self.per],
+                    "lr_scale": [float(p["scale"][i]) for i in range(d)], "lr_rank": [R], "lr_clusters": [K],
+                    "lr_basis": [nb, float(p["basis_lo"]), float(p["basis_hi"]), float(p["basis_width"])],
+                    "lr_kp": [c["kbt"] * c["pref"]], "lr_eps": [c["eps"]]})
+        if sub is not None:
+            cfg["lr_dz"] = [dz]
+        self.module_config = cfg
+        self.values = {"mu": np.zeros((K, dn)), "Q": np.repeat(np.eye(dn)[None, :, :dz], K, axis=0),
+                       "pi": np.full(R, 1.0 / R), "w": np.full((R, nf, nb), 1.0 / nb), "zed": 1.0, "fitted": False}
+        packed = self._pack(self.values)
+        f = molinkforce().MOLINKForce("abi.module")
+        f.setModuleLibrary(module_library("ost_geom_bias"))
+        f.setModuleConfig(json.dumps(cfg))
+        self.table_index = f.addTable("lowrank", [len(packed)])
+        f.setTableValues(self.table_index, packed)
+        _attach_lists(f, lists)
+        _merged_globals(f, pa)
+        if force_group is not None:
+            f.setForceGroup(force_group)
+        self.cvforce = self.force = f
+        self.force_index = system.addForce(f)
+
+    @staticmethod
+    def _pack(v) -> np.ndarray:
+        return _table_array(np.concatenate([[1.0 if v["fitted"] else 0.0, float(v["zed"])],
+                                            np.ravel(v["pi"]), np.ravel(v["mu"]), np.ravel(v["Q"]),
+                                            np.ravel(v["w"])]))
+
+    def set_values(self, context: mm.Context, values) -> None:
+        """Commit a new model (only between step() calls): one table upload."""
+        self.force.setTableValues(self.table_index, self._pack(values))
+        self.force.updateParametersInContext(context)
+        self.values = values
+
+    def cv_values(self, context: mm.Context) -> np.ndarray:
+        raise NotImplementedError("PathBLowRankNative has no CustomCVForce readout; use the PathABias readout (§5.5)")
+
+    def check_inside(self, s, step: int) -> None:
+        pass   # no grid: the model is defined everywhere
