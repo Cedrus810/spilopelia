@@ -147,6 +147,14 @@ class OPESMethod(HillsLog):
         period = {c.name: c.period for c in config.cvs}
         names = [c.name for c in config.cvs]
         self.idx = [names.index(cv) for cv in b.cvs]  # the sample carries every CV of the config
+        # excluded_region (OPES flooding, 2026-12-16, TODOLIST 1215 H18): a sample inside this box (closed intervals on
+        # any CVs of the config) is skipped entirely - no kernel, no counter / weight update (PLUMED OPES_METAD
+        # EXCLUDED_REGION returns from update() before anything when its argument is nonzero; here the region is a box)
+        ex = b.parameters.get("excluded_region") or ()
+        bad = [e[0] for e in ex if e[0] not in names]
+        if bad:
+            raise ValueError(f"opes {b.name}: excluded_region CVs {bad} are not CVs of this config")
+        self.excluded = [(names.index(e[0]), e[1], e[2]) for e in ex]
         self.d = len(b.cvs)
         self.periodic = [period[cv] > 0 for cv in b.cvs]
         c = opes_constants(p)
@@ -158,6 +166,20 @@ class OPESMethod(HillsLog):
         self.fixed_sigma = bool(p.get("fixed_sigma", False))
         self.no_zed = bool(p.get("no_zed", False))
         self.recursive_merge = not bool(p.get("recursive_merge_off", False))
+        self.calc_work = bool(p.get("calc_work", False))    # PLUMED CALC_WORK (TODOLIST 1215 H107)
+        # extra_bias (PLUMED EXTRA_BIAS, TODOLIST 1215 H108): static biases of this config whose energy at the sample's
+        # CVs enters the log-weight; spec kappa / at (a bias driven by update_schedule would need the MD's values)
+        from ...spec.bias import STATIC_KINDS
+        byname = {x.name: x for x in config.biases}
+        self.extra = []
+        for nm in p.get("extra_bias") or ():
+            x = byname.get(nm)
+            if x is None or x.kind not in STATIC_KINDS or x.update_schedule:
+                raise ValueError(f"opes {b.name}: extra_bias {nm!r} must be a static bias of this config without "
+                                 "update_schedule")
+            self.extra.append(x)
+        self._names, self._periods = names, period
+        self._extra_e = {}       # (step, walker) -> extra bias energy of the samples being deposited
         # the grid: table geometry (PLUMED's GRID_* layout, as MetaD) and the PLUMED periodic difference of each CV
         # (a periodic CV needs the grid [-pi, pi], so the grid range is the CV's domain)
         self.grid_args = (list(p["grid_min"]), list(p["grid_max"]), [int(n) for n in p["grid_bin"]], self.periodic)
@@ -186,6 +208,7 @@ class OPESMethod(HillsLog):
             self.sum_weights = self.epsilon ** self.prefactor   # PLUMED: start with w0 = exp(beta V0) to avoid NaNs
             self.sum_weights2 = self.sum_weights * self.sum_weights
         self.zed = 1.0
+        self.work = {}           # calc_work: walker -> accumulated work; not in state(): PLUMED restarts it at 0
         self.kdenorm = self.sum_weights
         self.new_hills = []      # kernels deposited since the worker last collected them (KERNELS log)
         self.last = None         # diagnostics of the last deposition (bias, rct, zed, neff, nker, merges)
@@ -415,9 +438,18 @@ class OPESMethod(HillsLog):
         One sample = the single-walker update (same operations in the same order). rescale is MetaD's height round
         trip; OPES has none (the flag is accepted for the MultiWorker interface)."""
         dep = [s for s in samples if s["update"] and not s["initial"]]
+        excluded = getattr(self, "excluded", ())     # opes_explore has its own __init__ and no excluded_region
+        if excluded:
+            dep = [s for s in dep if not all(lo <= float(s["cv"][i]) <= hi for i, lo, hi in excluded)]
         if not dep:
             return
         recs = []
+        extra = getattr(self, "extra", ())
+        if extra:
+            from ...bias.reference import energy
+            self._extra_e = {(int(s["step"]), int(s.get("walker_id", 0))):
+                             energy(extra, dict(zip(self._names, (float(v) for v in s["cv"]))), self._periods)
+                             for s in dep}
         for s in dep:
             x = [self.grid.bring_back(k, float(s["cv"][i])) for k, i in enumerate(self.idx)]
             self.grid.cell(x)  # outside the grid: the MD table cannot hold this region (contract §5, N1)
@@ -435,7 +467,8 @@ class OPESMethod(HillsLog):
         biases = [self.bias_and_derivatives(center)[0] for _, _, center, _ in recs]
         old_kdenorm, old_nker = self.kdenorm, len(self.kernels)
         self.delta, self._margins = [], []
-        log_weights = [bias / self.kbt for bias in biases]
+        ex = getattr(self, "_extra_e", None) or {}       # PLUMED: log_weight += extra bias / kT (OPESmetad.cpp)
+        log_weights = [(bias + ex.get((st, w), 0.0)) / self.kbt for bias, (st, _, _, w) in zip(biases, recs)]
         heights = [math.exp(lw) for lw in log_weights]
         sum_heights, sum_heights2 = heights[0], heights[0] * heights[0]
         for h in heights[1:]:   # multi_sim_comm.Sum
@@ -461,11 +494,16 @@ class OPESMethod(HillsLog):
             nkers.append(len(self.kernels))
         if not self.no_zed:
             self.zed = self._zed_sum(old_kdenorm, old_nker) / self.kdenorm / len(self.kernels)
+        if self.calc_work:      # PLUMED OPESmetad.cpp: work += V_new(s) - V_old(s) at the deposition point
+            for (_, _, center, walker), old in zip(recs, biases):
+                self.work[walker] = self.work.get(walker, 0.0) + self.bias_and_derivatives(center)[0] - old
         step = recs[0][0]
         self.last = {"step": step, "bias": biases[0] if len(biases) == 1 else biases,
                      "rct": self.kbt * math.log(self.sum_weights / self.counter),
                      "zed": self.zed, "neff": neff, "nker": len(self.kernels), "merges": merges,
                      "decision_margin": min(self._margins, default=None)}
+        if self.calc_work:
+            self.last["work"] = self.work.get(recs[0][3], 0.0)
         for (st, time_ps, center, walker), height, lw, nk in zip(recs, heights, log_weights, nkers):
             self.new_hills.append({"step": st, "time_ps": time_ps, "center": list(center), "sigma": sigma,
                                    "height": height, "logweight": lw, "walker": walker, "nker": nk,
@@ -600,7 +638,8 @@ class OPESMethod(HillsLog):
         return {"kernels": len(self.kernels), "deposited": self.counter - 1, "zed": self.zed,
                 "rct": self.kbt * math.log(self.sum_weights / self.counter),
                 "neff": math.pow(1 + self.sum_weights, 2) / (1 + self.sum_weights2),
-                "table_points": None if isinstance(t, dict) else len(t), "gpu_table": isinstance(t, dict)}
+                "table_points": None if isinstance(t, dict) else len(t), "gpu_table": isinstance(t, dict),
+                **({"work": {str(w): v for w, v in sorted(self.work.items())}} if self.calc_work else {})}
 
     def on_commit(self, msg: dict) -> None:
         pass
