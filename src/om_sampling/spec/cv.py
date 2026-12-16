@@ -14,6 +14,105 @@ Conventions (fixed, tested):
     D_min subtracted, contract §1.2); component s or z; non-periodic output.
     combine, trig and cvpath are the DERIVED_KINDS: CVs of other CVs, no atoms; they nest (topological order,
     cv/selection.py) and share one evaluation layer per depth.
+    displacement -> one Cartesian component ("component" x | y | z) of the vector from point 0 to point 1
+    (minimum image if pbc; PLUMED DISTANCE COMPONENTS), nm, non-periodic.
+    axis_projection -> points (a, b, c): u = b - a, w = c - a (minimum image if pbc); "component" proj = w . u / |u|
+    (signed, nm) or ext = |w - proj u / |u|| (distance from the axis, nm; PLUMED PROJECTION_ON_AXIS AXIS_ATOMS=a,b
+    ATOM=c); non-periodic. Both 2026-12-15 (TODOLIST 1215 H3), TorchForce leg; groups as for distance ("center").
+    dipole -> PLUMED DIPOLE: atoms = a flat list of >= 2 single atoms, made whole by chaining (as gyrate) if pbc;
+    charges q_i ("charges", e; default: the System's NonbondedForce charges, filled in by the TorchForce leg's
+    PathABias) shifted by their mean so the group is neutral; mu = sum_i q_i' x_i; "component" norm (default, |mu|)
+    | x | y | z; e nm, non-periodic. 2026-12-16 (TODOLIST 1215 H14), TorchForce leg.
+    dihcor -> PLUMED DIHCOR: atoms = ((a1..a8), ...) one tuple of 8 single atoms per term (torsion a1-a4 and torsion
+    a5-a8); s = sum_terms 0.5 (1 + cos(phi - psi)); minimum image on the bond vectors if pbc; dimensionless,
+    non-periodic. 2026-12-16 (TODOLIST 1215 H14), TorchForce leg.
+    puckering -> PLUMED PUCKERING (2026-12-16, TODOLIST 1215 H14): atoms = the 5 or 6 ring atoms in ring order (single
+    atoms, made whole by chaining if pbc); "component" for 5: phs (rad, periodic), amp (rad), Zx, Zy (rad; from the
+    torsions (1,2,3,4) and (3,4,0,1), Altona-Sundaralingam form as PLUMED); for 6 (Cremer-Pople): qx, qy, qz,
+    amplitude (nm), theta (rad, computed as atan2(sqrt(2(A^2+B^2)), C), equal to PLUMED's acos form), phi (rad,
+    periodic, atan2(-A, B) in (-pi, pi]; PLUMED declares [0, 2pi): the same angle modulo 2pi). TorchForce leg.
+    gyration_shape -> PLUMED GYRATION TYPE = TRACE | KAPPA2 | ASPHERICITY | ACYLINDRICITY | GTPC_1..3 | GYRATION_1..3
+    ("type" lower case; 2026-12-16, TODOLIST 1215 H20): atoms a flat list of single atoms (made whole if pbc), weights
+    unit ("center" geometric, PLUMED default) or masses ("center" mass, MASS_WEIGHTED); T = sum_i w_i d_i d_i^T / W
+    (W = sum w), eigenvalues l0 >= l1 >= l2; trace = 2 W tr(T) (PLUMED's unnormalized form), kappa2 =
+    1 - 3 (l0 l1 + l1 l2 + l0 l2) / tr^2, asphericity = sqrt(l0 - (l1 + l2) / 2), acylindricity = sqrt(l1 - l2),
+    gtpc_k = sqrt(l_{k-1}), gyration_1 = sqrt(l1 + l2), gyration_2 = sqrt(l0 + l2), gyration_3 = sqrt(l0 + l1).
+    TorchForce leg (eigenvalues in closed form, no eigh: CUDA-Graph safe; gradients diverge at degenerate
+    eigenvalues, as any eigenvalue function).
+    dhenergy -> PLUMED DHENERGY (2026-12-16, TODOLIST 1215 H31): atoms = (A,) or (A, B), groups of single atoms;
+    E = (138.935458111 / epsilon) sum_pairs q_i q_j exp(-k r_ij) / r_ij, k = sqrt(I / (epsilon T)) * 502.903741125
+    nm^-1 (PLUMED's constants), pairs i < j within A (one group) or A x B (two groups; a pair of an atom with itself is
+    skipped), minimum image if pbc; kJ/mol, non-periodic. Parameters "ionic_strength" (M, default 1.0), "temperature"
+    (K, default 300.0), "epsilon" (default 80.0) - PLUMED's defaults; "charges" (e, one per atom of A then B; default:
+    the System's NonbondedForce charges, filled in by the TorchForce leg's PathABias). Dense pair list (no neighbour
+    list): meant for small groups. TorchForce leg.
+    cell -> PLUMED VOLUME / CELL (2026-12-16, TODOLIST 1215 H37): no atoms (atoms = ()); "component" volume (default,
+    nm^3, det of the box = ax by cz for OpenMM's reduced triclinic box) | ax | by | cz | bx | cx | cy (nm; box vectors
+    a = (ax, 0, 0), b = (bx, by, 0), c = (cx, cy, cz)). Depends on the box only (no atom forces; a bias on it acts on
+    the volume through the barostat's energy differences). Needs a periodic System. TorchForce leg.
+    plane_distance -> points (a, b, c, d): n = (b - a) x (c - a) / |...| (minimum image if pbc), value = (d - a) . n
+    ("component" signed, default, nm; abs = its absolute value): the distance of d from the plane through a, b, c,
+    signed by the right-hand rule. 2026-12-16 (TODOLIST 1215 H40), TorchForce leg; groups as for distance.
+    contactmap_dist -> PLUMED CONTACTMAP CMDIST (2026-12-16, TODOLIST 1215 H71): atoms = ((a, b), ...) pairs of single
+    atoms, s_ij = 1 / (1 + (r / r0)^nn) (the coordination switch; "r0" nm, "nn" even, default 6), "reference" = one
+    target value per pair (or "reference_distances" in nm, converted with the same switch), "weights" (default 1):
+    value = sum w (s_ij - ref_ij)^2; minimum image if pbc; dimensionless. A separate kind (contacts is shared with the
+    MOLINK / PLUMED legs). TorchForce leg. PLUMED's CMDIST squares the weighted difference, sum (w (s - ref))^2
+    (colvar/ContactMap.cpp), so it equals this one with WEIGHT = sqrt(w) (w >= 0); the two agree as written only for
+    w in {0, 1} (corrected 2026-12-16, H124; the definition itself is unchanged).
+    hbond_count -> smooth hydrogen-bond count (2026-12-16, TODOLIST 1215 H89): atoms = (((D, H), (D, H), ...),
+    (A, A, ...)) donor-hydrogen pairs and acceptors (single atoms); N = sum_{(D,H), A, A != D} s(r_HA) a(theta),
+    s(r) = 1 / (1 + (r / r0)^nn) ("r0" nm, default 0.25; "nn" even, default 6), theta = the D-H...A angle at H,
+    a(theta) = 1 / (1 + exp(-(theta - theta0) / w)) ("theta0" rad, default 2.356 = 135 deg; "width" rad, default 0.1);
+    minimum image if pbc; dense (|DH| x |A| terms). TorchForce leg.
+    pca_projection -> projection on a Cartesian PCA eigenvector (the idea of PLUMED PCAVARS, TYPE=OPTIMAL, uniform
+    weights; not compared against PLUMED), 2026-12-16 (TODOLIST 1215 H101): atoms = a flat list of single atoms (made
+    whole by chaining if pbc); x_c = positions minus their centroid, R = the rotation minimizing sum |R x_c - ref|^2
+    (ref = "reference" centred), value = sum_a (R x_c,a - ref_a) . v_a ("vector" (n, 3)); nm for a unit vector. Inline
+    reference / vector, or "file" = an analysis.cart_pca npz + "component". The rotation's derivative enters the
+    gradient (first-order perturbation of the quaternion eigenvector, as rmsd with align != displace). TorchForce leg.
+    alphabeta -> PLUMED ALPHABETA (2026-12-16, TODOLIST 1215 H112): atoms = ((a, b, c, d), ...) one tuple of 4 single
+    atoms per torsion; "reference" (rad) and "coefficient" (default 1): one value for all or one per torsion;
+    s = sum_i c_i (0.5 + 0.5 cos(phi_i - ref_i)); minimum image on the bond vectors if pbc; dimensionless. TorchForce leg.
+    min_distance -> PLUMED DISTANCES GROUPA=A GROUPB=B with MIN={BETA=b} (2026-12-16, TODOLIST 1215 H102): atoms =
+    (A, B) two disjoint groups of single atoms, r over all A x B pairs (minimum image if pbc); "beta" (> 0, required, as
+    PLUMED) and "type": min (default) b / log sum exp(b / r) | alt_min -(1/b) log sum exp(-b r) | max b log sum
+    exp(r / b) (PLUMED MultiColvarShortcuts; log-sum-exp evaluated shifted, same value without overflow); nm.
+    TorchForce leg.
+    native_q -> fraction of native contacts (Best, Hummer & Eaton, PNAS 110, 17874 (2013)), 2026-12-16 (TODOLIST 1215
+    H43): atoms = ((a, b), ...) explicit pairs of single atoms, "reference" = their native distances r0 (nm, > 0),
+    Q = (1/N) sum_pairs 1 / (1 + exp(beta (r - lambda r0))), "beta" (nm^-1, default 50) and "lambda" (default 1.8:
+    the paper's heavy-atom values); minimum image if pbc; dimensionless, non-periodic. cv.native.native_pairs builds
+    the pairs from a reference structure (heavy atoms of residues more than 3 apart within 0.45 nm). TorchForce leg.
+    cylinder_count -> smooth count of atoms inside a cylinder (channel / pore occupancy; 2026-12-16, TODOLIST 1215 H50):
+    atoms = (a, b, (s_1, s_2, ...)): axis from point a to point b (atoms or groups, "center" as distance), counted atoms
+    s_i (single atoms); with u = (b - a) / L, L = |b - a|, z_i = (s_i - a) . u, rho_i = |s_i - a - z_i u| (minimum
+    image if pbc), N = sum_i sig((R - rho_i) / w) sig(z_i / w) sig((L - z_i) / w), sig = logistic; "radius" R (nm),
+    "width" w (nm, default 0.02). Dimensionless, non-periodic. TorchForce leg.
+    bridge -> PLUMED BRIDGE (2026-12-16, TODOLIST 1215 H51): atoms = (A, B, K) groups of single atoms (K = the bridging
+    atoms, e.g. water oxygens); N = sum_{a in A} sum_{b in B} sum_{k in K} s_A(r_ak) s_B(r_kb) (pairs of an atom with
+    itself count 0, as PLUMED), s(r) = 1 / (1 + (r / r0)^nn) (PLUMED RATIONAL with MM = 2 NN, the coordination
+    switch), "r0_a" / "r0_b" (nm; or "r0" for both), "nn" (even, default 6); minimum image if pbc. Evaluated as
+    sum_k (sum_a s_A)(sum_b s_B): cost (|A| + |B|) |K|, dense (no neighbour list). Dimensionless. TorchForce leg.
+    point_distance -> distance of one point (atom or group, "center" as distance) from a fixed point in space
+    "point" = [x, y, z] (nm) (PLUMED FIXEDATOM + DISTANCE), minimum image if pbc; "component" norm (default, nm) | x |
+    y | z (the minimum-imaged displacement point - fixed). 2026-12-16 (TODOLIST 1215 H56), TorchForce leg.
+    plane_angle -> points (a, b, c, d, e, f): the angle between the normals n1 = (b - a) x (c - a) and n2 = (e - d) x
+    (f - d) (minimum image if pbc), "component" angle (default, [0, pi] rad) | acute (acos|cos|, [0, pi/2]: planes
+    without orientation, e.g. ring stacking; not differentiable at pi/2). 2026-12-16 (TODOLIST 1215 H68), TorchForce leg.
+    vector_angle -> points (a, b, c, d), angle between b - a and d - c in [0, pi] rad (minimum image if pbc;
+    "component" defaults to angle); non-periodic. 2026-12-16 (TODOLIST 1215 H25). PLUMED ANGLE ATOMS=a,b,c,d with 4
+    atoms takes the vectors a - b and d - c (colvar/Angle.cpp: delta(pos[1], pos[0]), delta(pos[2], pos[3])), i.e.
+    pi minus this angle; this one is PLUMED ANGLE ATOMS=b,a,c,d (corrected 2026-12-16, H123: the earlier note said
+    "PLUMED ANGLE with 4 atoms" without the order; the definition itself is unchanged).
+    model -> frozen TorchScript model of other CVs (2026-12-15, TODOLIST 1215 H2; 2.0 plan Pillar 4.1): value =
+    model(x).reshape(-1)[output], x = the argument CVs' values (1-D, length len(args), in "dtype" float32 | float64,
+    default float32); "file" = a torch.jit.save'd module. Terminal: its arguments are non-model CVs and no other
+    CV may use it (biases may); evaluated after every derived layer; non-periodic output; TorchForce leg only.
+    custom -> a Lepton-style expression of other CVs (2026-12-16, TODOLIST 1215 H132; PLUMED CUSTOM / MATHEVAL with
+    PERIODIC=NO): parameters args (CVs), var (their names in func; default x, y, z, t as PLUMED), func (syntax and
+    functions: spec/expression.py). Terminal like model (args are non-terminal CVs; only biases use it); non-periodic;
+    TorchForce leg only (MOLINK refuses it as an unknown kind).
   * a point is one atom or a group; a group is its mass-weighted center (PLUMED COM) or, with
     parameters["center"] == "geometric", its geometric center (PLUMED CENTER).
   * pbc=True (PLUMED default): minimum image for vectors between points, and group atoms are made whole before
@@ -32,17 +131,33 @@ GEOMETRIC_KINDS = {"distance": 2, "angle": 3, "torsion": 4}
 PAIR_KINDS = ("coordination", "contacts")
 DRMSD_KINDS = ("drmsd",)      # 2026-11-26, docs/design_drmsd.md
 RMSD_KINDS = ("rmsd", "pathmsd")
-SS_KINDS = ("alpharmsd", "antibetarmsd")
+SS_KINDS = ("alpharmsd", "antibetarmsd", "parabetarmsd")   # parabeta 2026-12-16 (TODOLIST 1215 H98)
 STEINHARDT_KINDS = ("q4", "q6", "local_q4", "local_q6")
 LOCAL_Q_KINDS = ("local_q4", "local_q6")
 DERIVED_KINDS = ("combine", "trig", "cvpath")
+VEC_KINDS = {"displacement": 2, "axis_projection": 3, "vector_angle": 4, "plane_distance": 4, "plane_angle": 6}   # 2026-12-15 (TODOLIST 1215 H3), see the module docstring
+VEC_COMPONENTS = {"displacement": ("x", "y", "z"), "axis_projection": ("proj", "ext"), "vector_angle": ("angle",), "plane_distance": ("signed", "abs"),
+                   "plane_angle": ("angle", "acute")}
+PUCKER_COMPONENTS = {5: ("phs", "amp", "Zx", "Zy"), 6: ("qx", "qy", "qz", "phi", "theta", "amplitude")}
+PUCKER_PERIODIC = ("phs", "phi")
+GYRATION_TYPES = ("trace", "kappa2", "asphericity", "acylindricity", "gtpc_1", "gtpc_2", "gtpc_3",
+                  "gyration_1", "gyration_2", "gyration_3")
+DIPOLE_COMPONENTS = ("norm", "x", "y", "z")  # dipole (2026-12-16, TODOLIST 1215 H14), see the module docstring
+MODEL_KINDS = ("model",)                     # 2026-12-15 (TODOLIST 1215 H2): terminal, see the module docstring
+CUSTOM_KINDS = ("custom",)                   # 2026-12-16 (TODOLIST 1215 H132): terminal like model
+TERMINAL_KINDS = MODEL_KINDS + CUSTOM_KINDS
+MODEL_DTYPES = ("float32", "float64")
 TRIG_FUNCTIONS = ("cos", "sin")
+CELL_COMPONENTS = ("volume", "ax", "by", "cz", "bx", "cx", "cy")   # cell (2026-12-16, TODOLIST 1215 H37)
 KINDS = (tuple(GEOMETRIC_KINDS) + PAIR_KINDS + DRMSD_KINDS + RMSD_KINDS + SS_KINDS + ("gyrate", "position", "hydration")
-         + DERIVED_KINDS + STEINHARDT_KINDS)
+         + DERIVED_KINDS + STEINHARDT_KINDS + MODEL_KINDS + CUSTOM_KINDS + tuple(VEC_KINDS)
+         + ("dipole", "dihcor", "puckering", "gyration_shape", "dhenergy", "cell", "native_q", "cylinder_count", "bridge", "point_distance", "contactmap_dist", "hbond_count", "pca_projection", "min_distance", "alphabeta"))
 DEFAULT_UNITS = {"distance": "nm", "angle": "rad", "torsion": "rad", "combine": "", "trig": "", "cvpath": "",
                  "coordination": "", "contacts": "", "drmsd": "nm", "rmsd": "nm", "pathmsd": "",
-                 "gyrate": "nm", "position": "nm", "alpharmsd": "", "antibetarmsd": "", "hydration": "",
-                 "q4": "", "q6": "", "local_q4": "", "local_q6": ""}
+                 "gyrate": "nm", "position": "nm", "alpharmsd": "", "antibetarmsd": "", "parabetarmsd": "", "hydration": "",
+                 "q4": "", "q6": "", "local_q4": "", "local_q6": "", "model": "", "custom": "",
+                 "displacement": "nm", "axis_projection": "nm", "vector_angle": "rad", "plane_distance": "nm", "plane_angle": "rad", "dipole": "e nm", "dihcor": "", "puckering": "", "gyration_shape": "", "dhenergy": "kJ/mol", "cell": "nm", "native_q": "", "cylinder_count": "", "bridge": "", "point_distance": "nm", "contactmap_dist": "", "hbond_count": "", "pca_projection": "nm", "min_distance": "nm", "alphabeta": ""}
+MIN_DISTANCE_TYPES = ("min", "alt_min", "max")   # PLUMED DISTANCES MIN / ALT_MIN / MAX (TODOLIST 1215 H102)
 RMSD_TYPES = ("optimal", "simple")
 SS_TYPES = ("drmsd", "optimal", "simple")
 POSITION_COMPONENTS = ("x", "y", "z")
@@ -94,6 +209,8 @@ class CVSpec:
             default is drmsd); switch "r_0" (nm, default 0.08) / "d_0" / "nn" / "mm" (RATIONAL); "bondlength" (nm,
             default 0.17, drmsd pair selection); antibetarmsd also "style" (all | intra | inter, default all) and
             "strands_cutoff" (nm, 0 = off). Dimensionless (sum of switching functions).
+        parabetarmsd -> PLUMED PARABETARMSD: as antibetarmsd (style, strands_cutoff), parallel strand pairs, each
+            segment's RMSD the lower of PLUMED's two parallel references (LOWEST).
         hydration -> pocket hydration number (docs/cv_hydration.md): atoms = (solvent atoms, solute atoms), two
             disjoint groups of single atoms (e.g. water oxygens, ligand heavy atoms); "r_on" < "r_off" (nm).
             N = sum_i [1 - prod_j (1 - S(r_ij))], S = 1 for r <= r_on, 0 for r >= r_off, quintic smoothstep in r^2
@@ -155,6 +272,44 @@ class CVSpec:
                 if not math.isfinite(p[k]):
                     raise ValueError(f"CV {self.name}: trig {k} must be finite")
             unknown = set(p) - {"args", "function", "coefficient", "offset", "multiplier"}
+        elif self.kind == "model":
+            if self.atoms:
+                raise ValueError(f"CV {self.name}: model takes no atoms")
+            args = p.get("args")
+            if not args:
+                raise ValueError(f"CV {self.name}: model needs parameters['args'] (the input CVs)")
+            p["args"] = tuple(args)
+            if not isinstance(p.get("file"), str) or not p["file"]:
+                raise ValueError(f"CV {self.name}: model needs parameters['file'] (a torch.jit.save'd module)")
+            out = p.get("output", 0)
+            if isinstance(out, bool) or not isinstance(out, int) or out < 0:
+                raise ValueError(f"CV {self.name}: model output must be an integer >= 0, got {out!r}")
+            p["output"] = int(out)
+            p["dtype"] = p.get("dtype", "float32")
+            if p["dtype"] not in MODEL_DTYPES:
+                raise ValueError(f"CV {self.name}: model dtype must be one of {MODEL_DTYPES}")
+            unknown = set(p) - {"args", "file", "output", "dtype"}
+        elif self.kind == "custom":                 # H132
+            from .expression import parse as parse_expression
+            if self.atoms:
+                raise ValueError(f"CV {self.name}: custom takes no atoms")
+            args = p.get("args")
+            if not args:
+                raise ValueError(f"CV {self.name}: custom needs parameters['args'] (the input CVs)")
+            p["args"] = tuple(args)
+            var = p.get("var")
+            if var is None:
+                if len(args) > 4:
+                    raise ValueError(f"CV {self.name}: custom with more than 4 args needs var (names)")
+                var = ["x", "y", "z", "t"][:len(args)]          # PLUMED CUSTOM's default VAR
+            p["var"] = tuple(var)
+            if len(p["var"]) != len(args):
+                raise ValueError(f"CV {self.name}: custom var has {len(p['var'])} names for {len(args)} args")
+            try:
+                parse_expression(p.get("func"), p["var"])
+            except ValueError as e:
+                raise ValueError(f"CV {self.name}: {e}") from None
+            unknown = set(p) - {"args", "var", "func"}
         elif self.kind == "cvpath":
             if self.atoms:
                 raise ValueError(f"CV {self.name}: cvpath takes no atoms")
@@ -199,6 +354,194 @@ class CVSpec:
         elif self.kind in STEINHARDT_KINDS:
             self._init_steinhardt()
             return
+        elif self.kind in VEC_KINDS:
+            if p.get("center", "mass") not in CENTERS:
+                raise ValueError(f"CV {self.name}: center must be one of {CENTERS}")
+            if self.kind == "vector_angle":
+                p["component"] = p.get("component", "angle")
+            if self.kind == "plane_distance":
+                p["component"] = p.get("component", "signed")
+            if self.kind == "plane_angle":
+                p["component"] = p.get("component", "angle")
+            if p.get("component") not in VEC_COMPONENTS[self.kind]:
+                raise ValueError(f"CV {self.name}: {self.kind} component must be one of {VEC_COMPONENTS[self.kind]}")
+            if isinstance(self.atoms, str) or len(self.atoms) != VEC_KINDS[self.kind]:
+                raise ValueError(f"CV {self.name}: {self.kind} needs {VEC_KINDS[self.kind]} points")
+            unknown = set(p) - {"center", "component"}
+        elif self.kind == "gyration_shape":
+            if isinstance(self.atoms, str) or len(self.atoms) < 3 or any(isinstance(e, (list, tuple)) for e in self.atoms):
+                raise ValueError(f"CV {self.name}: gyration_shape needs a flat list of >= 3 single atoms")
+            if p.get("type") not in GYRATION_TYPES:
+                raise ValueError(f"CV {self.name}: gyration_shape type must be one of {GYRATION_TYPES}")
+            if p.get("center", "geometric") not in CENTERS:
+                raise ValueError(f"CV {self.name}: center must be one of {CENTERS}")
+            unknown = set(p) - {"type", "center"}
+        elif self.kind == "puckering":
+            if isinstance(self.atoms, str) or len(self.atoms) not in (5, 6) or \
+                    any(isinstance(e, (list, tuple)) for e in self.atoms):
+                raise ValueError(f"CV {self.name}: puckering needs 5 or 6 single ring atoms")
+            if p.get("component") not in PUCKER_COMPONENTS[len(self.atoms)]:
+                raise ValueError(f"CV {self.name}: puckering component for a {len(self.atoms)}-ring must be one of "
+                                 f"{PUCKER_COMPONENTS[len(self.atoms)]}")
+            unknown = set(p) - {"component"}
+        elif self.kind == "alphabeta":
+            if isinstance(self.atoms, str) or not self.atoms or any(
+                    not isinstance(t, tuple) or len(t) != 4 or any(isinstance(a, tuple) for a in t) for t in self.atoms):
+                raise ValueError(f"CV {self.name}: alphabeta needs atoms = ((4 single atoms), ...), one tuple per torsion")
+            n_t = len(self.atoms)
+            for key, dflt in (("reference", None), ("coefficient", 1.0)):
+                v = p.get(key, dflt)
+                if v is None:
+                    raise ValueError(f"CV {self.name}: alphabeta needs reference (rad; one value or one per torsion)")
+                v = [float(v)] * n_t if isinstance(v, (int, float)) else [float(x) for x in v]
+                if len(v) != n_t or not all(math.isfinite(x) for x in v):
+                    raise ValueError(f"CV {self.name}: alphabeta {key}: one finite value or one per torsion ({n_t})")
+                p[key] = tuple(v)
+            unknown = set(p) - {"reference", "coefficient"}
+        elif self.kind == "dihcor":
+            if isinstance(self.atoms, str) or not self.atoms or any(
+                    not isinstance(t, tuple) or len(t) != 8 or any(isinstance(a, tuple) for a in t) for t in self.atoms):
+                raise ValueError(f"CV {self.name}: dihcor needs atoms = ((8 single atoms), ...), one tuple per term")
+            unknown = set(p)
+        elif self.kind == "point_distance":
+            if isinstance(self.atoms, str) or len(self.atoms) != 1:
+                raise ValueError(f"CV {self.name}: point_distance needs exactly one atom or group")
+            pt = tuple(float(v) for v in (p.get("point") or ()))
+            if len(pt) != 3 or not all(math.isfinite(v) for v in pt):
+                raise ValueError(f"CV {self.name}: point_distance needs point = [x, y, z] (nm)")
+            p["point"] = pt
+            p["component"] = p.get("component", "norm")
+            if p["component"] not in ("norm", "x", "y", "z"):
+                raise ValueError(f"CV {self.name}: point_distance component must be norm | x | y | z")
+            if p.get("center", "mass") not in CENTERS:
+                raise ValueError(f"CV {self.name}: center must be one of {CENTERS}")
+            unknown = set(p) - {"point", "component", "center"}
+        elif self.kind == "bridge":
+            if isinstance(self.atoms, str) or len(self.atoms) != 3:
+                raise ValueError(f"CV {self.name}: bridge needs atoms = (A, B, K) groups")
+            r0 = p.pop("r0", None)
+            for key in ("r0_a", "r0_b"):
+                v = p.get(key, r0)
+                if v is None or not (math.isfinite(float(v)) and float(v) > 0):
+                    raise ValueError(f"CV {self.name}: bridge needs {key} (or r0) finite and > 0 (nm)")
+                p[key] = float(v)
+            nn = p.get("nn", 6)
+            if isinstance(nn, bool) or not isinstance(nn, int) or nn < 2 or nn % 2:
+                raise ValueError(f"CV {self.name}: nn must be a positive even integer >= 2")
+            p["nn"] = nn
+            unknown = set(p) - {"r0_a", "r0_b", "nn"}
+        elif self.kind == "cylinder_count":
+            if isinstance(self.atoms, str) or len(self.atoms) != 3:
+                raise ValueError(f"CV {self.name}: cylinder_count needs atoms = (a, b, (counted atoms...))")
+            for key, dflt in (("radius", None), ("width", 0.02)):
+                v = p.get(key, dflt)
+                if v is None or not (math.isfinite(float(v)) and float(v) > 0):
+                    raise ValueError(f"CV {self.name}: cylinder_count {key} must be finite and > 0 (nm)")
+                p[key] = float(v)
+            if p.get("center", "mass") not in CENTERS:
+                raise ValueError(f"CV {self.name}: center must be one of {CENTERS}")
+            unknown = set(p) - {"radius", "width", "center"}
+        elif self.kind == "hbond_count":
+            if isinstance(self.atoms, str) or len(self.atoms) != 2:
+                raise ValueError(f"CV {self.name}: hbond_count needs atoms = (((D, H), ...), (A, ...))")
+            for key, dflt in (("r0", 0.25), ("theta0", 2.356194490192345), ("width", 0.1)):
+                v = float(p.get(key, dflt))
+                if not (math.isfinite(v) and v > 0):
+                    raise ValueError(f"CV {self.name}: hbond_count {key} must be finite and > 0")
+                p[key] = v
+            nn = p.get("nn", 6)
+            if isinstance(nn, bool) or not isinstance(nn, int) or nn < 2 or nn % 2:
+                raise ValueError(f"CV {self.name}: nn must be a positive even integer >= 2")
+            p["nn"] = nn
+            unknown = set(p) - {"r0", "theta0", "width", "nn"}
+        elif self.kind == "contactmap_dist":
+            if isinstance(self.atoms, str) or not self.atoms or any(
+                    not isinstance(e, tuple) or len(e) != 2 or any(isinstance(a, tuple) for a in e) for e in self.atoms):
+                raise ValueError(f"CV {self.name}: contactmap_dist needs atoms = ((a, b), ...) pairs of single atoms")
+            r0 = float(p.get("r0", float("nan")))
+            if not (math.isfinite(r0) and r0 > 0):
+                raise ValueError(f"CV {self.name}: contactmap_dist r0 must be finite and > 0 (nm)")
+            p["r0"] = r0
+            nn = p.get("nn", 6)
+            if isinstance(nn, bool) or not isinstance(nn, int) or nn < 2 or nn % 2:
+                raise ValueError(f"CV {self.name}: nn must be a positive even integer >= 2")
+            p["nn"] = nn
+            n = len(self.atoms)
+            if ("reference" in p) == ("reference_distances" in p):
+                raise ValueError(f"CV {self.name}: give exactly one of reference / reference_distances")
+            if "reference_distances" in p:
+                d = [float(v) for v in p.pop("reference_distances")]
+                if len(d) != n or not all(math.isfinite(v) and v > 0 for v in d):
+                    raise ValueError(f"CV {self.name}: one reference distance > 0 per pair")
+                p["reference"] = [1.0 / (1.0 + (v / r0) ** nn) for v in d]
+            ref = tuple(float(v) for v in p["reference"])
+            w = tuple(float(v) for v in p.get("weights", [1.0] * n))
+            if len(ref) != n or len(w) != n or not all(math.isfinite(v) for v in ref + w):
+                raise ValueError(f"CV {self.name}: one finite reference and weight per pair")
+            p["reference"], p["weights"] = ref, w
+            unknown = set(p) - {"r0", "nn", "reference", "weights"}
+        elif self.kind == "pca_projection":
+            self._init_pca()
+            return
+        elif self.kind == "min_distance":
+            if isinstance(self.atoms, str) or len(self.atoms) != 2:
+                raise ValueError(f"CV {self.name}: min_distance needs atoms = (A, B), two groups of single atoms")
+            b = float(p.get("beta", float("nan")))
+            if not (math.isfinite(b) and b > 0):
+                raise ValueError(f"CV {self.name}: min_distance needs beta finite > 0 (PLUMED BETA)")
+            p["beta"] = b
+            p["type"] = p.get("type", "min")
+            if p["type"] not in MIN_DISTANCE_TYPES:
+                raise ValueError(f"CV {self.name}: min_distance type must be one of {MIN_DISTANCE_TYPES}")
+            unknown = set(p) - {"beta", "type"}
+        elif self.kind == "native_q":
+            if isinstance(self.atoms, str) or not self.atoms or any(
+                    not isinstance(e, tuple) or len(e) != 2 or any(isinstance(a, tuple) for a in e) for e in self.atoms):
+                raise ValueError(f"CV {self.name}: native_q needs atoms = ((a, b), ...) pairs of single atoms")
+            ref = tuple(float(v) for v in (p.get("reference") or ()))
+            if len(ref) != len(self.atoms) or not all(math.isfinite(v) and v > 0 for v in ref):
+                raise ValueError(f"CV {self.name}: native_q needs one reference distance > 0 (nm) per pair")
+            p["reference"] = ref
+            for key, dflt in (("beta", 50.0), ("lambda", 1.8)):
+                v = float(p.get(key, dflt))
+                if not (math.isfinite(v) and v > 0):
+                    raise ValueError(f"CV {self.name}: native_q {key} must be finite and > 0")
+                p[key] = v
+            unknown = set(p) - {"reference", "beta", "lambda"}
+        elif self.kind == "cell":
+            if isinstance(self.atoms, str) or len(self.atoms) != 0:
+                raise ValueError(f"CV {self.name}: cell takes no atoms (atoms = [])")
+            p["component"] = p.get("component", "volume")
+            if p["component"] not in CELL_COMPONENTS:
+                raise ValueError(f"CV {self.name}: cell component must be one of {CELL_COMPONENTS}")
+            unknown = set(p) - {"component"}
+        elif self.kind == "dhenergy":
+            if isinstance(self.atoms, str) or len(self.atoms) not in (1, 2):
+                raise ValueError(f"CV {self.name}: dhenergy needs atoms = (A,) or (A, B), groups of single atoms")
+            for key, dflt in (("ionic_strength", 1.0), ("temperature", 300.0), ("epsilon", 80.0)):
+                v = float(p.get(key, dflt))
+                if not (math.isfinite(v) and (v > 0 or (key == "ionic_strength" and v == 0))):
+                    raise ValueError(f"CV {self.name}: dhenergy {key} must be finite and > 0 (ionic_strength >= 0)")
+                p[key] = v
+            if p.get("charges") is not None:
+                q = tuple(float(v) for v in p["charges"])
+                if not all(math.isfinite(v) for v in q):
+                    raise ValueError(f"CV {self.name}: dhenergy charges must be finite")
+                p["charges"] = q
+            unknown = set(p) - {"ionic_strength", "temperature", "epsilon", "charges"}
+        elif self.kind == "dipole":
+            if isinstance(self.atoms, str) or len(self.atoms) < 2 or \
+                    any(isinstance(e, (list, tuple)) for e in self.atoms):
+                raise ValueError(f"CV {self.name}: dipole needs a flat list of >= 2 single atoms")
+            p["component"] = p.get("component", "norm")
+            if p["component"] not in DIPOLE_COMPONENTS:
+                raise ValueError(f"CV {self.name}: dipole component must be one of {DIPOLE_COMPONENTS}")
+            if p.get("charges") is not None:
+                q = tuple(float(v) for v in p["charges"])
+                if len(q) != len(self.atoms) or not all(math.isfinite(v) for v in q):
+                    raise ValueError(f"CV {self.name}: dipole charges need one finite value per atom")
+                p["charges"] = q
+            unknown = set(p) - {"component", "charges"}
         elif self.kind in ("gyrate", "position"):
             default_center = "geometric" if self.kind == "gyrate" else "mass"   # PLUMED GYRATION: unit weights
             if p.get("center", default_center) not in CENTERS:
@@ -406,13 +749,45 @@ class CVSpec:
             if sq and self.units == DEFAULT_UNITS["rmsd"]:
                 object.__setattr__(self, "units", "nm^2")
 
+    def _init_pca(self):
+        """pca_projection (2026-12-16, TODOLIST 1215 H101): inline "reference" + "vector" ((n, 3) nm / unit-free) win
+        over "file" (an analysis.cart_pca npz: reference, eigenvectors (K, n, 3), atoms) + "component" (0-based
+        eigenvector index, default 0); atoms may be omitted with "file" (then the file's atoms)."""
+        import numpy as np
+        p = self.parameters
+        unknown = set(p) - {"reference", "vector", "file", "component"}
+        if unknown:
+            raise ValueError(f"CV {self.name}: unknown parameters {sorted(unknown)}")
+        if "reference" not in p or "vector" not in p:
+            if "file" not in p:
+                raise ValueError(f"CV {self.name}: pca_projection needs reference + vector, or file (analysis.cart_pca)")
+            k = p.get("component", 0)
+            if isinstance(k, bool) or not isinstance(k, int) or k < 0:
+                raise ValueError(f"CV {self.name}: pca_projection component must be an integer >= 0")
+            with np.load(p["file"]) as z:
+                if k >= z["eigenvectors"].shape[0]:
+                    raise ValueError(f"CV {self.name}: {p['file']} has {z['eigenvectors'].shape[0]} eigenvectors")
+                p["reference"], p["vector"] = z["reference"], z["eigenvectors"][k]
+                file_atoms = tuple(int(a) for a in z["atoms"])
+            if not self.atoms:
+                object.__setattr__(self, "atoms", file_atoms)
+            p["component"] = k
+        if isinstance(self.atoms, str) or not self.atoms or any(isinstance(e, (list, tuple)) for e in self.atoms):
+            raise ValueError(f"CV {self.name}: pca_projection needs a flat list of single atoms")
+        ref, vec = (np.asarray(p[k], dtype=np.float64) for k in ("reference", "vector"))
+        if ref.ndim != 2 or ref.shape[1] != 3 or vec.shape != ref.shape or len(ref) < 3 or \
+                not (np.all(np.isfinite(ref)) and np.all(np.isfinite(vec))):
+            raise ValueError(f"CV {self.name}: pca_projection reference and vector must be finite (n >= 3, 3) arrays")
+        frz = lambda a: tuple(tuple(float(v) for v in r) for r in a)
+        p["reference"], p["vector"] = frz(ref), frz(vec)
+
     def _init_secondary(self):
         """alpharmsd / antibetarmsd parameters (docs/cv_gyrate_position_secondary.md). The segments themselves are
         filled in by om_sampling.cv.protein.resolve_ss against a Topology (parameters["segments"], one 30-atom
         tuple each)."""
         p = self.parameters
         allowed = {"type", "r_0", "d_0", "nn", "mm", "bondlength", "residues", "segments"}
-        if self.kind == "antibetarmsd":
+        if self.kind in ("antibetarmsd", "parabetarmsd"):
             allowed |= {"style", "strands_cutoff"}
         if set(p) - allowed:
             raise ValueError(f"CV {self.name}: unknown parameters {sorted(set(p) - allowed)}")
@@ -442,7 +817,7 @@ class CVSpec:
         if not (math.isfinite(bl) and bl > 0):
             raise ValueError(f"CV {self.name}: bondlength must be finite > 0 (nm)")
         p.update(r_0=r0, d_0=d0, nn=nn, mm=mm, bondlength=bl)
-        if self.kind == "antibetarmsd":
+        if self.kind in ("antibetarmsd", "parabetarmsd"):
             style = p.get("style", "all")
             if style not in ANTIBETA_STYLES:
                 raise ValueError(f"CV {self.name}: style must be one of {ANTIBETA_STYLES}")
@@ -454,6 +829,8 @@ class CVSpec:
     @property
     def period(self) -> float:
         """Period of the CV, 0.0 if non-periodic."""
+        if self.kind == "puckering":
+            return 2 * math.pi if self.parameters.get("component") in PUCKER_PERIODIC else 0.0
         return 2 * math.pi if self.kind == "torsion" else 0.0
 
     @property

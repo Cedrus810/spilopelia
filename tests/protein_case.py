@@ -44,7 +44,7 @@ def load(seed: int = 0, n_frames: int = 4):
 
 def cvs():
     """The battery: both gyrate weightings, atom and group positions, alpharmsd of every type and both residue
-    selections, antibetarmsd styles with / without the strands cutoff."""
+    selections, antibetarmsd styles with / without the strands cutoff, parabetarmsd (three types, both styles)."""
     from om_sampling.cv import position_cv, resolve
     from om_sampling.spec import CVSpec
 
@@ -60,6 +60,10 @@ def cvs():
         CVSpec("ab", "antibetarmsd", (), True, {"type": "drmsd", "residues": "all"}),
         CVSpec("abo", "antibetarmsd", (), True, {"type": "optimal", "residues": "all", "strands_cutoff": 1.0}),
         CVSpec("abi", "antibetarmsd", (), True, {"type": "drmsd", "residues": "all", "style": "intra"}),
+        # parabetarmsd 2026-12-16 (TODOLIST 1215 H98)
+        CVSpec("pb", "parabetarmsd", (), True, {"type": "drmsd", "residues": "all"}),
+        CVSpec("pbo", "parabetarmsd", (), True, {"type": "optimal", "residues": "all", "strands_cutoff": 1.0}),
+        CVSpec("pbi", "parabetarmsd", (), True, {"type": "simple", "residues": "all", "style": "intra"}),
     ]
     return specs
 

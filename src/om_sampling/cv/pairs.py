@@ -39,3 +39,42 @@ def drmsd_cv(name, group_a, group_b, ref_a, ref_b, *, pbc=True, squared=False):
     pairs = tuple((a, b) for a in group_a for b in group_b)
     d0 = [float(np.linalg.norm(B[j] - A[i])) for i in range(len(group_a)) for j in range(len(group_b))]
     return CVSpec(name, "drmsd", pairs, pbc, {"reference": d0, "squared": bool(squared)})
+
+
+def drmsd_reference(name, atoms, ref_xyz, *, lower=0.0, upper=float("inf"), type="drmsd", blocks=None, pbc=True,
+                    squared=False):
+    """PLUMED DRMSD REFERENCE=pdb LOWER_CUTOFF UPPER_CUTOFF TYPE=DRMSD | INTRA-DRMSD | INTER-DRMSD as an explicit
+    drmsd CV (2026-12-16, TODOLIST 1215 H117). atoms: the System indices of the reference's atoms (PDB order); ref_xyz
+    (n, 3) nm; blocks: the end indices (exclusive, increasing, last = n) of the reference's molecules (PLUMED: the
+    TER-separated atom blocks; None = one block). Pairs as PLUMED (colvar/DRMSD.cpp): drmsd every i < j; intra-drmsd
+    within each block; inter-drmsd between every two blocks; kept when lower < d0 < upper (strict, d0 the plain
+    reference distance, no periodic image)."""
+    import numpy as np
+    X = np.asarray(ref_xyz, dtype=np.float64)
+    n = len(atoms)
+    if X.shape != (n, 3):
+        raise ValueError(f"drmsd_reference {name}: ref_xyz must be ({n}, 3)")
+    ends = list(blocks) if blocks is not None else [n]
+    if not ends or ends[-1] != n or any(b <= a for a, b in zip([0] + ends[:-1], ends)):
+        raise ValueError(f"drmsd_reference {name}: blocks are increasing end indices ending at {n}")
+    starts = [0] + ends[:-1]
+    t = str(type).lower()
+    cand = []
+    if t == "drmsd":
+        cand = [(i, j) for i in range(n - 1) for j in range(i + 1, n)]
+    elif t == "intra-drmsd":
+        cand = [(i, j) for a, b in zip(starts, ends) for i in range(a + 1, b) for j in range(a, i)]
+    elif t == "inter-drmsd":
+        cand = [(i, j) for bi in range(1, len(ends)) for bj in range(bi)
+                for i in range(starts[bi], ends[bi]) for j in range(starts[bj], ends[bj])]
+    else:
+        raise ValueError(f"drmsd_reference {name}: type must be drmsd, intra-drmsd or inter-drmsd")
+    pairs, d0 = [], []
+    for i, j in cand:
+        d = float(np.linalg.norm(X[i] - X[j]))
+        if lower < d < upper:
+            pairs.append((atoms[i], atoms[j]))
+            d0.append(d)
+    if not pairs:
+        raise ValueError(f"drmsd_reference {name}: no pair with {lower} < d0 < {upper}")
+    return CVSpec(name, "drmsd", tuple(pairs), pbc, {"reference": d0, "squared": bool(squared)})

@@ -21,9 +21,9 @@ import protein_case
 from conftest import EPS64, OUT
 
 pytestmark = [pytest.mark.plumed]
-SEL = ["rg", "rgm", "px", "pg", "a", "ao", "ab", "abo"]
-KAPPA = {"rg": 200.0, "rgm": 200.0, "px": 50.0, "pg": 50.0, "a": 30.0, "ao": 30.0, "ab": 10.0, "abo": 10.0}
-AT = {"rg": 0.6, "rgm": 0.6, "px": 0.0, "pg": 0.0, "a": 0.05, "ao": 0.05, "ab": 0.5, "abo": 0.5}
+SEL = ["rg", "rgm", "px", "pg", "a", "ao", "ab", "abo", "pb", "pbo", "pbi"]      # pb*: parabetarmsd 2026-12-16 (H98)
+KAPPA = {"rg": 200.0, "rgm": 200.0, "px": 50.0, "pg": 50.0, "a": 30.0, "ao": 30.0, "ab": 10.0, "abo": 10.0, "pb": 10.0, "pbo": 10.0, "pbi": 10.0}
+AT = {"rg": 0.6, "rgm": 0.6, "px": 0.0, "pg": 0.0, "a": 0.05, "ao": 0.05, "ab": 0.5, "abo": 0.5, "pb": 0.5, "pbo": 0.5, "pbi": 0.5}
 
 
 def _selected(protein):

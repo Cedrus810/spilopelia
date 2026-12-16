@@ -4,13 +4,21 @@ Entry forms:
   int               0-based atom index
   "R:NAME"          atom NAME of residue R (R = 0-based residue index in the Topology, i.e. Residue.index)
   [e1, e2, ...]     a group of the above (its center is the point)
+  "sel:<terms>"     a group selected by attributes (2026-12-16, TODOLIST 1215 H84), terms separated by spaces, all of
+                    them must hold: resname=A,B (residue names), name=X,Y (atom names), resid=0-2,5 (0-based
+                    Residue.index, ranges inclusive), index=10-20,25 (atom indices), element=C,N; flags heavy (not
+                    hydrogen), water (HOH / WAT / TIP3 / SOL ...), protein (residues with a CA atom), not_water.
+                    Atoms in topology order; one atom -> that atom, none -> error. Inside a group list the selected
+                    atoms are spliced in.
 Torsion shortcut (whole `atoms` field): "phi:R" -> C(R-1) N(R) CA(R) C(R); "psi:R" -> N(R) CA(R) C(R) N(R+1).
 """
 from __future__ import annotations
 
+import math
+
 import dataclasses
 
-from ..spec.cv import DERIVED_KINDS, CVSpec
+from ..spec.cv import DERIVED_KINDS, MODEL_KINDS, TERMINAL_KINDS, CVSpec
 
 BACKBONE = {"phi": ((-1, "C"), (0, "N"), (0, "CA"), (0, "C")),
             "psi": ((0, "N"), (0, "CA"), (0, "C"), (1, "N"))}
@@ -26,6 +34,60 @@ def _atom(topology, res: int, name: str) -> int:
     return hits[0]
 
 
+FLAT_KINDS = ("gyrate", "gyration_shape", "dipole", "puckering", "pca_projection")   # atoms = a flat list of single atoms
+WATER_NAMES = {"HOH", "WAT", "TIP3", "TIP4", "TIP5", "SOL", "T3P", "T4P", "SPC", "H2O"}
+
+
+def _ranges(text: str) -> set:
+    out = set()
+    for part in text.split(","):
+        a, _, b = part.partition("-")
+        out |= set(range(int(a), int(b) + 1)) if b else {int(a)}
+    return out
+
+
+def select(topology, terms: str) -> tuple:
+    """Atom indices matching every term of a "sel:" entry (see the module docstring), in topology order."""
+    tests = []
+    for t in terms.split():
+        key, eq, val = t.partition("=")
+        if not eq:
+            if key == "heavy":
+                tests.append(lambda a: a.element is None or a.element.symbol != "H")
+            elif key == "water":
+                tests.append(lambda a: a.residue.name.strip().upper() in WATER_NAMES)
+            elif key == "not_water":
+                tests.append(lambda a: a.residue.name.strip().upper() not in WATER_NAMES)
+            elif key == "protein":
+                prot = {r.index for r in topology.residues() if any(x.name == "CA" for x in r.atoms())}
+                tests.append(lambda a, prot=prot: a.residue.index in prot)
+            else:
+                raise ValueError(f"sel: unknown flag {key!r}")
+            continue
+        vals = val.split(",")
+        if key == "resname":
+            s_ = {v.upper() for v in vals}
+            tests.append(lambda a, s_=s_: a.residue.name.strip().upper() in s_)
+        elif key == "name":
+            s_ = set(vals)
+            tests.append(lambda a, s_=s_: a.name in s_)
+        elif key == "element":
+            s_ = {v.capitalize() for v in vals}
+            tests.append(lambda a, s_=s_: a.element is not None and a.element.symbol in s_)
+        elif key == "resid":
+            s_ = _ranges(val)
+            tests.append(lambda a, s_=s_: a.residue.index in s_)
+        elif key == "index":
+            s_ = _ranges(val)
+            tests.append(lambda a, s_=s_: a.index in s_)
+        else:
+            raise ValueError(f"sel: unknown key {key!r}")
+    out = tuple(a.index for a in topology.atoms() if all(f(a) for f in tests))
+    if not out:
+        raise ValueError(f"sel:{terms!r} selects no atom")
+    return out
+
+
 def resolve_entry(entry, topology):
     if isinstance(entry, bool):
         raise ValueError(f"bad atom entry {entry!r}")
@@ -34,10 +96,20 @@ def resolve_entry(entry, topology):
     if isinstance(entry, str):
         if topology is None:
             raise ValueError(f"atom entry {entry!r} needs a topology")
+        if entry.startswith("sel:"):
+            g = select(topology, entry[4:])
+            return g if len(g) > 1 else g[0]
         res, _, name = entry.partition(":")
         return _atom(topology, int(res), name)
     if isinstance(entry, (list, tuple)):
-        group = tuple(resolve_entry(e, topology) for e in entry)
+        parts = [resolve_entry(e, topology) for e in entry]
+        group = []
+        for e, p in zip(entry, parts):
+            if isinstance(e, str) and e.startswith("sel:") and isinstance(p, tuple):
+                group.extend(p)                         # a selection inside a group list is spliced in
+            else:
+                group.append(p)
+        group = tuple(group)
         if any(isinstance(g, tuple) for g in group) or len(group) == 0:
             raise ValueError(f"groups must be flat and non-empty: {entry!r}")
         if len(set(group)) != len(group):
@@ -47,9 +119,9 @@ def resolve_entry(entry, topology):
 
 
 def resolve_cv(cv: CVSpec, topology=None, n_atoms: int | None = None) -> CVSpec:
-    if cv.kind in DERIVED_KINDS:
+    if cv.kind in DERIVED_KINDS or cv.kind in TERMINAL_KINDS:
         return cv
-    if cv.kind in ("alpharmsd", "antibetarmsd"):
+    if cv.kind in ("alpharmsd", "antibetarmsd", "parabetarmsd"):
         if topology is None:
             raise ValueError(f"CV {cv.name}: {cv.kind} needs a topology")
         from .protein import resolve_ss
@@ -67,10 +139,55 @@ def resolve_cv(cv: CVSpec, topology=None, n_atoms: int | None = None) -> CVSpec:
         if topology is None:
             raise ValueError(f"CV {cv.name}: shortcut {atoms!r} needs a topology")
         atoms = tuple(_atom(topology, int(res) + off, name) for off, name in BACKBONE[kind])
+    elif cv.kind in ("dihcor", "alphabeta"):        # terms of 8 / 4 single atoms (not groups; atoms may repeat)
+        atoms = tuple(tuple(resolve_entry(a, topology) for a in t) for t in atoms)
+        if any(isinstance(a, tuple) for t in atoms for a in t):
+            raise ValueError(f"CV {cv.name}: {cv.kind} terms take single atoms")
+    elif cv.kind == "hbond_count":                  # (((D, H), ...), acceptors): acceptors may be a "sel:" string
+        dh = tuple(tuple(resolve_entry(a, topology) for a in pr) for pr in atoms[0])
+        if any(len(pr) != 2 or any(isinstance(a, tuple) for a in pr) for pr in dh):
+            raise ValueError(f"CV {cv.name}: hbond_count donors are (D, H) pairs of single atoms")
+        acc = resolve_entry(atoms[1], topology) if isinstance(atoms[1], str) else \
+            tuple(resolve_entry(a, topology) for a in atoms[1])
+        acc = acc if isinstance(acc, tuple) else (acc,)
+        if any(isinstance(a, tuple) for a in acc):
+            raise ValueError(f"CV {cv.name}: hbond_count acceptors are single atoms")
+        atoms = (dh, acc)
+    elif cv.kind == "bridge":                       # (A, B, K): groups of single atoms, kept as tuples
+        atoms = tuple((g,) if isinstance(g, int) else g for g in (resolve_entry(e, topology) for e in atoms))
+    elif cv.kind == "cylinder_count":               # (a, b, counted atoms as a tuple of single atoms)
+        cnt = resolve_entry(atoms[2], topology)
+        atoms = (resolve_entry(atoms[0], topology), resolve_entry(atoms[1], topology),
+                 cnt if isinstance(cnt, tuple) else (cnt,))
+    elif cv.kind in ("native_q", "contactmap_dist"):  # pairs of single atoms (atoms may repeat across pairs)
+        atoms = tuple(tuple(resolve_entry(a, topology) for a in pr) for pr in atoms)
+        if any(isinstance(a, tuple) for pr in atoms for a in pr) or any(pr[0] == pr[1] for pr in atoms):
+            raise ValueError(f"CV {cv.name}: {cv.kind} pairs take two distinct single atoms")
+    elif cv.kind == "min_distance":                 # (A, B): disjoint groups of single atoms, kept as tuples (H102)
+        atoms = tuple((g,) if isinstance(g, int) else g for g in (resolve_entry(e, topology) for e in atoms))
+        if any(isinstance(a, tuple) for g in atoms for a in g) or set(atoms[0]) & set(atoms[1]):
+            raise ValueError(f"CV {cv.name}: min_distance groups must be disjoint lists of single atoms")
+    elif cv.kind == "dhenergy":                     # (A,) or (A, B): groups of single atoms, kept as tuples
+        atoms = tuple((g,) if isinstance(g, int) else g for g in (resolve_entry(e, topology) for e in atoms))
+        q = cv.parameters.get("charges")
+        if q is not None and len(q) != sum(len(g) for g in atoms):
+            raise ValueError(f"CV {cv.name}: dhenergy charges need one value per atom of A then B "
+                             f"({sum(len(g) for g in atoms)})")
+    elif cv.kind in FLAT_KINDS:                     # flat atom lists: a "sel:" entry is spliced in (H84)
+        flat = []
+        for e in atoms:
+            r = resolve_entry(e, topology)
+            if isinstance(r, tuple) and isinstance(e, str) and e.startswith("sel:"):
+                flat.extend(r)
+            else:
+                flat.append(r)
+        atoms = tuple(flat)
     else:
         atoms = tuple(resolve_entry(e, topology) for e in atoms)
     if n_atoms is not None:
-        flat = [a for e in atoms for a in (e if isinstance(e, tuple) else (e,))]
+        def _flat(e):                                # nested tuples (dihcor / hbond_count terms) flattened
+            return [a for x in e for a in _flat(x)] if isinstance(e, tuple) else [e]
+        flat = _flat(tuple(atoms))
         bad = [a for a in flat if not 0 <= a < n_atoms]
         if bad:
             raise ValueError(f"CV {cv.name}: atom indices {bad} out of range (System has {n_atoms})")
@@ -93,7 +210,24 @@ def resolve_cv(cv: CVSpec, topology=None, n_atoms: int | None = None) -> CVSpec:
         from .pairs import pair_indices
         if not pair_indices(out):
             raise ValueError(f"CV {cv.name}: no non-self pairs")
+    if cv.kind == "dhenergy" and not dh_pairs(out):
+        raise ValueError(f"CV {cv.name}: no non-self pairs")
     return out
+
+
+def dh_pairs(cv) -> list:
+    """dhenergy pairs (spec/cv.py) as (atom_i, atom_j, index of q_i, index of q_j) in the flat A-then-B charge list."""
+    if len(cv.atoms) == 1:
+        A = cv.atoms[0]
+        return [(A[i], A[j], i, j) for i in range(len(A)) for j in range(i + 1, len(A))]
+    A, B = cv.atoms
+    return [(a, b, i, len(A) + j) for i, a in enumerate(A) for j, b in enumerate(B) if a != b]
+
+
+def dh_constants(cv) -> tuple:
+    """(prefactor kJ/mol nm e^-2, inverse screening length nm^-1), PLUMED DHEnergy's constants."""
+    p = cv.parameters
+    return 138.935458111 / p["epsilon"], math.sqrt(p["ionic_strength"] / (p["epsilon"] * p["temperature"])) * 502.903741125
 
 
 def resolve(cvs, topology=None, n_atoms: int | None = None) -> list:
@@ -101,7 +235,27 @@ def resolve(cvs, topology=None, n_atoms: int | None = None) -> list:
     S6, user decision CG2) an argument may itself be a combine; self references and cycles are refused."""
     out = [resolve_cv(c, topology, n_atoms) for c in cvs]
     combine_order(out)                                  # raises on unknown arguments, self references, cycles
+    check_models(out)
     return out
+
+
+def check_models(cvs) -> None:
+    """model / custom CVs are terminal (spec/cv.py): arguments are CVs of this config that are not terminal; nothing
+    but biases may use a terminal CV."""
+    byname = {c.name: c for c in cvs}
+    for c in cvs:
+        if c.kind in TERMINAL_KINDS:
+            bad = [a for a in c.parameters["args"] if a not in byname]
+            if bad:
+                raise ValueError(f"CV {c.name}: {c.kind} args {bad} are not CVs of this config")
+            nested = [a for a in c.parameters["args"] if byname[a].kind in TERMINAL_KINDS]
+            if nested:
+                raise ValueError(f"CV {c.name}: {c.kind} args {nested} are models / custom CVs (terminal; "
+                                 "a model or custom CV takes other CVs)")
+        elif c.kind in DERIVED_KINDS:
+            used = [a for a in c.parameters["args"] if a in byname and byname[a].kind in TERMINAL_KINDS]
+            if used:
+                raise ValueError(f"CV {c.name}: {c.kind} args {used} are model CVs or custom CVs (terminal)")
 
 
 def combine_order(cvs) -> list:
