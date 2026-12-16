@@ -43,7 +43,7 @@ from ..sidecar.methods.metad import KB_PLUMED, CVOutsideGridError, PlumedGrid
 from ..sidecar.process import SidecarProcess
 from ..spec.bias import STATIC_KINDS, TABLE_KINDS
 from ..spec.config import Config, dump_config
-from ..spec.cv import DERIVED_KINDS
+from ..spec.cv import DERIVED_KINDS, MODEL_KINDS, TERMINAL_KINDS
 from ..transport import protocol as P
 from ..transport.zmq import default_endpoint
 from .sidecar_client import SidecarClient, SidecarError, SidecarStateConflict
@@ -84,6 +84,22 @@ def _wrapper_class(n_params: int, pbc: bool):
     return ns[name]
 
 
+def _fill_dipole_charges(cvs, system) -> list:
+    """dipole / dhenergy CVs without "charges" (spec/cv.py): the System's NonbondedForce charges of their atoms (e)."""
+    import dataclasses
+    need = [c for c in cvs if c.kind in ("dipole", "dhenergy") and c.parameters.get("charges") is None]
+    if not need:
+        return cvs
+    nb = [f for f in system.getForces() if isinstance(f, mm.NonbondedForce)]
+    if len(nb) != 1:
+        raise ValueError(f"dipole / dhenergy CVs {[c.name for c in need]}: no charges given and the System has {len(nb)} "
+                         "NonbondedForce(s) (need exactly one to read charges from)")
+    q = [nb[0].getParticleParameters(i)[0].value_in_unit(u.elementary_charge) for i in range(system.getNumParticles())]
+    flat = lambda c: [a for g in c.atoms for a in g] if c.kind == "dhenergy" else list(c.atoms)   # noqa: E731
+    return [dataclasses.replace(c, parameters=dict(c.parameters, charges=[q[a] for a in flat(c)]))
+            if c in need else c for c in cvs]
+
+
 class PathABias:
     """Builds the path A TorchForce for a set of CVs and the static biases (harmonic / walls) and adds it to `system`.
     Biases of other kinds (metad) are ignored here (path B: PathBMetaD). Without static biases no force is added; the
@@ -95,13 +111,15 @@ class PathABias:
 
     def __init__(self, cvs, biases, system: mm.System, topology=None, *, cuda_graphs: bool = True,
                  force_group: int | None = None, readout_device: str | None = None, add_to_system: bool = True):
-        self.cvs = resolve(cvs, topology, system.getNumParticles())
+        self.cvs = _fill_dipole_charges(resolve(cvs, topology, system.getNumParticles()), system)
         self.biases = [b for b in biases if b.kind in STATIC_KINDS]
         names = {c.name for c in self.cvs}
         for b in self.biases:
             if set(b.cvs) - names:
                 raise ValueError(f"bias {b.name}: unknown CVs {sorted(set(b.cvs) - names)}")
         self.use_pbc = bool(system.usesPeriodicBoundaryConditions())
+        if not self.use_pbc and any(c.kind == "cell" for c in self.cvs):
+            raise ValueError(f"cell CVs {[c.name for c in self.cvs if c.kind == 'cell']} need a periodic System")
         masses = [system.getParticleMass(i).value_in_unit(u.dalton) for i in range(system.getNumParticles())]
         self.masses = masses
         self.initial_parameters = {g: v for b in self.biases for g, v in b.global_parameters().items()}
@@ -195,9 +213,11 @@ class _OneCV(torch.nn.Module):
 def _cv_torchforce(pa: PathABias, byname: dict, cv: str, cuda_graphs: bool) -> TorchForce:
     """A TorchForce whose energy is the value of CV `cv` (a CustomCVForce collective variable, path B)."""
     spec_cv = byname[cv]
-    # a combine needs every CV it depends on, transitively (nested combine, docs/design_cvgraph.md S6); last = itself
-    subset = ([byname[a] for a in combine_closure(cv, byname)] + [spec_cv]) if spec_cv.kind in DERIVED_KINDS \
-        else [spec_cv]
+    # a combine needs every CV it depends on, transitively (nested combine, docs/design_cvgraph.md S6); last = itself.
+    # A model CV likewise (its args and their closures; 2026-12-16, TODOLIST 1215 H76: before, a path B bias on a model
+    # CV failed with a KeyError for its arguments)
+    subset = ([byname[a] for a in combine_closure(cv, byname)] + [spec_cv]) \
+        if spec_cv.kind in DERIVED_KINDS or spec_cv.kind in TERMINAL_KINDS else [spec_cv]
     mod = _OneCV(CVSet(subset, pa.masses, pa.use_pbc), len(subset) - 1)
     f = TorchForce(torch.jit.script(_wrapper_class(0, pa.use_pbc)(mod)))
     f.setUsesPeriodicBoundaryConditions(pa.use_pbc)
@@ -348,6 +368,165 @@ class PathBMetaD:
             raise CVOutsideGridError(f"metad {self.name} at step {step}: {e} (CVs {self.cv_names} = "
                                      f"{[float(s[i]) for i in self.cv_index]}); widen the grid or add walls inside "
                                      f"it, then resume from the last checkpoint") from None
+
+
+class PathBLowRank:
+    """Path B for lowrank_opes (docs/design_lowrank_opes.md §3.3 M3, 2026-12-07; Sidecar method "lowrank_opes"):
+    one TorchForce per CV in a CustomCVForce whose energy is the Sidecar's model,
+
+        V = on * kT (1 - 1/gamma) ln(sum_r pi_r prod_j g_rj(z_{k(r), j}) / Z + eps),
+        z_kj = sum_i Q_k[i, j] (cv_i / scale_i - mu_k[i]),
+
+    with every 1D factor g_rj tabulated (Continuous1DFunction, TABLE_N nodes on the basis range +- 4 widths, argument
+    clamped) from the committed weights, and Q, mu, pi, Z, on as global parameters. The committed target is the
+    Sidecar's dict {mu, Q, pi, w, zed, fitted}; `values` holds it (ndarrays: binary frames / npz, C1 / C2)."""
+
+    method = "lowrank_opes"
+    TABLE_N = 1001
+
+    def __init__(self, pa: PathABias, spec, system: mm.System, *, cuda_graphs: bool = True,
+                 force_group: int | None = None):
+        from ..sidecar.methods.lowrank_opes import lowrank_constants
+        self.spec, self.name, self.cv_names = spec, spec.name, list(spec.cvs)
+        self.cv_index = [pa.cv_names.index(cv) for cv in self.cv_names]
+        byname = {c.name: c for c in pa.cvs}
+        p = spec.parameters
+        c = lowrank_constants(p)
+        d, R, K = len(self.cv_names), int(p["rank"]), int(p["clusters"])
+        self.d, self.R, self.K = d, R, K
+        self.cl = np.repeat(np.arange(K), R // K)
+        self.c = np.linspace(p["basis_lo"], p["basis_hi"], int(p["basis_n"]))
+        self.h = float(p["basis_width"])
+        self.per = [byname[cv].period > 0 for cv in self.cv_names]      # periodic: angle, periodic basis, not rotated
+        self.ni = [i for i in range(d) if not self.per[i]]
+        sub = p.get("subspace")              # subspace mode: the factors are dz projections of the CVs (Q dn x dz)
+        if sub is not None and any(self.per):
+            raise ValueError(f"lowrank_opes {self.name}: subspace needs non-periodic CVs only")
+        self.dz = len(self.ni) if sub is None else int(sub)
+        self.fper = list(self.per) if sub is None else [False] * self.dz   # per factor: angle?
+        self.fcol = ([self.ni.index(j) if not self.per[j] else -1 for j in range(d)] if sub is None
+                     else list(range(self.dz)))                         # per factor: column of Q_k (-1: angle)
+        self.fcv = list(range(d)) if sub is None else [-1] * self.dz      # per angle factor: its CV
+        self.nf = len(self.fper)
+        nb = int(p["basis_n"])
+        self.cp = -np.pi + 2 * np.pi * np.arange(nb) / nb
+        self.hp = 2 * np.pi / nb
+        self.ztp = np.linspace(-np.pi, np.pi, self.TABLE_N)
+        self.zlo, self.zhi = float(p["basis_lo"]) - 4 * self.h, float(p["basis_hi"]) + 4 * self.h
+        self.zt = np.linspace(self.zlo, self.zhi, self.TABLE_N)
+        pre = f"lr{self.name}"
+        self.gp = pre
+        m = 8 * math.ulp(max(abs(self.zlo), abs(self.zhi)))
+        defs = [f"u{i} = cv_{cv} / {float(p['scale'][i])!r}" for i, cv in enumerate(self.cv_names) if not self.per[i]]
+        for k in range(K):
+            for f in range(self.nf):
+                if self.fper[f]:
+                    defs.append(f"z{k}_{f} = cv_{self.cv_names[self.fcv[f]]}")
+                else:
+                    jj = self.fcol[f]
+                    terms = " + ".join(f"{pre}Q{k}_{ii}_{jj}*(u{i} - {pre}mu{k}_{ii})" for ii, i in enumerate(self.ni))
+                    defs.append(f"z{k}_{f} = min(max({terms}, {self.zlo + m!r}), {self.zhi - m!r})")
+        prods = []
+        for r in range(R):
+            k = int(self.cl[r])
+            prods.append(f"{pre}pi{r}*" + "*".join(f"{pre}g{r}_{f}(z{k}_{f})" for f in range(self.nf)))
+        expr = (f"{pre}on * {c['kbt'] * c['pref']!r} * log(psum / {pre}zed + {c['eps']!r}); "
+                f"psum = {' + '.join(prods)}; " + "; ".join(reversed(defs)))
+        self.cvforce = mm.CustomCVForce(expr)
+        self.cv_forces = []
+        for cv in self.cv_names:
+            f = self._cv_force(pa, byname, cv, cuda_graphs)
+            self.cvforce.addCollectiveVariable("cv_" + cv, f)
+            self.cv_forces.append(f)
+        self._extra_cvs()
+        dn = len(self.ni)
+        self.values = {"mu": np.zeros((K, dn)), "Q": np.repeat(np.eye(dn)[None, :, :self.dz], K, axis=0),
+                       "pi": np.full(R, 1.0 / R), "w": np.full((R, self.nf, len(self.c)), 1.0 / len(self.c)),
+                       "zed": 1.0, "fitted": False}
+        for name, v in self._globals(self.values).items():
+            self.cvforce.addGlobalParameter(name, v)
+        self.tables = {}
+        for r, j, vals in self._factor_tables(self.values["w"]):
+            t = (mm.Continuous1DFunction(vals, -np.pi, np.pi, True) if self.fper[j] else
+                 mm.Continuous1DFunction(vals, self.zlo, self.zhi, False))
+            self.cvforce.addTabulatedFunction(f"{pre}g{r}_{j}", t)
+            self.tables[(r, j)] = t
+        if force_group is not None:
+            self.cvforce.setForceGroup(force_group)
+        self.force_index = system.addForce(self.cvforce)
+
+    def _cv_force(self, pa, byname, cv, cuda_graphs):
+        return _cv_torchforce(pa, byname, cv, cuda_graphs)
+
+    def _extra_cvs(self) -> None:
+        pass
+
+    def _globals(self, v) -> dict:
+        pre, out = self.gp, {}
+        mu, Q = np.asarray(v["mu"]), np.asarray(v["Q"])
+        dn = len(self.ni)
+        for k in range(self.K):
+            for i in range(dn):
+                out[f"{pre}mu{k}_{i}"] = float(mu[k, i])
+                for j in range(self.dz):
+                    out[f"{pre}Q{k}_{i}_{j}"] = float(Q[k, i, j])
+        for r, x in enumerate(np.asarray(v["pi"])):
+            out[f"{pre}pi{r}"] = float(x)
+        out[f"{pre}zed"] = float(v["zed"])
+        out[f"{pre}on"] = 1.0 if v["fitted"] else 0.0
+        return out
+
+    def _factor_tables(self, w):
+        x = (self.zt[:, None] - self.c[None, :]) / self.h
+        phi = np.exp(-0.5 * x * x) / (self.h * math.sqrt(2 * math.pi))     # (TABLE_N, NB)
+        phip = 0.0
+        for mimg in (-1, 0, 1):                                           # wrapped basis (the Sidecar's images)
+            x = (self.ztp[:, None] + 2 * np.pi * mimg - self.cp[None, :]) / self.hp
+            phip = phip + np.exp(-0.5 * x * x) / (self.hp * math.sqrt(2 * math.pi))
+        w = np.asarray(w)
+        for r in range(self.R):
+            for j in range(self.nf):
+                if self.fper[j]:
+                    vals = w[r, j] @ phip.T
+                    vals[-1] = vals[0]                                    # periodic table: equal ends
+                else:
+                    vals = w[r, j] @ phi.T
+                yield r, j, [float(y) for y in vals]
+
+    def set_values(self, context: mm.Context, values) -> None:
+        """Commit a new model (only between step() calls)."""
+        for name, v in self._globals(values).items():
+            context.setParameter(name, v)
+        for r, j, vals in self._factor_tables(values["w"]):
+            if self.fper[j]:
+                self.tables[(r, j)].setFunctionParameters(vals, -np.pi, np.pi)
+            else:
+                self.tables[(r, j)].setFunctionParameters(vals, self.zlo, self.zhi)
+        self.cvforce.updateParametersInContext(context)
+        self.values = values
+
+    def cv_values(self, context: mm.Context) -> np.ndarray:
+        return np.array(self.cvforce.getCollectiveVariableValues(context))[:self.d]
+
+    def check_inside(self, s, step: int) -> None:
+        pass   # no grid: the model is defined everywhere
+
+
+class PathBLowRankMolink(PathBLowRank):
+    """PathBLowRank on the MOLINK leg (2026-12-09): each CV is a MOLINKForce whose energy is its value (module 0.8.23
+    linear term, molink_force.cv_value_force) instead of a TorchForce; plus one empty periodic collective variable
+    when the System is periodic (molink_force.periodic_marker). Same expression, tables and globals. `pa` is the
+    PathAMolink of the run."""
+
+    def _cv_force(self, pa, byname, cv, cuda_graphs):
+        from .molink_force import cv_value_force
+        self._use_pbc = pa.use_pbc
+        return cv_value_force(pa, byname, cv, f"{self.gp}v{len(self.cv_forces)}")
+
+    def _extra_cvs(self) -> None:
+        if self._use_pbc:
+            from .molink_force import periodic_marker
+            self.cvforce.addCollectiveVariable(f"{self.gp}pbc", periodic_marker())
 
 
 class PathBMulti:
@@ -745,7 +924,7 @@ from molink.runtime import sidecar_runner as _msr  # noqa: E402
 from molink.runtime.interfaces import MethodSpec  # noqa: E402
 from molink.runtime.segment import _named_diffs, _now, _trajectory_spec  # noqa: E402,F401  (old module-level helpers)
 
-TABLE_METHODS = ("metad", "opes", "opes_explore", "pbmetad", "ves", "opes_expanded", "eabf", "composite")  # need metad=
+TABLE_METHODS = ("metad", "opes", "opes_explore", "pbmetad", "ves", "opes_expanded", "eabf", "composite", "lowrank_opes")  # need metad=
 
 
 def _cv_identity(cv) -> dict:

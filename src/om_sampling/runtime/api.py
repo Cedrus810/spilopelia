@@ -38,6 +38,12 @@ are refused.
 
 Integrator (T2): LangevinMiddle only — the only integrator any validated experiment here uses; temperature,
 friction and timestep come from run:. Other integrators are refused in v1.
+Multiple time stepping (2026-12-15, TODOLIST 1215 H1; 2.0 plan Pillar 1.2): run.mts_slow_every k (int >= 1, absent =
+LangevinMiddle as above, unchanged) switches to OpenMM's MTSLangevinIntegrator (BAOAB-RESPA). Every force this
+package adds (path A TorchForce, path B tables, MOLINKForces) moves to one free force group evaluated once per
+integrator step; every force group of the user's System is evaluated k times per step (inner step timestep_ps / k).
+timestep_ps stays the length of one integrator step, so pace / segment_steps / steps keep their meaning (in outer
+steps). Recorded in run.json (mts_slow_every, mts_slow_group), not in the identity (as timestep and HMR).
 
 Seeds (T4): one run.seed; walker k derives integrator seed seed + k and velocity seed seed + 1000000 + k (this is
 the recorded formula; it replaces the hardcoded 7919 + k / 104729 + k of the pre-api examples). run.minimize
@@ -80,7 +86,7 @@ from ..spec.config import Config, config_from_dict, dump_config, load_config
 RUN_KEYS = ("platform", "precision", "cuda_graphs", "mode", "segment_steps", "checkpoint_every", "steps",
             "temperature_K", "friction_per_ps", "timestep_ps", "seed", "minimize", "trajectory", "force_backend",
             "async_checkpoint", "hydration_neighbor_list", "steinhardt_neighbor_list", "cv_sharing", "molink_async",
-            "walker_gpus")
+            "walker_gpus", "hydrogen_mass_amu", "mts_slow_every")
 NEIGHBOR_KEYS = ("hydration_neighbor_list", "steinhardt_neighbor_list")
 
 
@@ -158,6 +164,38 @@ def _load_ala2(params: dict, config: Config) -> dict:
     d = ala2_data_dir(params.get("data_dir"))
     return _load_amber({"prmtop": os.path.join(d, "alanine-dipeptide.prmtop"),
                         "crd": os.path.join(d, "alanine-dipeptide.crd")}, config)
+
+
+@register_loader("forcefield")
+def _load_forcefield(params: dict, config: Config) -> dict:
+    """{loader: forcefield, pdb: PATH, forcefield: [amber14-all.xml, amber14/tip3p.xml] (OpenMM ForceField files),
+    nonbonded_method?: PME, nonbonded_cutoff_nm?: 0.9, constraints?: HBonds, rigid_water?: true} - a System built by openmm.app.ForceField from a prepared PDB (topology, positions and box
+    from the PDB; no solvation or protonation here; HMR is run.hydrogen_mass_amu as for every loader). 2026-12-16,
+    TODOLIST 1215 H91."""
+    import openmm.app as app
+    import openmm.unit as u
+    known = {"loader", "pdb", "forcefield", "nonbonded_method", "nonbonded_cutoff_nm", "constraints", "rigid_water",
+             "walkers"}
+    if set(params) - known:
+        raise ValueError(f"forcefield loader: unknown keys {sorted(set(params) - known)}")
+    pdb = app.PDBFile(params["pdb"])
+    ff_files = params.get("forcefield") or ["amber14-all.xml", "amber14/tip3p.xml"]
+    ff = app.ForceField(*([ff_files] if isinstance(ff_files, str) else ff_files))
+    methods = {"PME": app.PME, "NoCutoff": app.NoCutoff, "CutoffNonPeriodic": app.CutoffNonPeriodic,
+               "CutoffPeriodic": app.CutoffPeriodic, "LJPME": app.LJPME}
+    constraints = {"HBonds": app.HBonds, "HAngles": app.HAngles, "AllBonds": app.AllBonds, "none": None}
+    method = params.get("nonbonded_method", "PME" if pdb.topology.getPeriodicBoxVectors() is not None else "NoCutoff")
+    cons = params.get("constraints", "HBonds")
+    if method not in methods or cons not in constraints:
+        raise ValueError(f"forcefield loader: nonbonded_method {method!r} not in {sorted(methods)} or constraints "
+                         f"{cons!r} not in {sorted(constraints)}")
+    kw = {"nonbondedMethod": methods[method], "constraints": constraints[cons],
+          "rigidWater": bool(params.get("rigid_water", True))}
+    if method != "NoCutoff":
+        kw["nonbondedCutoff"] = float(params.get("nonbonded_cutoff_nm", 0.9)) * u.nanometer
+    system = ff.createSystem(pdb.topology, **kw)
+    return {"system": system, "topology": pdb.topology, "positions": pdb.positions,
+            "box": pdb.topology.getPeriodicBoxVectors()}
 
 
 @register_loader("openmm_xml")
@@ -370,6 +408,15 @@ class Job:
                 raise ValueError(f"run.walker_gpus must list one GPU index >= 0 per walker ({walkers}), got {wg!r}")
             wg = [int(g) for g in wg]
         run_opts["walker_gpus"] = wg
+        hm = run.get("hydrogen_mass_amu")           # docs/design_hmr.md H3 (2026-12-07): absent = no HMR, unchanged
+        if hm is not None and (isinstance(hm, bool) or not isinstance(hm, (int, float)) or not hm > 0):
+            raise ValueError(f"run.hydrogen_mass_amu must be a number > 0 (amu), got {hm!r}")
+        run_opts["hydrogen_mass_amu"] = None if hm is None else float(hm)
+        mts = run.get("mts_slow_every")             # TODOLIST 1215 H1 (2026-12-15): absent = no MTS, unchanged
+        if mts is not None and (isinstance(mts, bool) or not isinstance(mts, int) or mts < 1):
+            raise ValueError(f"run.mts_slow_every must be an integer >= 1, got {mts!r}")
+        run_opts["mts_slow_every"] = mts
+        run_opts["mts_slow_group"] = None
         _walker_overrides(cfg.extra.get("system"), walkers)   # system.walkers checked before anything starts
         missing = [k for k in ("segment_steps", "temperature_K", "friction_per_ps", "timestep_ps")
                    if run_opts[k] is None]
@@ -400,6 +447,13 @@ class Job:
         if system is None:
             raise ValueError("no System: pass system= to from_config, or declare system: {loader: ...} / "
                              "system_loader: \"module:function\" in the config (T3)")
+        run_opts["hmr"] = None
+        if run_opts["hydrogen_mass_amu"] is not None:   # docs/design_hmr.md H1-H3: on a copy, never the caller's System
+            import openmm as mm
+            from .hmr import repartition_hydrogen_mass
+            system = mm.XmlSerializer.clone(system)
+            run_opts["hmr"] = repartition_hydrogen_mass(
+                system, topology if topology is not None else bundle.get("topology"), run_opts["hydrogen_mass_amu"])
         return cls(cfg, config_path, system, topology if topology is not None else bundle.get("topology"),
                    positions if positions is not None else bundle.get("positions"),
                    box if box is not None else bundle.get("box"), outdir, run_opts, walkers,
@@ -429,6 +483,7 @@ class Job:
     def _check_bias_kinds(cfg: Config) -> None:
         table = [b for b in cfg.biases if b.kind in TABLE_KINDS]
         ext = [b for b in cfg.biases if b.kind in EABF_KINDS]
+        table = table + [b for b in cfg.biases if b.kind == "lowrank_opes"]   # docs/design_lowrank_opes.md
         sidecar = dict(cfg.extra.get("sidecar", {}) or {})
         if sidecar.get("method") == "composite":   # several adaptive biases (docs/design_multibias.md §2)
             from ..sidecar.methods.composite import component_biases
@@ -441,7 +496,7 @@ class Job:
         if (table or ext) and not sidecar:
             kind = (table or ext)[0].kind
             method = {"metad": "metad", "opes_metad": "opes", "opes_explore": "opes_explore", "pbmetad": "pbmetad", "ves": "ves",
-                      "opes_expanded": "opes_expanded", "eabf": "eabf"}[kind]
+                      "opes_expanded": "opes_expanded", "eabf": "eabf", "lowrank_opes": "lowrank_opes"}[kind]
             raise ValueError(f"bias {(table or ext)[0].name} ({kind}) needs a sidecar: block with method: {method} "
                              "(the table/extended state lives in the Sidecar process)")
         if not cfg.biases and sidecar:
@@ -455,6 +510,7 @@ class Job:
         self._check_bias_kinds(self.config)
         ro = self.run_opts
         graphs = bool(ro["cuda_graphs"])
+        n_user_forces = self.system.getNumForces()           # MTS: forces past this index are ours (slow group)
         if ro["force_backend"] == "molink":
             from .molink_force import PathAMolink
             nl = {k: ro[k] for k in NEIGHBOR_KEYS}           # not part of the run identity (N1 = (a)): same numbers
@@ -466,6 +522,7 @@ class Job:
         self._cvgraph_record(pa)
         table = [b for b in self.config.biases if b.kind in TABLE_KINDS]
         ext = [b for b in self.config.biases if b.kind in EABF_KINDS]
+        lowrank = [b for b in self.config.biases if b.kind == "lowrank_opes"]
         metad = None
         if dict(self.config.extra.get("sidecar", {}) or {}).get("method") == "composite":
             from .openmm_torchforce import PathBMulti
@@ -474,6 +531,13 @@ class Job:
                 metad = PathBMulti([PathBMolink(pa, b, self.system, **nl) for b in table])
             else:
                 metad = PathBMulti([PathBMetaD(pa, b, self.system, cuda_graphs=graphs) for b in table])
+        elif lowrank:                                         # docs/design_lowrank_opes.md M3
+            if ro["force_backend"] == "molink":                # module 0.8.23 lr_*: the density in the kernel
+                from .molink_force import PathBLowRankNative
+                metad = PathBLowRankNative(pa, lowrank[0], self.system, **nl)
+            else:
+                from .openmm_torchforce import PathBLowRank
+                metad = PathBLowRank(pa, lowrank[0], self.system, cuda_graphs=graphs)
         elif table or ext:
             spec = (table or ext)[0]
             if ro["force_backend"] == "molink":
@@ -486,9 +550,12 @@ class Job:
                     (PathBMetaD if table else PathBEABF)(pa, spec, self.system, cuda_graphs=graphs)
         if ro["molink_async"]:
             _set_molink_async(pa, metad)
-        integ = mm.LangevinMiddleIntegrator(ro["temperature_K"] * u.kelvin,
-                                            ro["friction_per_ps"] / u.picosecond,
-                                            ro["timestep_ps"] * u.picoseconds)
+        if ro["mts_slow_every"] is None:
+            integ = mm.LangevinMiddleIntegrator(ro["temperature_K"] * u.kelvin,
+                                                ro["friction_per_ps"] / u.picosecond,
+                                                ro["timestep_ps"] * u.picoseconds)
+        else:
+            integ = self._mts_integrator(n_user_forces)
         integ.setRandomNumberSeed(ro["seed"] + self.walker_id)  # T4: documented formula, see the module docstring
         plat = mm.Platform.getPlatformByName(ro["platform"])
         props = {"Precision": ro["precision"]} if plat.getName() in ("CUDA", "OpenCL") else {}
@@ -524,6 +591,28 @@ class Job:
         return ctx, pa, metad, runner
 
     # ---- provenance (T9)
+    def _mts_integrator(self, n_user_forces: int):
+        """MTSLangevinIntegrator (module docstring, Multiple time stepping): our forces -> one free group, once per
+        step; the user's groups k times per step."""
+        import openmm as mm
+        import openmm.unit as u
+        ro = self.run_opts
+        forces = self.system.getForces()
+        user = sorted({f.getForceGroup() for f in forces[:n_user_forces]})
+        ours = forces[n_user_forces:]
+        if not ours:
+            raise ValueError("run.mts_slow_every: this run adds no CV / bias force, so there is nothing to slow down")
+        free = [g for g in range(31, -1, -1) if g not in user]
+        if not free:
+            raise ValueError("run.mts_slow_every: the System uses all 32 force groups; no group left for the bias")
+        slow = free[0]
+        for f in ours:
+            f.setForceGroup(slow)
+        ro["mts_slow_group"] = slow
+        k = int(ro["mts_slow_every"])
+        return mm.MTSLangevinIntegrator(ro["temperature_K"] * u.kelvin, ro["friction_per_ps"] / u.picosecond,
+                                        ro["timestep_ps"] * u.picoseconds, [(slow, 1)] + [(g, k) for g in user])
+
     def _seeds_record(self) -> dict:
         s = self.run_opts["seed"]
 
@@ -584,6 +673,10 @@ class Job:
                        "cv_sharing": self.run_opts["cv_sharing"],
                        "molink_async": self.run_opts["molink_async"],
                        "walker_gpus": self.run_opts["walker_gpus"],
+                       "hydrogen_mass_amu": self.run_opts["hydrogen_mass_amu"],   # docs/design_hmr.md H5
+                       "hmr": self.run_opts["hmr"],
+                       "mts_slow_every": self.run_opts["mts_slow_every"],          # TODOLIST 1215 H1
+                       "mts_slow_group": self.run_opts["mts_slow_group"],
                        # 0.8.21 (docs/design_gpu_spline.md D3): where 2D non-periodic MOLINK tables are fitted; bitwise
                        # the same coefficients either way, so recorded here, not in the identity
                        "table_fit": os.environ.get("OM_ES_TABLE_FIT", "device"),
