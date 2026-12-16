@@ -66,11 +66,23 @@ def plumed_input(cvs, biases, params: dict | None = None, use_pbc: bool = True, 
 
     # PLUMED argument name per CV: POSITION is one action with components <label>.x/.y/.z
     arg = {c.name: f"{c.name}.{c.parameters['component']}" if c.kind == "position" else c.name for c in cvs}
+    for c in cvs:               # DISTANCES MIN / ALT_MIN / MAX: the value is the component <label>.min|altmin|max (H126)
+        if c.kind == "min_distance":
+            arg[c.name] = f"{c.name}.{c.parameters['type'].replace('_', '')}"
     # PLUMED needs an action's arguments defined before it: non-combine CVs in declaration order, then the combines in
     # topological order (nested combine, docs/design_cvgraph.md S6); without nesting the action lines keep their order
     # relative to each other except that combines move after the CVs they combine
     from ..cv.selection import combine_order
-    for cv in [c for c in cvs if c.kind not in DERIVED_KINDS] + combine_order(cvs):
+    terminal = [c for c in cvs if c.kind in ("model", "custom")]   # after everything they read (H132)
+    for cv in [c for c in cvs if c.kind not in DERIVED_KINDS and c not in terminal] + combine_order(cvs) + terminal:
+        if cv.kind == "model":
+            raise NotImplementedError(f"CV {cv.name}: a TorchScript model CV has no PLUMED translation")
+        if cv.kind == "custom":                     # H132: PLUMED CUSTOM, the expression rewritten in Lepton syntax
+            from ..spec.expression import to_lepton
+            p = cv.parameters
+            lines.append(f"{cv.name}: CUSTOM ARG={','.join(arg.get(a, a) for a in p['args'])} VAR={','.join(p['var'])} "
+                         f"FUNC={to_lepton(p['func'], p['var'])} PERIODIC=NO")
+            continue
         if cv.kind in ("coordination", "contacts"):
             # contract §1.1: switch 1 / (1 + (r/r0)^nn) = PLUMED RATIONAL with MM = 2 NN (D_0 = 0), exactly; the
             # optional quintic r^2 taper (cutoff) has no PLUMED form (D_MAX stretches differently) -> refused
@@ -110,6 +122,110 @@ def plumed_input(cvs, biases, params: dict | None = None, use_pbc: bool = True, 
                       f"{cv.name}: CUSTOM ARG={cv.name}_u FUNC={'x' if p['squared'] else 'sqrt(x'}/{n}"
                       f"{'' if p['squared'] else ')'} PERIODIC=NO"]
             continue
+        # TODOLIST 1215 H123: kinds whose spec names a PLUMED action; components through an inner label and an
+        # identity CUSTOM (PERIODIC=-pi,pi for the periodic puckering components)
+        if cv.kind in ("dihcor", "puckering", "gyration_shape", "displacement", "axis_projection", "vector_angle",
+                       "cell"):
+            p = cv.parameters
+            pbc = use_pbc and cv.pbc
+            nop = "" if pbc else " NOPBC"
+            inner, comp, per = None, None, "NO"
+            if cv.kind == "dihcor":
+                parts = " ".join(f"ATOMS{k + 1}={','.join(str(a + 1) for a in t)}" for k, t in enumerate(cv.atoms))
+                lines.append(f"{cv.name}: DIHCOR {parts}{nop}")
+                continue
+            if cv.kind == "vector_angle":       # ours: angle(b - a, d - c); PLUMED 4-atom ANGLE: angle(p0 - p1, p3 - p2)
+                pts = [ref(e, p.get("center", "mass"), pbc) for e in cv.atoms]
+                lines.append(f"{cv.name}: ANGLE ATOMS={pts[1]},{pts[0]},{pts[2]},{pts[3]}{nop}")
+                continue
+            if cv.kind == "gyration_shape":     # PLUMED's code spells GYRATION_k as RGYR_k (colvar/Gyration.cpp)
+                typ = p["type"].upper().replace("GYRATION_", "RGYR_")
+                line = f"{cv.name}: GYRATION ATOMS={','.join(str(a + 1) for a in cv.atoms)} TYPE={typ}"
+                if p.get("center", "geometric") == "mass":
+                    line += " MASS_WEIGHTED"
+                lines.append(line + nop)
+                continue
+            if cv.kind == "puckering":
+                inner = f"{cv.name}_pk: PUCKERING ATOMS={','.join(str(a + 1) for a in cv.atoms)}{nop}"
+                comp = p["component"]
+                per = "-pi,pi" if comp in ("phs", "phi") else "NO"
+            elif cv.kind == "displacement":
+                pts = [ref(e, p.get("center", "mass"), pbc) for e in cv.atoms]
+                inner = f"{cv.name}_pk: DISTANCE ATOMS={','.join(pts)} COMPONENTS{nop}"
+                comp = p["component"]
+            elif cv.kind == "axis_projection":
+                pts = [ref(e, p.get("center", "mass"), pbc) for e in cv.atoms]
+                inner = f"{cv.name}_pk: PROJECTION_ON_AXIS AXIS_ATOMS={pts[0]},{pts[1]} ATOM={pts[2]}{nop}"
+                comp = p["component"]
+            else:                                                   # cell
+                comp = p.get("component", "volume")
+                if comp == "volume":
+                    lines.append(f"{cv.name}: VOLUME")
+                    continue
+                inner = f"{cv.name}_pk: CELL"
+            lines += [inner, f"{cv.name}: CUSTOM ARG={cv.name}_pk.{comp} FUNC=x PERIODIC={per}"]
+            continue
+        # TODOLIST 1215 H124: charge / contact kinds (charges reach PLUMED through run_driver(charges=) -> masses.mc)
+        if cv.kind in ("dhenergy", "dipole", "contactmap_dist", "bridge", "point_distance", "native_q"):
+            p = cv.parameters
+            pbc = use_pbc and cv.pbc
+            nop = "" if pbc else " NOPBC"
+            ids = lambda g: ",".join(str(a + 1) for a in g)
+            if cv.kind == "dhenergy":
+                grp = f"GROUPA={ids(cv.atoms[0])}" + (f" GROUPB={ids(cv.atoms[1])}" if len(cv.atoms) == 2 else "")
+                lines.append(f"{cv.name}: DHENERGY {grp} I={p['ionic_strength']!r} TEMP={p['temperature']!r} "
+                             f"EPSILON={p['epsilon']!r}{nop}")
+            elif cv.kind == "dipole":
+                comp = p.get("component", "norm")
+                if comp == "norm":
+                    lines.append(f"{cv.name}: DIPOLE GROUP={ids(cv.atoms)}{nop}")
+                else:
+                    lines += [f"{cv.name}_pk: DIPOLE GROUP={ids(cv.atoms)} COMPONENTS{nop}",
+                              f"{cv.name}: CUSTOM ARG={cv.name}_pk.{comp} FUNC=x PERIODIC=NO"]
+            elif cv.kind == "contactmap_dist":  # PLUMED CMDIST = sum (W (s - ref))^2: W = sqrt(our w)
+                if any(w < 0 for w in p["weights"]):
+                    raise NotImplementedError(f"CV {cv.name}: a negative contactmap_dist weight has no PLUMED CMDIST "
+                                              "form (PLUMED squares the weighted difference)")
+                sw = f"RATIONAL R_0={p['r0']!r} NN={int(p['nn'])} MM={2 * int(p['nn'])}"
+                parts = " ".join(f"ATOMS{k + 1}={a + 1},{b + 1} SWITCH{k + 1}={{{sw}}} REFERENCE{k + 1}={r!r} "
+                                 f"WEIGHT{k + 1}={float(np.sqrt(w))!r}"
+                                 for k, ((a, b), r, w) in enumerate(zip(cv.atoms, p["reference"], p["weights"])))
+                lines.append(f"{cv.name}: CONTACTMAP {parts} CMDIST{nop}")
+            elif cv.kind == "native_q":         # H125: CONTACTMAP SUM, Q switch per pair (R_0 unused by Q, required)
+                w = 1.0 / len(cv.atoms)
+                parts = " ".join(f"ATOMS{k + 1}={a + 1},{b + 1} SWITCH{k + 1}={{Q R_0=0.01 BETA={p['beta']!r} "
+                                 f"LAMBDA={p['lambda']!r} REF={r!r}}} WEIGHT{k + 1}={w!r}"
+                                 for k, ((a, b), r) in enumerate(zip(cv.atoms, p["reference"])))
+                lines.append(f"{cv.name}: CONTACTMAP {parts} SUM{nop}")
+            elif cv.kind == "bridge":
+                sa = f"RATIONAL R_0={p['r0_a']!r} NN={int(p['nn'])} MM={2 * int(p['nn'])}"
+                sb = f"RATIONAL R_0={p['r0_b']!r} NN={int(p['nn'])} MM={2 * int(p['nn'])}"
+                lines.append(f"{cv.name}: BRIDGE BRIDGING_ATOMS={ids(cv.atoms[2])} GROUPA={ids(cv.atoms[0])} "
+                             f"GROUPB={ids(cv.atoms[1])} SWITCHA={{{sa}}} SWITCHB={{{sb}}}{nop}")
+            else:                                                   # point_distance
+                pt = ref(cv.atoms[0], p.get("center", "mass"), pbc)
+                comp = p.get("component", "norm")
+                lines.append(f"{cv.name}_fx: FIXEDATOM AT={','.join(repr(float(v)) for v in p['point'])}")
+                if comp == "norm":
+                    lines.append(f"{cv.name}: DISTANCE ATOMS={cv.name}_fx,{pt}{nop}")
+                else:
+                    lines += [f"{cv.name}_pk: DISTANCE ATOMS={cv.name}_fx,{pt} COMPONENTS{nop}",
+                              f"{cv.name}: CUSTOM ARG={cv.name}_pk.{comp} FUNC=x PERIODIC=NO"]
+            continue
+        if cv.kind == "alphabeta":      # TODOLIST 1215 H112: PLUMED ALPHABETA (its TORSION takes NOPBC)
+            p = cv.parameters
+            parts = " ".join(f"ATOMS{k + 1}={','.join(str(a + 1) for a in t)} REFERENCE{k + 1}={r!r} "
+                             f"COEFFICIENT{k + 1}={c!r}"
+                             for k, (t, r, c) in enumerate(zip(cv.atoms, p["reference"], p["coefficient"])))
+            lines.append(f"{cv.name}: ALPHABETA {parts}{'' if (use_pbc and cv.pbc) else ' NOPBC'}")
+            continue
+        if cv.kind == "min_distance":   # TODOLIST 1215 H102: DISTANCES GROUPA / GROUPB with MIN / ALT_MIN / MAX
+            p = cv.parameters
+            red = {"min": "MIN", "alt_min": "ALT_MIN", "max": "MAX"}[p["type"]]
+            lines.append(f"{cv.name}: DISTANCES GROUPA={','.join(str(a + 1) for a in cv.atoms[0])} "
+                         f"GROUPB={','.join(str(b + 1) for b in cv.atoms[1])} {red}={{BETA={p['beta']!r}}}"
+                         f"{'' if (use_pbc and cv.pbc) else ' NOPBC'}")             # read as <label>.<red> (arg)
+            continue
         if cv.kind == "gyrate":
             line = f"{cv.name}: GYRATION_FAST ATOMS={','.join(str(a + 1) for a in cv.atoms)}"
             if cv.parameters.get("center", "geometric") == "mass":
@@ -121,7 +237,7 @@ def plumed_input(cvs, biases, params: dict | None = None, use_pbc: bool = True, 
             atom = ref(cv.atoms[0], cv.parameters.get("center", "mass"), pbc)
             lines.append(f"{cv.name}: POSITION ATOM={atom}{'' if pbc else ' NOPBC'}")
             continue
-        if cv.kind in ("alpharmsd", "antibetarmsd"):
+        if cv.kind in ("alpharmsd", "antibetarmsd", "parabetarmsd"):
             if topology is None:
                 raise ValueError(f"CV {cv.name}: {cv.kind} needs a topology (run_driver(..., topology=...))")
             if files is None:
@@ -132,10 +248,10 @@ def plumed_input(cvs, biases, params: dict | None = None, use_pbc: bool = True, 
             p = cv.parameters
             residues = cv.parameters["residues"]
             residues = "all" if residues == "all" else ",".join(str(r + 1) for r in residues)
-            act = "ALPHARMSD" if cv.kind == "alpharmsd" else "ANTIBETARMSD"
+            act = cv.kind.upper()
             line = (f"{cv.name}: {act} RESIDUES={residues} TYPE={p['type'].upper()} R_0={p['r_0']!r} "
                     f"D_0={p['d_0']!r} NN={p['nn']!r} MM={p['mm']!r}")
-            if cv.kind == "antibetarmsd":
+            if cv.kind in ("antibetarmsd", "parabetarmsd"):
                 line += f" STYLE={p['style'].upper()}"
                 if p.get("strands_cutoff", 0.0) > 0:
                     line += f" STRANDS_CUTOFF={p['strands_cutoff']!r}"
@@ -191,14 +307,21 @@ def plumed_input(cvs, biases, params: dict | None = None, use_pbc: bool = True, 
         act = {"distance": "DISTANCE", "angle": "ANGLE", "torsion": "TORSION"}[cv.kind]
         lines.append(f"{cv.name}: {act} ATOMS={','.join(pts)}{'' if pbc else ' NOPBC'}")
     biases = [b for b in biases if b.kind in STATIC_KINDS]  # metad: see metad_replay
+    if any(b.kind in ("funnel", "abmd", "external", "flat_bottom") for b in biases):
+        raise ValueError("plumed_driver: funnel / abmd / external / flat_bottom biases have no PLUMED translation here (PLUMED's FUNNEL module is grid "
+                         "based); compare its CVs without it")
     for b in biases:
         p = b.parameters
         k = [params.get(b.global_name("kappa", cv), p["kappa"][i]) for i, cv in enumerate(b.cvs)]
         at = [params.get(b.global_name("at", cv), p["at"][i]) for i, cv in enumerate(b.cvs)]
         fmt = lambda xs: ",".join(repr(float(x)) for x in xs)
-        line = {"harmonic": "RESTRAINT", "upper_wall": "UPPER_WALLS", "lower_wall": "LOWER_WALLS"}[b.kind]
-        line = f"{b.name}: {line} ARG={','.join(arg[c] for c in b.cvs)} AT={fmt(at)} KAPPA={fmt(k)}"
-        if b.kind != "harmonic":
+        line = {"harmonic": "RESTRAINT", "upper_wall": "UPPER_WALLS", "lower_wall": "LOWER_WALLS",
+                "linear": "RESTRAINT"}[b.kind]
+        if b.kind == "linear":                                  # RESTRAINT KAPPA=0 SLOPE=kappa
+            line = f"{b.name}: RESTRAINT ARG={','.join(arg[c] for c in b.cvs)} AT={fmt(at)} KAPPA={fmt([0.0] * len(k))} SLOPE={fmt(k)}"
+        else:
+            line = f"{b.name}: {line} ARG={','.join(arg[c] for c in b.cvs)} AT={fmt(at)} KAPPA={fmt(k)}"
+        if b.kind not in ("harmonic", "linear"):
             line += f" EXP={fmt(p['exp'])} EPS={fmt(p['eps'])} OFFSET={fmt(p['offset'])}"
         lines.append(line)
     args = [arg[c.name] for c in cvs] + [f"{b.name}.bias" for b in biases]
@@ -234,7 +357,7 @@ def read_xyz(path: str) -> np.ndarray:
 
 def run_driver(workdir: str, frames: np.ndarray, box: np.ndarray | None, masses, cvs, biases,
                params: dict | None = None, use_pbc: bool = True, plumed_root: str = PLUMED_ROOT,
-               topology=None) -> dict:
+               topology=None, charges=None) -> dict:
     """Returns {"frames": re-read frames, "cv": (nf, n_cv), "bias": (nf,) total bias, "forces": (nf, N, 3)}.
     topology: the OpenMM Topology (needed by alpharmsd / antibetarmsd, for the MOLINFO structure file)."""
     os.makedirs(workdir, exist_ok=True)
@@ -242,7 +365,7 @@ def run_driver(workdir: str, frames: np.ndarray, box: np.ndarray | None, masses,
     with open(os.path.join(workdir, "masses.mc"), "w") as fh:
         fh.write("#! FIELDS index mass charge\n")
         for i, m in enumerate(masses):
-            fh.write(f"{i} {float(m):.10f} 0.0\n")
+            fh.write(f"{i} {float(m):.10f} {0.0 if charges is None else float(charges[i])!r}\n")   # charges: H124
     files = {}
     text = plumed_input(cvs, biases, params, use_pbc, files, topology)
     for name, content in files.items():
@@ -302,7 +425,8 @@ def metad_replay(workdir: str, steps, times, cv, cv_names, periods, bias, stride
             fh.write(f"{t:.17g} " + " ".join(f"{v:.17g}" for v in row) + "\n")
     fmt = lambda xs: ",".join(repr(float(x)) for x in xs)
     lines = [f"{n}: READ FILE=cv.dat VALUES={n} IGNORE_TIME IGNORE_FORCES" for n in cv_names]
-    line = (f"{bias.name}: METAD ARG={','.join(cv_names)} SIGMA={fmt(p['sigma'])} HEIGHT={p['height']!r} "
+    hgt = f"TAU={p['tau']!r}" if "tau" in p else f"HEIGHT={p['height']!r}"     # TODOLIST 1215 H114
+    line = (f"{bias.name}: METAD ARG={','.join(cv_names)} SIGMA={fmt(p['sigma'])} {hgt} "
             f"PACE={p['pace']} GRID_MIN={','.join(_plumed_bound(x) for x in p['grid_min'])} "
             f"GRID_MAX={','.join(_plumed_bound(x) for x in p['grid_max'])} "
             f"GRID_BIN={','.join(str(b) for b in p['grid_bin'])} FILE=HILLS FMT=%25.17g")
@@ -312,8 +436,21 @@ def metad_replay(workdir: str, steps, times, cv, cv_names, periods, bias, stride
         line += f" BIASFACTOR={p['biasfactor']!r} TEMP={p['temperature']!r}"
     elif "temperature" in p:
         line += f" TEMP={p['temperature']!r}"
+    extra_comps = []                                          # printed after bias, in this order (H109 / H115)
+    if p.get("calc_rct"):
+        line += f" CALC_RCT RCT_USTRIDE={int(p.get('rct_ustride', 1))}"
+        extra_comps.append("rct")
+    if p.get("dampfactor") is not None:
+        line += f" DAMPFACTOR={p['dampfactor']!r}"           # TEMP is already on the line (spec: needs temperature)
+    if p.get("calc_max_bias"):
+        line += " CALC_MAX_BIAS"
+        extra_comps.append("maxbias")
+    if p.get("acceleration"):                                 # TODOLIST 1215 H116
+        line += " ACCELERATION"
+        extra_comps.append("acc")
     lines.append(line)
-    lines.append(f"PRINT ARG={','.join(cv_names)},{bias.name}.bias FILE=COLVAR FMT=%25.17g")
+    rct = "".join(f",{bias.name}.{c}" for c in extra_comps)
+    lines.append(f"PRINT ARG={','.join(cv_names)},{bias.name}.bias{rct} FILE=COLVAR FMT=%25.17g")
     lines.append(f"DUMPDERIVATIVES ARG={bias.name}.bias FILE=DERIV FMT=%25.17g")
     with open(os.path.join(workdir, "plumed.dat"), "w") as fh:
         fh.write("\n".join(lines) + "\n")
@@ -332,10 +469,59 @@ def metad_replay(workdir: str, steps, times, cv, cv_names, periods, bias, stride
     hills = np.atleast_2d(np.loadtxt(os.path.join(workdir, "HILLS"), comments="#"))
     if "biasfactor" in p and p["biasfactor"] > 1.0:
         g = p["biasfactor"]
-        hills[:, 1 + 2 * len(cv_names)] *= (g - 1.0) / g
+        hills[:, 1 + 2 * len(cv_names)] *= (g - 1.0) / g     # (PLUMED writes WT heights x gamma/(gamma-1); with
+                                                              # DAMPFACTOR alone it writes them as they are)
     col = np.atleast_2d(np.loadtxt(os.path.join(workdir, "COLVAR"), comments="#"))
     der = np.atleast_2d(np.loadtxt(os.path.join(workdir, "DERIV"), comments="#"))[:, 2].reshape(len(col), len(cv_names))
-    return {"hills": hills[:, :2 + 2 * len(cv_names)], "bias": col[:, -1], "dbias": der, "colvar": col}
+    bias_col = col[:, 1 + len(cv_names)]                     # rct / maxbias (if printed) come after it
+    return {"hills": hills[:, :2 + 2 * len(cv_names)], "bias": bias_col, "dbias": der, "colvar": col,
+            **{c: col[:, 2 + len(cv_names) + k] for k, c in enumerate(extra_comps)}}
+
+
+def maxent_replay(workdir: str, steps, times, cv, cv_names, periods, at, kappa, tau, stride: int, timestep_ps: float,
+                  temperature: float, type_: str = "EQUAL", error_type=None, sigma=None, alpha=None, tstart=None,
+                  tend=None, plumed_root: str = PLUMED_ROOT) -> dict:
+    """Feed a CV time series to PLUMED MAXENT (TODOLIST 1215 H113) with `plumed driver --noatoms`, PACE = stride.
+    Returns {"coupling": (n, d) the multipliers printed after each step's update, "work": (n,) MAXENT .work}."""
+    os.makedirs(workdir, exist_ok=True)
+    steps = list(steps)
+    if steps != [k * stride for k in range(len(steps))]:
+        raise ValueError(f"samples must be at 0, {stride}, 2*{stride}, ...; got {steps[:4]}...")
+    with open(os.path.join(workdir, "cv.dat"), "w") as fh:
+        fh.write("#! FIELDS time " + " ".join(cv_names) + "\n")
+        for n, per in zip(cv_names, periods):
+            if per > 0:
+                fh.write(f"#! SET min_{n} -pi\n#! SET max_{n} pi\n")
+        for t, row in zip(times, cv):
+            fh.write(f"{t:.17g} " + " ".join(f"{v:.17g}" for v in row) + "\n")
+    fmt = lambda xs: ",".join(repr(float(x)) for x in xs)
+    lines = [f"{n}: READ FILE=cv.dat VALUES={n} IGNORE_TIME IGNORE_FORCES" for n in cv_names]
+    line = (f"me: MAXENT ARG={','.join(cv_names)} AT={fmt(at)} KAPPA={fmt(kappa)} TAU={fmt(tau)} TYPE={type_} "
+            f"PACE={stride} TEMP={temperature!r} FILE=LAGMULT")
+    if error_type is not None:
+        line += f" ERROR_TYPE={error_type} SIGMA={sigma!r}" + (f" ALPHA={alpha!r}" if alpha is not None else "")
+    if tstart is not None:
+        line += f" TSTART={tstart!r} TEND={tend!r}"
+    lines.append(line)
+    comps = ",".join([f"me.{n}_coupling" for n in cv_names] + ["me.work"])
+    lines.append(f"PRINT ARG={comps} FILE=COLVAR FMT=%25.17g")
+    with open(os.path.join(workdir, "plumed.dat"), "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    for f in ("COLVAR", "LAGMULT"):
+        if os.path.exists(os.path.join(workdir, f)):
+            os.remove(os.path.join(workdir, f))
+    env = dict(os.environ, LD_LIBRARY_PATH=os.path.join(plumed_root, "lib")
+        + (os.pathsep + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else ""))
+    cmd = [os.path.join(plumed_root, "bin", "plumed"), "driver", "--noatoms", "--plumed", "plumed.dat",
+           "--trajectory-stride", str(stride), "--timestep", repr(float(timestep_ps))]
+    r = subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, text=True)
+    with open(os.path.join(workdir, "driver.log"), "w") as fh:
+        fh.write(r.stdout + r.stderr)
+    if r.returncode != 0:
+        raise RuntimeError(f"plumed driver rc={r.returncode}, see {workdir}/driver.log")
+    col = np.atleast_2d(np.loadtxt(os.path.join(workdir, "COLVAR"), comments="#"))
+    d = len(cv_names)
+    return {"coupling": col[:, 1:1 + d], "work": col[:, 1 + d]}
 
 
 def pbmetad_replay(workdir: str, steps, times, cv, cv_names, periods, bias, stride: int, timestep_ps: float,
@@ -416,6 +602,51 @@ def _ves_blocks(path: str, ncols_tail: int) -> list:
     return out
 
 
+def _ves_lines(bias, cv_names, prefix: str = "", outputs: str | None = None) -> list:
+    """BF_* / TD_WELLTEMPERED / VES_LINEAR_EXPANSION / OPT_AVERAGED_SGD lines of a ves bias (labels prefix + bf<k>,
+    td, opt). outputs = a FMT: also write the gradient / hessian / target-distribution averages files (ves_replay)."""
+    p = bias.parameters
+    lines, bfs = [], []
+    for k in range(len(cv_names)):
+        kind = {"legendre": "BF_LEGENDRE", "fourier": "BF_FOURIER"}[p["basis"][k]]
+        lines.append(f"{prefix}bf{k}: {kind} ORDER={p['order'][k]} MINIMUM={_plumed_bound(p['basis_min'][k])} "
+                     f"MAXIMUM={_plumed_bound(p['basis_max'][k])}")
+        bfs.append(f"{prefix}bf{k}")
+    td = ""
+    if p["target"] == "welltempered":
+        lines.append(f"{prefix}td: TD_WELLTEMPERED BIASFACTOR={p['biasfactor']!r}")
+        td = f" TARGET_DISTRIBUTION={prefix}td"
+    lines.append(f"{bias.name}: VES_LINEAR_EXPANSION ARG={','.join(cv_names)} BASIS_FUNCTIONS={','.join(bfs)} "
+                 f"TEMP={p['temperature']!r} GRID_BINS={','.join(str(b) for b in p['grid_bin'])}" + td)
+    opt = f"{prefix}opt: OPT_AVERAGED_SGD BIAS={bias.name} STRIDE={p['pace']} STEPSIZE={p['stepsize']!r} "
+    if outputs:
+        f = outputs
+        opt += (f"COEFFS_FILE=coeffs.data COEFFS_OUTPUT=1 COEFFS_FMT={f} GRADIENT_FILE=gradient.data GRADIENT_OUTPUT=1 "
+                f"GRADIENT_FMT={f} HESSIAN_FILE=hessian.data HESSIAN_OUTPUT=1 HESSIAN_FMT={f} "
+                f"TARGETDIST_AVERAGES_FILE=tdaver.data TARGETDIST_AVERAGES_OUTPUT=1 TARGETDIST_AVERAGES_FMT={f}")
+    else:
+        opt += "COEFFS_FILE=coeffs.data"
+    if p["target"] == "welltempered":
+        opt += f" TARGETDIST_STRIDE={p['targetdist_stride']}"
+    lines.append(opt)
+    return lines
+
+
+def _opes_expanded_lines(bias, cv_names, tail: str, prefix: str = "") -> list:
+    """ECV_UMBRELLAS_LINE (label prefix + ecv) and OPES_EXPANDED lines of an opes_expanded bias; tail = the output
+    keywords of the OPES_EXPANDED line."""
+    p = bias.parameters
+    fmt = lambda xs: ",".join(_plumed_bound(x) for x in xs)
+    ecv = (f"{prefix}ecv: ECV_UMBRELLAS_LINE ARG={','.join(cv_names)} TEMP={p['temperature']!r} "
+           f"CV_MIN={fmt(p['cv_min'])} CV_MAX={fmt(p['cv_max'])} SIGMA={p['sigma']!r} SPACING={p['spacing']!r}")
+    if p.get("barrier") is not None:
+        ecv += f" BARRIER={p['barrier']!r}"
+    if p.get("add_p0"):
+        ecv += " ADD_P0"
+    return [ecv, f"{bias.name}: OPES_EXPANDED ARG={prefix}ecv.* PACE={p['pace']} "
+                 f"OBSERVATION_STEPS={p['observation_steps']} {tail}"]
+
+
 def ves_replay(workdir: str, steps, times, cv, cv_names, periods, bias, stride: int, timestep_ps: float,
                plumed_root: str = PLUMED_ROOT) -> dict:
     """Feed a CV time series to PLUMED VES_LINEAR_EXPANSION + OPT_AVERAGED_SGD (BF_LEGENDRE / BF_FOURIER, TD_UNIFORM /
@@ -437,26 +668,8 @@ def ves_replay(workdir: str, steps, times, cv, cv_names, periods, bias, stride: 
         for t, row in zip(times, cv):
             fh.write(f"{t:.17g} " + " ".join(f"{v:.17g}" for v in row) + "\n")
     lines = [f"{n}: READ FILE=cv.dat VALUES={n} IGNORE_TIME IGNORE_FORCES" for n in cv_names]
-    bfs = []
-    for k, n in enumerate(cv_names):
-        kind = {"legendre": "BF_LEGENDRE", "fourier": "BF_FOURIER"}[p["basis"][k]]
-        lines.append(f"bf{k}: {kind} ORDER={p['order'][k]} MINIMUM={_plumed_bound(p['basis_min'][k])} "
-                     f"MAXIMUM={_plumed_bound(p['basis_max'][k])}")
-        bfs.append(f"bf{k}")
-    td = ""
-    if p["target"] == "welltempered":
-        lines.append(f"td: TD_WELLTEMPERED BIASFACTOR={p['biasfactor']!r}")
-        td = " TARGET_DISTRIBUTION=td"
-    lines.append(f"{bias.name}: VES_LINEAR_EXPANSION ARG={','.join(cv_names)} BASIS_FUNCTIONS={','.join(bfs)} "
-                 f"TEMP={p['temperature']!r} GRID_BINS={','.join(str(b) for b in p['grid_bin'])}" + td)
     fmt = "%25.17g"
-    opt = (f"opt: OPT_AVERAGED_SGD BIAS={bias.name} STRIDE={p['pace']} STEPSIZE={p['stepsize']!r} "
-           f"COEFFS_FILE=coeffs.data COEFFS_OUTPUT=1 COEFFS_FMT={fmt} GRADIENT_FILE=gradient.data GRADIENT_OUTPUT=1 "
-           f"GRADIENT_FMT={fmt} HESSIAN_FILE=hessian.data HESSIAN_OUTPUT=1 HESSIAN_FMT={fmt} "
-           f"TARGETDIST_AVERAGES_FILE=tdaver.data TARGETDIST_AVERAGES_OUTPUT=1 TARGETDIST_AVERAGES_FMT={fmt}")
-    if p["target"] == "welltempered":
-        opt += f" TARGETDIST_STRIDE={p['targetdist_stride']}"
-    lines.append(opt)
+    lines += _ves_lines(bias, cv_names, outputs=fmt)
     lines.append(f"PRINT ARG={','.join(cv_names)},{bias.name}.bias FILE=COLVAR FMT={fmt}")
     lines.append(f"DUMPDERIVATIVES ARG={bias.name}.bias FILE=DERIV FMT={fmt}")
     with open(os.path.join(workdir, "plumed.dat"), "w") as fh:
@@ -500,17 +713,8 @@ def opes_expanded_replay(workdir: str, steps, times, cv, cv_names, periods, bias
                 fh.write(f"#! SET min_{n} -pi\n#! SET max_{n} pi\n")
         for t, row in zip(times, cv):
             fh.write(f"{t:.17g} " + " ".join(f"{v:.17g}" for v in row) + "\n")
-    fmt = lambda xs: ",".join(_plumed_bound(x) for x in xs)
     lines = [f"{n}: READ FILE=cv.dat VALUES={n} IGNORE_TIME IGNORE_FORCES" for n in cv_names]
-    ecv = (f"ecv: ECV_UMBRELLAS_LINE ARG={','.join(cv_names)} TEMP={p['temperature']!r} CV_MIN={fmt(p['cv_min'])} "
-           f"CV_MAX={fmt(p['cv_max'])} SIGMA={p['sigma']!r} SPACING={p['spacing']!r}")
-    if p.get("barrier") is not None:
-        ecv += f" BARRIER={p['barrier']!r}"
-    if p.get("add_p0"):
-        ecv += " ADD_P0"
-    lines.append(ecv)
-    lines.append(f"{bias.name}: OPES_EXPANDED ARG=ecv.* PACE={p['pace']} OBSERVATION_STEPS={p['observation_steps']} "
-                 f"PRINT_STRIDE=1 FILE=DELTAFS FMT=%25.17g")
+    lines += _opes_expanded_lines(bias, cv_names, "PRINT_STRIDE=1 FILE=DELTAFS FMT=%25.17g")
     lines.append(f"PRINT ARG={','.join(cv_names)},{bias.name}.bias FILE=COLVAR FMT=%25.17g")
     lines.append(f"DUMPDERIVATIVES ARG={bias.name}.bias FILE=DERIV FMT=%25.17g")
     with open(os.path.join(workdir, "plumed.dat"), "w") as fh:
@@ -557,7 +761,8 @@ def metad_replay_multi(workdir: str, steps, times, cvs_per_walker, cv_names, per
             for t, row in zip(times, cv):
                 fh.write(f"{t:.17g} " + " ".join(f"{v:.17g}" for v in row) + "\n")
         lines = [f"{n}: READ FILE=cv.{r}.dat VALUES={n} IGNORE_TIME IGNORE_FORCES" for n in cv_names]
-        line = (f"{bias.name}: METAD ARG={','.join(cv_names)} SIGMA={fmt(p['sigma'])} HEIGHT={p['height']!r} "
+        hgt = f"TAU={p['tau']!r}" if "tau" in p else f"HEIGHT={p['height']!r}"
+        line = (f"{bias.name}: METAD ARG={','.join(cv_names)} SIGMA={fmt(p['sigma'])} {hgt} "
                 f"PACE={p['pace']} GRID_MIN={','.join(_plumed_bound(x) for x in p['grid_min'])} "
                 f"GRID_MAX={','.join(_plumed_bound(x) for x in p['grid_max'])} "
                 f"GRID_BIN={','.join(str(b) for b in p['grid_bin'])} WALKERS_MPI FILE=HILLS FMT=%25.17g")
@@ -584,12 +789,14 @@ def metad_replay_multi(workdir: str, steps, times, cvs_per_walker, cv_names, per
     hills = np.atleast_2d(np.loadtxt(os.path.join(workdir, "HILLS"), comments="#"))
     if "biasfactor" in p and p["biasfactor"] > 1.0:
         g = p["biasfactor"]
-        hills[:, 1 + 2 * len(cv_names)] *= (g - 1.0) / g
+        hills[:, 1 + 2 * len(cv_names)] *= (g - 1.0) / g     # (PLUMED writes WT heights x gamma/(gamma-1); with
+                                                              # DAMPFACTOR alone it writes them as they are)
     bias_w = [np.atleast_2d(np.loadtxt(os.path.join(workdir, f"COLVAR.{r}"), comments="#"))[:, -1] for r in range(nw)]
     return {"hills": hills[:, :2 + 2 * len(cv_names)], "bias": bias_w}
 
 
-OPES_FLAGS = (("fixed_sigma", "FIXED_SIGMA"), ("no_zed", "NO_ZED"), ("recursive_merge_off", "RECURSIVE_MERGE_OFF"))
+OPES_FLAGS = (("fixed_sigma", "FIXED_SIGMA"), ("no_zed", "NO_ZED"), ("recursive_merge_off", "RECURSIVE_MERGE_OFF"),
+              ("calc_work", "CALC_WORK"))
 
 
 def _opes_line(bias, cv_names, last_step: int, explore: bool = False) -> str:
@@ -615,11 +822,33 @@ def _opes_line(bias, cv_names, last_step: int, explore: bool = False) -> str:
     for key, kw in OPES_FLAGS:
         if p.get(key):
             line += f" {kw}"
+    if p.get("extra_bias"):                                   # TODOLIST 1215 H108
+        line += f" EXTRA_BIAS={','.join(n + '.bias' for n in p['extra_bias'])}"
     return line
 
 
+def _static_lines(biases) -> list:
+    """PLUMED lines of static harmonic / linear / wall biases on already defined arguments (the CV names)."""
+    fmt = lambda xs: ",".join(repr(float(x)) for x in xs)
+    out = []
+    for b in biases:
+        p, args = b.parameters, ",".join(b.cvs)
+        if b.kind == "harmonic":
+            out.append(f"{b.name}: RESTRAINT ARG={args} AT={fmt(p['at'])} KAPPA={fmt(p['kappa'])}")
+        elif b.kind == "linear":
+            out.append(f"{b.name}: RESTRAINT ARG={args} AT={fmt(p['at'])} KAPPA={fmt([0.0] * len(b.cvs))} "
+                       f"SLOPE={fmt(p['kappa'])}")
+        elif b.kind in ("upper_wall", "lower_wall"):
+            act = "UPPER_WALLS" if b.kind == "upper_wall" else "LOWER_WALLS"
+            out.append(f"{b.name}: {act} ARG={args} AT={fmt(p['at'])} KAPPA={fmt(p['kappa'])} EXP={fmt(p['exp'])} "
+                       f"EPS={fmt(p['eps'])} OFFSET={fmt(p['offset'])}")
+        else:
+            raise ValueError(f"{b.name}: no PLUMED translation for static kind {b.kind} here")
+    return out
+
+
 def opes_replay(workdir: str, steps, times, cv, cv_names, periods, bias, stride: int, timestep_ps: float,
-                plumed_root: str = PLUMED_ROOT, explore: bool = False) -> dict:
+                plumed_root: str = PLUMED_ROOT, explore: bool = False, extra=()) -> dict:
     """Feed a CV time series to PLUMED OPES_METAD (same parameters, fixed SIGMA) with `plumed driver --noatoms`
     (docs/design_opes.md O-V1). The grid parameters of the bias are ours (path B table) and are not passed: PLUMED's
     OPES sums the kernels directly. explore=True drives OPES_METAD_EXPLORE instead (docs/design_opes_explore.md
@@ -647,9 +876,11 @@ def opes_replay(workdir: str, steps, times, cv, cv_names, periods, bias, stride:
         for t, row in zip(times, cv):
             fh.write(f"{t:.17g} " + " ".join(f"{v:.17g}" for v in row) + "\n")
     lines = [f"{n}: READ FILE=cv.dat VALUES={n} IGNORE_TIME IGNORE_FORCES" for n in cv_names]
+    lines += _static_lines(extra)       # extra: static BiasSpecs on the read CVs (EXTRA_BIAS, TODOLIST 1215 H108)
     line = _opes_line(bias, cv_names, steps[-1], explore)
     lines.append(line)
-    comps = ",".join(f"{bias.name}.{c}" for c in ("bias", "rct", "zed", "neff", "nker"))
+    comps = ",".join(f"{bias.name}.{c}" for c in ("bias", "rct", "zed", "neff", "nker")
+                     + (("work",) if p.get("calc_work") else ()))     # work: last column (TODOLIST 1215 H107)
     lines.append(f"PRINT ARG={','.join(cv_names)},{comps} FILE=COLVAR FMT=%25.17g")
     lines.append(f"DUMPDERIVATIVES ARG={bias.name}.bias FILE=DERIV FMT=%25.17g")
     with open(os.path.join(workdir, "plumed.dat"), "w") as fh:
