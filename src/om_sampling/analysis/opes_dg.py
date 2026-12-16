@@ -132,15 +132,38 @@ def static_energy(cfg, names, data: np.ndarray):
     for b in cfg.biases:
         if b.kind not in STATIC_KINDS:
             continue
-        if b.update_schedule:
-            raise ValueError(f"static bias {b.name} has an update_schedule; opes_dg reweights time-independent ones only")
+        if b.update_schedule or b.kind == "abmd":
+            raise ValueError(f"static bias {b.name} is time-dependent (update_schedule / abmd); opes_dg reweights "
+                             "time-independent ones only")
         p = b.parameters
+        if b.kind == "external":                       # spec/bias.py external: kappa * V(s), per frame
+            from ..bias.reference import external_grid, external_value
+            if any(cv not in names for cv in b.cvs):
+                raise ValueError(f"static bias {b.name}: CVs {list(b.cvs)} not all in colvar columns {names}")
+            g = external_grid(b, period)
+            cols = [names.index(cv) for cv in b.cvs]
+            u += p["kappa"] * np.array([external_value(g, row[cols]) for row in data])
+            used.append(b.name)
+            continue
+        if b.kind == "funnel":                         # spec/bias.py funnel: cvs (z, r)
+            if any(cv not in names for cv in b.cvs):
+                raise ValueError(f"static bias {b.name}: CVs {list(b.cvs)} not all in colvar columns {names}")
+            z, r = data[:, names.index(b.cvs[0])], data[:, names.index(b.cvs[1])]
+            R = p["r_cyl"] + np.maximum(p["z_cc"] - z, 0.0) * math.tan(p["alpha"])
+            u += np.where(r > R, 0.5 * p["kappa"] * (r - R) ** 2, 0.0)
+            used.append(b.name)
+            continue
         for i, cv in enumerate(b.cvs):
             if cv not in names:
                 raise ValueError(f"static bias {b.name}: CV {cv!r} not in colvar columns {names}")
             d = periodic_diff(data[:, names.index(cv)], p["at"][i], period[cv])
             if b.kind == "harmonic":
                 u += 0.5 * p["kappa"][i] * d * d
+            elif b.kind == "linear":
+                u += p["kappa"][i] * d
+            elif b.kind == "flat_bottom":
+                ex = np.maximum(np.abs(d) - p["width"][i], 0.0)
+                u += 0.5 * p["kappa"][i] * ex * ex
             elif b.kind == "upper_wall":
                 x = (d + p["offset"][i]) / p["eps"][i]
                 u += np.where(x > 0, p["kappa"][i] * np.abs(x) ** p["exp"][i], 0.0)
@@ -242,7 +265,10 @@ def _mean_spread(vals):
 
 
 # --------------------------------------------------------------------------------------------- driver
-def run(run_dirs, states, discard=0.2, blocks=4, ns_per_day=None, points=10) -> dict:
+def run(run_dirs, states, discard=0.2, blocks=4, ns_per_day=None, points=10, fes=None, fes2=None) -> dict:
+    """fes (2026-12-15, TODOLIST 1215): None, or (cv, bins, (lo, hi) | None) -> per run F along cv on the kept frames
+    (same weights as ΔG, umbrella.fes_1d: min 0, null where empty) and the mean over runs per bin (runs where the bin
+    is finite); common bin edges over all runs."""
     if len(states) != 2:
         raise ValueError(f"exactly two --state, got {len(states)}")
     (na, box_a), (nb, box_b) = states
@@ -277,7 +303,13 @@ def run(run_dirs, states, discard=0.2, blocks=4, ns_per_day=None, points=10) -> 
                "sim_ns": float(t_ps[-1] - t_ps[0]) / 1000.0 if len(t_ps) else 0.0,
                "steps_per_wall_s": rate, "wall_rate_note": why,
                **analyse(logw, a, b, m.kbt, discard, blocks)}
-        runs.append((res, logw, a, b, t_ps, data[:, names.index("step")]))
+        if fes is not None and fes[0] not in names:
+            raise ValueError(f"{d}: --fes CV {fes[0]!r} not in colvar columns {names}")
+        if fes2 is not None and any(c not in names for c in fes2[0]):
+            raise ValueError(f"{d}: --fes2 CVs {fes2[0]} not all in colvar columns {names}")
+        runs.append((res, logw, a, b, t_ps, data[:, names.index("step")],
+                     None if fes is None else data[:, names.index(fes[0])],
+                     None if fes2 is None else data[:, [names.index(c) for c in fes2[0]]]))
     if len(kbts) != 1:
         raise ValueError(f"runs at different temperatures (kT {sorted(kbts)})")
     kbt = kbts.pop()
@@ -287,7 +319,7 @@ def run(run_dirs, states, discard=0.2, blocks=4, ns_per_day=None, points=10) -> 
     for j in range(1, points + 1):
         f = j / points
         dgs, ns, hours, hours_ok = [], 0.0, 0.0, True
-        for res, logw, a, b, t_ps, steps in runs:
+        for res, logw, a, b, t_ps, steps, _, _ in runs:
             n = max(1, int(round(f * len(logw))))
             dgs.append(analyse(logw[:n], a[:n], b[:n], kbt, discard, 1)["dG"])
             pns = float(t_ps[n - 1] - t_ps[0]) / 1000.0
@@ -301,7 +333,37 @@ def run(run_dirs, states, discard=0.2, blocks=4, ns_per_day=None, points=10) -> 
         cm, cs, cse, cn = _mean_spread(dgs)
         curve.append({"fraction": f, "sim_ns_total": ns, "gpu_hours_total": hours if hours_ok else None,
                       "dG_mean": cm, "dG_std": cs, "dG_se": cse, "runs_with_both_states": cn, "dG_runs": dgs})
-    return {"tool": "om_sampling.analysis.opes_dg", "written": time.strftime("%Y-%m-%d %H:%M:%S"),
+    fes_out = None
+    if fes is not None:
+        from .umbrella import fes_1d
+        cv, nb_, rng = fes
+        kept = [(r[1][int(math.floor(discard * len(r[1]))):], r[6][int(math.floor(discard * len(r[1]))):]) for r in runs]
+        lo, hi = rng if rng is not None else (min(float(x.min()) for _, x in kept), max(float(x.max()) for _, x in kept))
+        edges = np.linspace(lo, hi, nb_ + 1)
+        edges[-1] = np.nextafter(edges[-1], np.inf)
+        Fs = np.array([fes_1d(x, lw - lw.max(), edges, kbt) for lw, x in kept])
+        with np.errstate(all="ignore"):
+            Fm = np.nanmean(Fs, axis=0) if len(Fs) else np.full(nb_, np.nan)
+        nan = lambda v: [None if not np.isfinite(x) else float(x) for x in v]   # noqa: E731
+        fes_out = {"cv": cv, "bins": [float(x) for x in 0.5 * (edges[1:] + edges[:-1])],
+                   "F_runs": [nan(F) for F in Fs], "F_mean": nan(Fm - np.nanmin(Fm))}
+    fes2_out = None
+    if fes2 is not None:                          # 2-D F over all runs' kept frames pooled per run (H16, 2026-12-16)
+        from .umbrella import fes_2d
+        (c1, c2), nb2 = fes2
+        per = []
+        for r in runs:
+            k0 = int(math.floor(discard * len(r[1])))
+            per.append((r[7][k0:], r[1][k0:]))
+        xy = np.vstack([p[0] for p in per])
+        e1 = np.linspace(xy[:, 0].min(), np.nextafter(xy[:, 0].max(), np.inf), nb2 + 1)
+        e2 = np.linspace(xy[:, 1].min(), np.nextafter(xy[:, 1].max(), np.inf), nb2 + 1)
+        F2 = [fes_2d(p[0][:, 0], p[0][:, 1], p[1] - p[1].max(), e1, e2, kbt) for p in per]
+        nan2 = lambda A: [[None if not np.isfinite(v) else float(v) for v in row] for row in A]   # noqa: E731
+        fes2_out = {"cvs": [c1, c2], "bins1": [float(v) for v in 0.5 * (e1[1:] + e1[:-1])],
+                    "bins2": [float(v) for v in 0.5 * (e2[1:] + e2[:-1])], "F_runs": [nan2(F) for F in F2]}
+    return {"tool": "om_sampling.analysis.opes_dg", "written": time.strftime("%Y-%m-%d %H:%M:%S"), "fes": fes_out,
+            "fes2": fes2_out,
             "convention": f"dG = G({nb}) - G({na}) = -kT ln(sum_{nb} w / sum_{na} w), w = exp((V_final + U_static)/kT) "
                           "(composite: V_final = sum of the components' final biases), kJ/mol",
             "kT": kbt, "states": {na: box_a, nb: box_b}, "discard": discard, "blocks": blocks,
@@ -320,10 +382,18 @@ def main(argv=None) -> int:
     ap.add_argument("--ns-per-day", type=float, default=None)
     ap.add_argument("--points", type=int, default=10)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--fes", default=None, help="CV: also F along this colvar column (2026-12-15)")
+    ap.add_argument("--fes-bins", type=int, default=50)
+    ap.add_argument("--fes-range", default=None, help="lo,hi (use --fes-range=lo,hi for negative lo)")
+    ap.add_argument("--fes2", default=None, help="cv1,cv2: also the 2-D F per run (2026-12-16)")
+    ap.add_argument("--fes2-bins", type=int, default=40)
     a = ap.parse_args(argv)
     if not 0 <= a.discard < 1:
         ap.error("--discard must be in [0, 1)")
-    out = run(a.run_dirs, [parse_state(s) for s in a.state], a.discard, a.blocks, a.ns_per_day, a.points)
+    fes = None if a.fes is None else (a.fes, a.fes_bins, None if a.fes_range is None else
+                                      tuple(float(v) for v in a.fes_range.split(",")))
+    fes2 = None if a.fes2 is None else (tuple(c.strip() for c in a.fes2.split(",")), a.fes2_bins)
+    out = run(a.run_dirs, [parse_state(s) for s in a.state], a.discard, a.blocks, a.ns_per_day, a.points, fes, fes2)
     text = json.dumps(out, indent=1)
     if a.out:
         with open(a.out, "w") as fh:
