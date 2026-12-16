@@ -92,6 +92,8 @@ class OPESExploreMethod(OPESMethod):
         self.fixed_sigma = True   # the only mode (OE3); PLUMED's EXPLORE size for sigma rescaling would be counter
         self.no_zed = bool(p.get("no_zed", False))
         self.recursive_merge = not bool(p.get("recursive_merge_off", False))
+        self.calc_work = False    # CALC_WORK is refused for opes_explore (spec, OE1-OE3); the parent's deposit /
+        #                           summary read it (TODOLIST 1215 H107; missing here broke the explore runner, 12-16)
         self.grid_args = (list(p["grid_min"]), list(p["grid_max"]), [int(n) for n in p["grid_bin"]], self.periodic)
         self.grid = PlumedGrid(*self.grid_args)
         self.track_decisions = bool((options or {}).get("track_decisions", False))  # tests: merge-decision margins

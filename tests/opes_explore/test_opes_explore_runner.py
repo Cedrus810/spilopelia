@@ -192,7 +192,8 @@ def test_strict_equals_local_lag1(ref):
     ks = _kernels_log(ref["dir"])
     same_kernels = ks == [(h["step"], h["center"], h["sigma"], h["height"], h["logweight"]) for h in m1.new_hills]
     xs = np.loadtxt(os.path.join(ref["dir"], "colvar.dat"), comments="#")[:, -1]
-    st = json.load(open(os.path.join(ref["dir"], "state.json")))
+    from molink.runtime.sidecar_runner import read_checkpoint_state     # arrays live in tables_<step>.npz (C2 / C3)
+    st = read_checkpoint_state(os.path.join(ref["dir"], "state.json"))
     nker = len(st["sidecar"]["state"]["lanes"]["method"]["method"]["kernels"])
     print(f"\n  strict Sidecar vs local lag 1: max |dpos| {dp:.1e}, colvar identical {same_colvar}, kernels identical "
           f"{same_kernels} ({len(ks)} deposited, {nker} after compression, heights "
@@ -245,7 +246,8 @@ def test_kernels_vs_plumed(ref):
           f"{rel_s:.1e} (tol {tol_s:.1e}), heights rel {rel_h:.1e} (tol {tol_h:.1e}); heights {ours[:, 2].min():.3g}.."
           f"{ours[:, 2].max():.3g}")
     assert dc == 0.0 and rel_s <= tol_s and rel_h <= tol_h
-    assert int(pl["colvar"][-1, -1]) == len(json.load(open(os.path.join(d, "state.json")))
+    from molink.runtime.sidecar_runner import read_checkpoint_state     # arrays live in tables_<step>.npz (C2 / C3)
+    assert int(pl["colvar"][-1, -1]) == len(read_checkpoint_state(os.path.join(d, "state.json"))
                                                ["sidecar"]["state"]["lanes"]["method"]["method"]["kernels"])
 
 

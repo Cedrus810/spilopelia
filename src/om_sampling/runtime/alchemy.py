@@ -112,7 +112,6 @@ def windows(lam_e, lam_v) -> list:
 class Alchemy(HREX):
     def __init__(self, config_path: str, outdir: str):
         import dataclasses
-        import tempfile
         import yaml
         from ..spec.config import load_config
         cfg = load_config(config_path)
