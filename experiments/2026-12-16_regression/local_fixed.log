@@ -1,0 +1,19 @@
+.............                                                            [100%]
+=============================== warnings summary ===============================
+tests/opes_explore/test_opes_explore_runner.py: 28 warnings
+  /home/ruigengji/miniforge3/envs/openmm_dev/lib/python3.12/site-packages/torch/jit/_script.py:1488: DeprecationWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+    warnings.warn(
+
+tests/opes_explore/test_opes_explore_runner.py::test_table_vs_direct_sum
+tests/opes_explore/test_opes_explore_runner.py::test_strict_equals_local_lag1
+tests/opes_explore/test_opes_explore_runner.py::test_strict_equals_local_lag1
+tests/opes_explore/test_opes_explore_runner.py::test_strict_equals_local_lag1
+tests/opes_explore/test_opes_explore_runner.py::test_md_crash_resume
+tests/opes_explore/test_opes_explore_runner.py::test_md_crash_resume
+tests/opes_explore/test_opes_explore_runner.py::test_cv_outside_grid_stops_cleanly
+tests/opes_explore/test_opes_explore_runner.py::test_method_mismatch_refused
+  /home/ruigengji/miniforge3/envs/openmm_dev/lib/python3.12/site-packages/torch/jit/_serialization.py:89: DeprecationWarning: `torch.jit.save` is deprecated. Please switch to `torch.export`.
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+13 passed, 36 warnings in 116.95s (0:01:56)

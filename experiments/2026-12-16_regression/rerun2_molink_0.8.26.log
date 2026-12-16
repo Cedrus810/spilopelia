@@ -1,0 +1,487 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.13, pytest-9.1.1, pluggy-1.6.0
+rootdir: /home/ruigengji/openmm-ES
+configfile: pyproject.toml
+plugins: anyio-4.14.2, xdist-3.8.0, hypothesis-6.170.9
+collected 272 items
+
+molink/test_molink_api_nlist.py [2026-12-16 19:10:42] start run off at step 0, segment 25 steps, params {'us_kappa_q': 300.0, 'us_at_q': 0.3}
+[2026-12-16 19:10:43] step 100/400  version 0  99 steps/s
+[2026-12-16 19:10:44] step 200/400  version 0  108 steps/s
+[2026-12-16 19:10:45] step 300/400  version 0  131 steps/s
+[2026-12-16 19:10:45] step 400/400  version 0  148 steps/s
+[2026-12-16 19:10:47] start run on at step 0, segment 25 steps, params {'us_kappa_q': 300.0, 'us_at_q': 0.3}
+[2026-12-16 19:10:47] step 100/400  version 0  1990 steps/s
+[2026-12-16 19:10:48] step 200/400  version 0  476 steps/s
+[2026-12-16 19:10:48] step 300/400  version 0  347 steps/s
+[2026-12-16 19:10:48] step 400/400  version 0  310 steps/s
+[2026-12-16 19:10:50] start run switch at step 0, segment 25 steps, params {'us_kappa_q': 300.0, 'us_at_q': 0.3}
+[2026-12-16 19:10:50] step 100/200  version 0  1939 steps/s
+[2026-12-16 19:10:51] step 200/200  version 0  445 steps/s
+[2026-12-16 19:10:53] resumed run switch at step 200 (bias version 0) from checkpoint_200.chk
+[2026-12-16 19:10:53] step 300/400  version 0  1210 steps/s
+[2026-12-16 19:10:53] step 400/400  version 0  311 steps/s
+
+  colvar rows 17, q6 0.434..0.559; on == off True; switched resume == off True
+.
+molink/test_molink_async.py [2026-12-16 19:11:00] start run off at step 0, segment 25 steps, params {'us_kappa_q': 300.0, 'us_at_q': 0.3}
+[2026-12-16 19:11:00] step 100/400  version 0  2130 steps/s
+[2026-12-16 19:11:01] step 200/400  version 0  210 steps/s
+[2026-12-16 19:11:01] step 300/400  version 0  187 steps/s
+[2026-12-16 19:11:03] step 400/400  version 0  128 steps/s
+[2026-12-16 19:11:05] start run on at step 0, segment 25 steps, params {'us_kappa_q': 300.0, 'us_at_q': 0.3}
+[2026-12-16 19:11:06] step 100/400  version 0  1632 steps/s
+[2026-12-16 19:11:06] step 200/400  version 0  333 steps/s
+[2026-12-16 19:11:07] step 300/400  version 0  281 steps/s
+[2026-12-16 19:11:07] step 400/400  version 0  232 steps/s
+[2026-12-16 19:11:10] start run switch at step 0, segment 25 steps, params {'us_kappa_q': 300.0, 'us_at_q': 0.3}
+[2026-12-16 19:11:10] step 100/200  version 0  2107 steps/s
+[2026-12-16 19:11:10] step 200/200  version 0  522 steps/s
+[2026-12-16 19:11:12] resumed run switch at step 200 (bias version 0) from checkpoint_200.chk
+[2026-12-16 19:11:12] step 300/400  version 0  1830 steps/s
+[2026-12-16 19:11:13] step 400/400  version 0  408 steps/s
+
+  colvar rows 17, q6 0.400..0.505; async == sync True; async 200 + sync resume == sync True
+.[2026-12-16 19:11:15] composite ox+oy: opes_metad ox on ['x'] pace 50; opes_metad oy on ['y'] pace 100, mode strict, -> /home/ruigengji/openmm-ES/tests/_out/molink_async_composite/off
+[2026-12-16 19:11:18] sidecar launched, pid 2729333 (/home/ruigengji/openmm-ES/tests/_out/molink_async_composite/off/sidecar)
+[2026-12-16 19:11:18] sidecar HELLO (open): session 1797415878817256920, resume from sidecar checkpoint step None seq 0, replaying 0 pending messages
+[2026-12-16 19:11:21] start run off at step 0 with sidecar (strict), segment 25 steps, update_stride 2, commit lag 1, params {}
+[2026-12-16 19:11:21] step 75/400  version 1  264 steps/s
+[2026-12-16 19:11:22] step 150/400  version 2  160 steps/s
+[2026-12-16 19:11:22] step 225/400  version 4  149 steps/s
+[2026-12-16 19:11:23] step 300/400  version 5  130 steps/s
+[2026-12-16 19:11:23] step 375/400  version 7  154 steps/s
+[2026-12-16 19:11:24] step 400/400  version 7  138 steps/s
+[2026-12-16 19:11:29] sidecar summary: waited 2.04 s in total, 0 resyncs, 0 relaunches, gone=False
+[2026-12-16 19:11:31] composite ox+oy: opes_metad ox on ['x'] pace 50; opes_metad oy on ['y'] pace 100, mode strict, -> /home/ruigengji/openmm-ES/tests/_out/molink_async_composite/on
+[2026-12-16 19:11:31] sidecar launched, pid 2729466 (/home/ruigengji/openmm-ES/tests/_out/molink_async_composite/on/sidecar)
+[2026-12-16 19:11:31] sidecar HELLO (open): session 1797415891811234622, resume from sidecar checkpoint step None seq 0, replaying 0 pending messages
+[2026-12-16 19:11:32] start run on at step 0 with sidecar (strict), segment 25 steps, update_stride 2, commit lag 1, params {}
+[2026-12-16 19:11:32] step 75/400  version 1  2593 steps/s
+[2026-12-16 19:11:33] step 150/400  version 2  197 steps/s
+[2026-12-16 19:11:34] step 225/400  version 4  145 steps/s
+[2026-12-16 19:11:35] step 300/400  version 5  129 steps/s
+[2026-12-16 19:11:35] step 375/400  version 7  134 steps/s
+[2026-12-16 19:11:36] step 400/400  version 7  102 steps/s
+[2026-12-16 19:11:40] sidecar summary: waited 0.75 s in total, 0 resyncs, 0 relaunches, gone=False
+
+  composite async: kernels {'ox': 8, 'oy': 4}; colvar equal True; kernels equal True
+..
+molink/test_molink_composite.py [2026-12-16 19:11:41] sidecar launched, pid 2729620 (/home/ruigengji/openmm-ES/tests/_out/molink_composite/once/sidecar)
+[2026-12-16 19:11:41] sidecar HELLO (open): session 1797415901478181035, resume from sidecar checkpoint step None seq 0, replaying 0 pending messages
+[2026-12-16 19:11:42] start run cm at step 0 with sidecar (strict), segment 25 steps, update_stride 2, commit lag 1, params {}
+[2026-12-16 19:11:42] step 75/1000  version 1  3088 steps/s
+[2026-12-16 19:11:42] step 150/1000  version 2  253 steps/s
+[2026-12-16 19:11:43] step 225/1000  version 4  252 steps/s
+[2026-12-16 19:11:43] step 300/1000  version 5  210 steps/s
+[2026-12-16 19:11:44] step 375/1000  version 7  159 steps/s
+[2026-12-16 19:11:45] step 450/1000  version 8  153 steps/s
+[2026-12-16 19:11:45] step 525/1000  version 10  152 steps/s
+[2026-12-16 19:11:46] step 600/1000  version 11  151 steps/s
+[2026-12-16 19:11:46] step 675/1000  version 13  154 steps/s
+[2026-12-16 19:11:47] step 750/1000  version 14  143 steps/s
+[2026-12-16 19:11:48] step 825/1000  version 16  136 steps/s
+[2026-12-16 19:11:49] step 900/1000  version 17  129 steps/s
+[2026-12-16 19:11:53] step 975/1000  version 19  87 steps/s
+[2026-12-16 19:11:55] step 1000/1000  version 19  76 steps/s
+[2026-12-16 19:11:57] sidecar summary: waited 0.88 s in total, 0 resyncs, 0 relaunches, gone=False
+[2026-12-16 19:12:01] sidecar launched, pid 2729792 (/home/ruigengji/openmm-ES/tests/_out/molink_composite/crash/sidecar)
+[2026-12-16 19:12:01] sidecar HELLO (open): session 1797415921880076252, resume from sidecar checkpoint step None seq 0, replaying 0 pending messages
+[2026-12-16 19:12:02] start run cm at step 0 with sidecar (strict), segment 25 steps, update_stride 2, commit lag 1, params {}
+[2026-12-16 19:12:02] step 75/1000  version 1  2784 steps/s
+[2026-12-16 19:12:03] step 150/1000  version 2  194 steps/s
+[2026-12-16 19:12:04] step 225/1000  version 4  145 steps/s
+[2026-12-16 19:12:05] step 300/1000  version 5  121 steps/s
+[2026-12-16 19:12:07] sidecar summary: waited 0.48 s in total, 0 resyncs, 0 relaunches, gone=False
+[2026-12-16 19:12:08] resumed run cm at step 300 (bias version 5) from checkpoint_300.chk
+[2026-12-16 19:12:08] sidecar launched, pid 2729928 (/home/ruigengji/openmm-ES/tests/_out/molink_composite/crash/sidecar)
+[2026-12-16 19:12:08] sidecar HELLO (open): session 1797415928837763797, resume from sidecar checkpoint step 300 seq 23, replaying 0 pending messages
+[2026-12-16 19:12:09] step 375/1000  version 7  1460 steps/s
+[2026-12-16 19:12:09] step 450/1000  version 8  292 steps/s
+[2026-12-16 19:12:10] step 525/1000  version 10  169 steps/s
+[2026-12-16 19:12:10] step 600/1000  version 11  162 steps/s
+[2026-12-16 19:12:11] step 675/1000  version 13  175 steps/s
+[2026-12-16 19:12:11] step 750/1000  version 14  174 steps/s
+[2026-12-16 19:12:12] step 825/1000  version 16  161 steps/s
+[2026-12-16 19:12:12] step 900/1000  version 17  163 steps/s
+[2026-12-16 19:12:13] step 975/1000  version 19  164 steps/s
+[2026-12-16 19:12:16] step 1000/1000  version 19  96 steps/s
+[2026-12-16 19:12:18] sidecar summary: waited 0.25 s in total, 0 resyncs, 0 relaunches, gone=False
+
+  composite on MOLINK, MD crash at 325 + resume: |dpos| 0.0e+00, |dvel| 0.0e+00, colvar identical True, kernels identical True; kernels {'ox': 20, 'oy': 10}; tables ox -19.98..4.34, oy -20.00..4.03 kJ/mol
+  both tables: |E| <= 39.98, |F| <= 228.3; TorchForce mixed vs double: E 5.9e-06, F 2.3e-04
+  MOLINK mixed vs TorchForce double: E 5.9e-06 (bound 1.8e-05), F 2.3e-04 (bound 6.8e-04)
+  MOLINK double vs TorchForce double: E 5.9e-06 (bound 1.8e-05), F 2.3e-04 (bound 6.8e-04)
+.[2026-12-16 19:12:27] composite ox+oy: opes_metad ox on ['x'] pace 50; opes_metad oy on ['y'] pace 100, mode strict, -> /home/ruigengji/openmm-ES/tests/_out/molink_composite/job_torch
+[2026-12-16 19:12:28] sidecar launched, pid 2731071 (/home/ruigengji/openmm-ES/tests/_out/molink_composite/job_torch/sidecar)
+[2026-12-16 19:12:28] sidecar HELLO (open): session 1797415948333961916, resume from sidecar checkpoint step None seq 0, replaying 0 pending messages
+[2026-12-16 19:12:28] start run job_torch at step 0 with sidecar (strict), segment 25 steps, update_stride 2, commit lag 1, params {}
+[2026-12-16 19:12:29] step 75/400  version 1  872 steps/s
+[2026-12-16 19:12:29] step 150/400  version 2  200 steps/s
+[2026-12-16 19:12:31] step 225/400  version 4  99 steps/s
+[2026-12-16 19:12:31] step 300/400  version 5  109 steps/s
+[2026-12-16 19:12:32] step 375/400  version 7  109 steps/s
+[2026-12-16 19:12:33] step 400/400  version 7  96 steps/s
+[2026-12-16 19:12:35] sidecar summary: waited 0.40 s in total, 0 resyncs, 0 relaunches, gone=False
+
+  Job composite on torch: kernels {'ox': 8, 'oy': 4}; identity biases ['ox', 'oy']
+.[2026-12-16 19:12:36] composite ox+oy: opes_metad ox on ['x'] pace 50; opes_metad oy on ['y'] pace 100, mode strict, -> /home/ruigengji/openmm-ES/tests/_out/molink_composite/job_molink
+[2026-12-16 19:12:37] sidecar launched, pid 2731225 (/home/ruigengji/openmm-ES/tests/_out/molink_composite/job_molink/sidecar)
+[2026-12-16 19:12:37] sidecar HELLO (open): session 1797415957089376490, resume from sidecar checkpoint step None seq 0, replaying 0 pending messages
+[2026-12-16 19:12:37] start run job_molink at step 0 with sidecar (strict), segment 25 steps, update_stride 2, commit lag 1, params {}
+[2026-12-16 19:12:37] step 75/400  version 1  3003 steps/s
+[2026-12-16 19:12:38] step 150/400  version 2  257 steps/s
+[2026-12-16 19:12:38] step 225/400  version 4  178 steps/s
+[2026-12-16 19:12:39] step 300/400  version 5  163 steps/s
+[2026-12-16 19:12:39] step 375/400  version 7  155 steps/s
+[2026-12-16 19:12:40] step 400/400  version 7  115 steps/s
+[2026-12-16 19:12:48] sidecar summary: waited 0.24 s in total, 0 resyncs, 0 relaunches, gone=False
+
+  Job composite on molink: kernels {'ox': 8, 'oy': 4}; identity biases ['ox', 'oy']
+.[2026-12-16 19:12:49] 2 walkers, run job_mw, resume from fresh start
+[2026-12-16 19:13:06] all walkers finished
+[2026-12-16 19:13:06] launcher rc 0; walker logs in /home/ruigengji/openmm-ES/tests/_out/molink_composite/job_mw/w<k>/walker.log
+
+  MOLINK composite, 2 walkers: o kernels at [(10, 0), (10, 1), (20, 0), (20, 1), (30, 0), (30, 1), (40, 0), (40, 1)], m hills at [(20, 0), (20, 1), (40, 0), (40, 1)]
+.
+molink/test_molink_cvgraph.py 
+  depths {'c1': 0, 'c2': 1, 'c3': 2}; module CVs 7 (closure of c3), 7 COMBINE rows, comb_cv order [5, 5, 6, 6, 6, 0, 0]
+
+  DHFR nested combine: s ranges c3 219..283, dcom 2.81..2.84, tor -2.52..-1.46, ang 1.29..1.31, coord 3.94..5, c1 8.65..9.35, c2 16.8..19; |E| <= 27.1, |F| <= 789.5; readout vs numpy 5.9e-12; TorchForce mixed vs double: E 3.9e-04, F 1.3e-02
+  MOLINK mixed vs TorchForce double: E 2.8e-04 (bound 1.2e-03), F 4.2e-03 (bound 3.9e-02)
+  MOLINK double vs TorchForce double: E 2.8e-04 (bound 1.2e-03), F 4.2e-03 (bound 3.9e-02)
+.
+  FD on 6 atoms: max |F_fd - F| 6.88e-04 (bound 1.36e-02), max |F| 3.23e+00, E 0.174
+.
+  no nesting, 6 DHFR frames: 0.8.8 == 0.8.7 bitwise: True
+.
+  path B (d, nested c2) table: |E| <= 15.60; PathBMetaD mixed vs double E 9.0e-07, F 9.1e-07
+  PathBMolink mixed vs PathBMetaD double: E 2.3e-07 (bound 2.7e-06), F 2.6e-07 (bound 2.7e-06)
+  PathBMolink double vs PathBMetaD double: E 2.3e-07 (bound 2.7e-06), F 2.6e-07 (bound 2.7e-06)
+......
+  S1 DHFR walls + MetaD: MOLINKForces merged 1, unmerged 2; |E| <= 540.17; TorchForce mixed vs double E 1.1e-03, F 4.3e-02
+  merged mixed vs TorchForce double: E 1.1e-03 (bound 3.3e-03), F 4.2e-02 (bound 1.3e-01)
+  two mixed vs TorchForce double: E 1.1e-03 (bound 3.3e-03), F 4.2e-02 (bound 1.3e-01)
+  merged vs unmerged (both mixed): F 3.5e-04
+.[2026-12-16 19:14:37] metad m on ['phi', 'psi']: pace 50, mode strict, -> /tmp/pytest-of-kasuga/pytest-1067/test_s1_api_identity_rules0/merged
+[2026-12-16 19:14:37] sidecar launched, pid 2736135 (/tmp/pytest-of-kasuga/pytest-1067/test_s1_api_identity_rules0/merged/sidecar)
+[2026-12-16 19:14:37] sidecar HELLO (open): session 1797416077938907950, resume from sidecar checkpoint step None seq 0, replaying 0 pending messages
+[2026-12-16 19:14:38] start run merged at step 0 with sidecar (strict), segment 50 steps, update_stride 1, commit lag 1, params {'uw_kappa_phi': 50.0, 'uw_at_phi': 2.5}
+[2026-12-16 19:14:38] step 200/200  version 3  2636 steps/s
+[2026-12-16 19:14:39] sidecar summary: waited 0.40 s in total, 0 resyncs, 0 relaunches, gone=False
+[2026-12-16 19:14:40] metad m on ['phi', 'psi']: pace 50, mode strict, -> /tmp/pytest-of-kasuga/pytest-1067/test_s1_api_identity_rules0/merged
+[2026-12-16 19:14:40] resumed run merged at step 200 (bias version 3) from checkpoint_200.chk
+[2026-12-16 19:14:40] sidecar launched, pid 2736239 (/tmp/pytest-of-kasuga/pytest-1067/test_s1_api_identity_rules0/merged/sidecar)
+[2026-12-16 19:14:40] sidecar HELLO (open): session 1797416080304086510, resume from sidecar checkpoint step 200 seq 10, replaying 0 pending messages
+[2026-12-16 19:14:40] step 300/300  version 5  1780 steps/s
+[2026-12-16 19:14:41] sidecar summary: waited 0.33 s in total, 0 resyncs, 0 relaunches, gone=False
+[2026-12-16 19:14:42] metad m on ['phi', 'psi']: pace 50, mode strict, -> /tmp/pytest-of-kasuga/pytest-1067/test_s1_api_identity_rules0/merged
+[2026-12-16 19:14:43] metad m on ['phi', 'psi']: pace 50, mode strict, -> /tmp/pytest-of-kasuga/pytest-1067/test_s1_api_identity_rules0/unmerged
+[2026-12-16 19:14:43] sidecar launched, pid 2736427 (/tmp/pytest-of-kasuga/pytest-1067/test_s1_api_identity_rules0/unmerged/sidecar)
+[2026-12-16 19:14:43] sidecar HELLO (open): session 1797416083382850069, resume from sidecar checkpoint step None seq 0, replaying 0 pending messages
+[2026-12-16 19:14:43] start run unmerged at step 0 with sidecar (strict), segment 50 steps, update_stride 1, commit lag 1, params {'uw_kappa_phi': 50.0, 'uw_at_phi': 2.5}
+[2026-12-16 19:14:43] step 200/200  version 3  2534 steps/s
+[2026-12-16 19:14:44] sidecar summary: waited 0.30 s in total, 0 resyncs, 0 relaunches, gone=False
+[2026-12-16 19:14:45] metad m on ['phi', 'psi']: pace 50, mode strict, -> /tmp/pytest-of-kasuga/pytest-1067/test_s1_api_identity_rules0/unmerged
+[2026-12-16 19:14:45] resumed run unmerged at step 200 (bias version 3) from checkpoint_200.chk
+[2026-12-16 19:14:59] sidecar launched, pid 2736517 (/tmp/pytest-of-kasuga/pytest-1067/test_s1_api_identity_rules0/unmerged/sidecar)
+[2026-12-16 19:14:59] sidecar HELLO (open): session 1797416099216065166, resume from sidecar checkpoint step 200 seq 10, replaying 0 pending messages
+[2026-12-16 19:14:59] step 300/300  version 5  1804 steps/s
+[2026-12-16 19:14:59] sidecar summary: waited 0.37 s in total, 0 resyncs, 0 relaunches, gone=False
+[2026-12-16 19:15:00] metad m on ['phi', 'psi']: pace 50, mode strict, -> /tmp/pytest-of-kasuga/pytest-1067/test_s1_api_identity_rules0/unmerged
+
+  S1 identity: merged fresh/resume ok, contradicting cv_sharing refused both ways; unmerged (legacy) resume with the default not refused
+.[2026-12-16 19:15:03] sidecar launched, pid 2736773 (/home/ruigengji/openmm-ES/tests/_out/molink_cvgraph_s1/once/sidecar)
+[2026-12-16 19:15:03] sidecar HELLO (open): session 1797416103444844344, resume from sidecar checkpoint step None seq 0, replaying 0 pending messages
+[2026-12-16 19:15:04] start run s1 at step 0 with sidecar (strict), segment 25 steps, update_stride 2, commit lag 1, params {'uw_kappa_x': 200.0, 'uw_kappa_y': 100.0, 'uw_at_x': 0.8, 'uw_at_y': 0.3, 'lw_kappa_x': 200.0, 'lw_at_x': -0.8}
+[2026-12-16 19:15:04] step 75/1000  version 1  3580 steps/s
+[2026-12-16 19:15:04] step 150/1000  version 2  266 steps/s
+[2026-12-16 19:15:05] step 225/1000  version 4  171 steps/s
+[2026-12-16 19:15:06] step 300/1000  version 5  162 steps/s
+[2026-12-16 19:15:06] step 375/1000  version 7  159 steps/s
+[2026-12-16 19:15:07] step 450/1000  version 8  145 steps/s
+[2026-12-16 19:15:07] step 525/1000  version 10  144 steps/s
+[2026-12-16 19:15:08] step 600/1000  version 11  145 steps/s
+[2026-12-16 19:15:09] step 675/1000  version 13  139 steps/s
+[2026-12-16 19:15:09] step 750/1000  version 14  143 steps/s
+[2026-12-16 19:15:09] step 825/1000  version 16  144 steps/s
+[2026-12-16 19:15:10] step 900/1000  version 17  146 steps/s
+[2026-12-16 19:15:10] step 975/1000  version 19  147 steps/s
+[2026-12-16 19:15:11] step 1000/1000  version 19  136 steps/s
+[2026-12-16 19:15:14] sidecar summary: waited 0.63 s in total, 0 resyncs, 0 relaunches, gone=False
+[2026-12-16 19:15:16] sidecar launched, pid 2736952 (/home/ruigengji/openmm-ES/tests/_out/molink_cvgraph_s1/crash/sidecar)
+[2026-12-16 19:15:16] sidecar HELLO (open): session 1797416116793263964, resume from sidecar checkpoint step None seq 0, replaying 0 pending messages
+[2026-12-16 19:15:17] start run s1 at step 0 with sidecar (strict), segment 25 steps, update_stride 2, commit lag 1, params {'uw_kappa_x': 200.0, 'uw_kappa_y': 100.0, 'uw_at_x': 0.8, 'uw_at_y': 0.3, 'lw_kappa_x': 200.0, 'lw_at_x': -0.8}
+[2026-12-16 19:15:17] step 75/1000  version 1  3757 steps/s
+[2026-12-16 19:15:18] step 150/1000  version 2  126 steps/s
+[2026-12-16 19:15:19] step 225/1000  version 4  129 steps/s
+[2026-12-16 19:15:19] step 300/1000  version 5  124 steps/s
+[2026-12-16 19:15:20] sidecar summary: waited 0.33 s in total, 0 resyncs, 0 relaunches, gone=False
+[2026-12-16 19:15:21] resumed run s1 at step 300 (bias version 5) from checkpoint_300.chk
+[2026-12-16 19:15:21] sidecar launched, pid 2737046 (/home/ruigengji/openmm-ES/tests/_out/molink_cvgraph_s1/crash/sidecar)
+[2026-12-16 19:15:21] sidecar HELLO (open): session 1797416121811675684, resume from sidecar checkpoint step 300 seq 23, replaying 0 pending messages
+[2026-12-16 19:15:22] step 375/1000  version 7  1086 steps/s
+[2026-12-16 19:15:22] step 450/1000  version 8  301 steps/s
+[2026-12-16 19:15:23] step 525/1000  version 10  219 steps/s
+[2026-12-16 19:15:25] step 600/1000  version 11  93 steps/s
+[2026-12-16 19:15:25] step 675/1000  version 13  98 steps/s
+[2026-12-16 19:15:26] step 750/1000  version 14  105 steps/s
+[2026-12-16 19:15:26] step 825/1000  version 16  109 steps/s
+[2026-12-16 19:15:27] step 900/1000  version 17  109 steps/s
+[2026-12-16 19:15:28] step 975/1000  version 19  113 steps/s
+[2026-12-16 19:15:28] step 1000/1000  version 19  107 steps/s
+[2026-12-16 19:15:31] sidecar summary: waited 0.34 s in total, 0 resyncs, 0 relaunches, gone=False
+
+  S1 merged runner crash + resume: |dpos| 0.0e+00, colvar identical True; 19 table commits
+.
+  S2: 8699 pair terms, 2457 unique (i, j, pbc) pairs (the module also keys on the switch, so cor0 / cocut stay separate); pair_share on == off bitwise: {'mixed': True, 'double': True}
+.
+  S4-lite: MSD entries off 3, on 2; |E| <= 0.73
+  share off: E 4.9e-07 (bound 1.3e-06), F 1.9e-06 (bound 5.8e-06)
+  share on: E 4.9e-07 (bound 1.3e-06), F 1.9e-06 (bound 5.8e-06)
+  on vs off: E 0.0e+00, F 0.0e+00
+.
+molink/test_molink_cvpath.py 
+  module CVs 9, COMBINE rows 8, comb_func [3, 3, 1, 0, 0, 3, 0, 0], paths 3 (frames [6, 6, 3])
+
+  DHFR cvpath: s ranges ps 1.31..4.61, pz -0.152..0.664, pq 1.01..3, cp 2.23..22.8, tor -3.09..-0.769; |E| <= 2077.5, |F| <= 51398.9; readout vs numpy 6.7e-13; TorchForce mixed vs double: E 5.9e-02, F 2.2e+00
+  MOLINK mixed vs TorchForce double: E 1.0e-02 (bound 1.8e-01), F 1.9e-01 (bound 6.7e+00)
+  MOLINK double vs TorchForce double: E 1.0e-02 (bound 1.8e-01), F 1.9e-01 (bound 6.7e+00)
+.
+  FD on 6 atoms: max |F_fd - F| 4.71e-04 (bound 1.48e+00), max |F| 2.22e+00, E 24.717
+............
+molink/test_molink_drmsd.py .......
+  torch vs numpy: dr 0.873862, dq 0.822857; autograd vs FD max 1.0e-10
+.
+  module: pair CVs 4, pairs 3841, pcv_fn [1, 1, 1, 0], pcv_sqrt [1, 1, 0, 0], pair_share False
+
+  DHFR drmsd: s ranges drs 0.0895..0.121, drb 0.0851..0.0919, drq 0.00801..0.0148, d1 1.19..1.38, co 3.73..5.18; |E| <= 65.5, |F| <= 156.3; readout vs numpy 7.1e-14; TorchForce mixed vs double: E 7.5e-05, F 2.3e-04
+  MOLINK mixed vs TorchForce double: E 5.0e-05 (bound 2.3e-04), F 2.4e-04 (bound 6.9e-04)
+  MOLINK double vs TorchForce double: E 5.0e-05 (bound 2.3e-04), F 2.4e-04 (bound 6.9e-04)
+.
+  FD on 4 atoms: max |F_fd - F| 3.96e-02 (bound 3.10e+00), max |F| 6.15e+01, E 50.933
+.
+  torch: value 0.000e+00, E 2.000000, max |F| 0.000e+00
+
+  molink: value 0.000e+00, E 2.000000, max |F| 0.000e+00
+........[2026-12-16 19:16:13] start run drmsd at step 0, segment 25 steps, params {'us_kappa_dr': 500.0, 'us_kappa_d01': 400.0, 'us_at_dr': 0.05, 'us_at_d01': 0.6}
+[2026-12-16 19:16:13] step 100/600  version 0  4580 steps/s
+[2026-12-16 19:16:13] step 200/600  version 0  418 steps/s
+[2026-12-16 19:16:14] step 300/600  version 0  453 steps/s
+[2026-12-16 19:16:14] step 400/600  version 0  471 steps/s
+[2026-12-16 19:16:14] step 500/600  version 0  490 steps/s
+[2026-12-16 19:16:14] step 600/600  version 0  486 steps/s
+[2026-12-16 19:16:18] start run drmsd at step 0, segment 25 steps, params {'us_kappa_dr': 500.0, 'us_kappa_d01': 400.0, 'us_at_dr': 0.05, 'us_at_d01': 0.6}
+[2026-12-16 19:16:18] step 100/300  version 0  4395 steps/s
+[2026-12-16 19:16:18] step 200/300  version 0  665 steps/s
+[2026-12-16 19:16:19] step 300/300  version 0  560 steps/s
+[2026-12-16 19:16:20] resumed run drmsd at step 300 (bias version 0) from checkpoint_300.chk
+[2026-12-16 19:16:20] step 400/600  version 0  1695 steps/s
+[2026-12-16 19:16:20] step 500/600  version 0  654 steps/s
+[2026-12-16 19:16:21] step 600/600  version 0  472 steps/s
+
+  runner: max |dpos| 0.0e+00, |dvel| 0.0e+00, colvar identical True; dr 2.041..2.474
+.
+molink/test_molink_eabf.py 
+  1d_nonperiodic: |E| <= 424.1, |F| <= 626.1; PathBEABF mixed vs double: E 6.6e-05, F 1.4e-04
+  MOLINK mixed vs PathBEABF double: E 6.6e-05 (bound 2.0e-04), F 1.4e-04 (bound 4.2e-04)
+  MOLINK double vs PathBEABF double: E 6.6e-05 (bound 2.0e-04), F 1.4e-04 (bound 4.2e-04)
+.
+  1d_periodic: |E| <= 189.7, |F| <= 870.8; PathBEABF mixed vs double: E 1.2e-04, F 3.0e-03
+  MOLINK mixed vs PathBEABF double: E 7.3e-05 (bound 3.6e-04), F 9.8e-04 (bound 8.9e-03)
+  MOLINK double vs PathBEABF double: E 7.3e-05 (bound 3.6e-04), F 9.8e-04 (bound 8.9e-03)
+.
+  2d_nonperiodic: |E| <= 704.3, |F| <= 686.6; PathBEABF mixed vs double: E 8.6e-05, F 1.9e-04
+  MOLINK mixed vs PathBEABF double: E 8.6e-05 (bound 2.6e-04), F 1.9e-04 (bound 5.6e-04)
+  MOLINK double vs PathBEABF double: E 8.6e-05 (bound 2.6e-04), F 1.9e-04 (bound 5.6e-04)
+.
+  2d_periodic: |E| <= 203.5, |F| <= 1240.6; PathBEABF mixed vs double: E 6.5e-05, F 8.1e-03
+  MOLINK mixed vs PathBEABF double: E 8.5e-05 (bound 1.9e-04), F 1.3e-02 (bound 2.4e-02)
+  MOLINK double vs PathBEABF double: E 8.5e-05 (bound 1.9e-04), F 1.3e-02 (bound 2.4e-02)
+.[2026-12-16 19:16:54] sidecar launched, pid 2744984 (/home/ruigengji/openmm-ES/tests/_out/molink_m2b/once/sidecar)
+[2026-12-16 19:16:54] sidecar HELLO (open): session 1797416214268773281, resume from sidecar checkpoint step None seq 0, replaying 0 pending messages
+[2026-12-16 19:16:54] start run m2b at step 0 with sidecar (strict), segment 25 steps, update_stride 2, commit lag 1, params {}
+[2026-12-16 19:16:55] step 75/1000  version 0  2261 steps/s
+[2026-12-16 19:16:55] step 150/1000  version 1  585 steps/s
+[2026-12-16 19:16:55] step 225/1000  version 1  476 steps/s
+[2026-12-16 19:16:55] step 300/1000  version 1  421 steps/s
+[2026-12-16 19:16:56] step 375/1000  version 2  363 steps/s
+[2026-12-16 19:16:56] step 450/1000  version 2  333 steps/s
+[2026-12-16 19:16:56] step 525/1000  version 2  340 steps/s
+[2026-12-16 19:16:56] step 600/1000  version 2  311 steps/s
+[2026-12-16 19:16:57] step 675/1000  version 4  302 steps/s
+[2026-12-16 19:16:57] step 750/1000  version 4  308 steps/s
+[2026-12-16 19:16:57] step 825/1000  version 5  301 steps/s
+[2026-12-16 19:16:58] step 900/1000  version 6  302 steps/s
+[2026-12-16 19:16:58] step 975/1000  version 6  291 steps/s
+[2026-12-16 19:16:58] step 1000/1000  version 6  269 steps/s
+[2026-12-16 19:17:01] sidecar summary: waited 0.95 s in total, 0 resyncs, 0 relaunches, gone=False
+[2026-12-16 19:17:05] sidecar launched, pid 2745138 (/home/ruigengji/openmm-ES/tests/_out/molink_m2b/crash/sidecar)
+[2026-12-16 19:17:05] sidecar HELLO (open): session 1797416225237387844, resume from sidecar checkpoint step None seq 0, replaying 0 pending messages
+[2026-12-16 19:17:06] start run m2b at step 0 with sidecar (strict), segment 25 steps, update_stride 2, commit lag 1, params {}
+[2026-12-16 19:17:07] step 75/1000  version 0  2237 steps/s
+[2026-12-16 19:17:09] step 150/1000  version 1  88 steps/s
+[2026-12-16 19:17:10] sidecar summary: waited 1.52 s in total, 0 resyncs, 0 relaunches, gone=False
+[2026-12-16 19:17:11] resumed run m2b at step 150 (bias version 1) from checkpoint_150.chk
+[2026-12-16 19:17:12] sidecar launched, pid 2745260 (/home/ruigengji/openmm-ES/tests/_out/molink_m2b/crash/sidecar)
+[2026-12-16 19:17:12] sidecar HELLO (open): session 1797416232008502949, resume from sidecar checkpoint step 150 seq 11, replaying 0 pending messages
+[2026-12-16 19:17:12] step 225/1000  version 1  863 steps/s
+[2026-12-16 19:17:13] step 300/1000  version 1  292 steps/s
+[2026-12-16 19:17:13] step 375/1000  version 2  248 steps/s
+[2026-12-16 19:17:14] step 450/1000  version 2  185 steps/s
+[2026-12-16 19:17:15] step 525/1000  version 2  146 steps/s
+[2026-12-16 19:17:15] step 600/1000  version 2  152 steps/s
+[2026-12-16 19:17:16] step 675/1000  version 4  154 steps/s
+[2026-12-16 19:17:16] step 750/1000  version 4  158 steps/s
+[2026-12-16 19:17:17] step 825/1000  version 5  160 steps/s
+[2026-12-16 19:17:17] step 900/1000  version 6  158 steps/s
+[2026-12-16 19:17:17] step 975/1000  version 6  160 steps/s
+[2026-12-16 19:17:18] step 1000/1000  version 6  151 steps/s
+[2026-12-16 19:17:20] sidecar summary: waited 1.04 s in total, 0 resyncs, 0 relaunches, gone=False
+
+  2D eABF on MOLINK, MD crash + resume: |dpos| 0.0e+00, |dvel| 0.0e+00, colvar identical True; 6 table commits
+.
+molink/test_molink_geom.py 
+  periodic: |E| <= 2395.6, |F| <= 15631.4; TorchForce double vs numpy 2.0e-12; TorchForce mixed vs double: E 2.6e-03, F 1.2e-02
+  MOLINK mixed vs TorchForce double: E 6.4e-04 (bound 7.8e-03), F 4.6e-03 (bound 3.5e-02)
+  MOLINK double vs TorchForce double: E 6.4e-04 (bound 7.8e-03), F 4.6e-03 (bound 3.5e-02)
+.
+  non-periodic: |E| <= 3234.2, |F| <= 30707.7; TorchForce double vs numpy 9.1e-13; TorchForce mixed vs double: E 1.2e-03, F 1.4e-02
+  MOLINK mixed vs TorchForce double: E 2.6e-04 (bound 3.7e-03), F 2.2e-02 (bound 4.1e-02)
+  MOLINK double vs TorchForce double: E 2.6e-04 (bound 3.7e-03), F 2.2e-02 (bound 4.1e-02)
+.
+  setParameter: MOLINK 266.669209 -> 129.520854, TorchForce double 129.520861
+..[2026-12-16 19:17:43] start run m1 at step 0, segment 25 steps, params {'us_kappa_d01': 400.0, 'us_kappa_t': 30.0, 'us_at_d01': 0.5, 'us_at_t': 1.0}
+[2026-12-16 19:17:43] step 100/600  version 4  2739 steps/s
+[2026-12-16 19:17:43] step 200/600  version 8  414 steps/s
+[2026-12-16 19:17:44] step 300/600  version 12  385 steps/s
+[2026-12-16 19:17:44] step 400/600  version 16  401 steps/s
+[2026-12-16 19:17:44] step 500/600  version 20  396 steps/s
+[2026-12-16 19:17:45] step 600/600  version 24  326 steps/s
+[2026-12-16 19:17:46] start run m1 at step 0, segment 25 steps, params {'us_kappa_d01': 400.0, 'us_kappa_t': 30.0, 'us_at_d01': 0.5, 'us_at_t': 1.0}
+[2026-12-16 19:17:46] step 100/300  version 4  3381 steps/s
+[2026-12-16 19:17:47] step 200/300  version 8  323 steps/s
+[2026-12-16 19:17:47] step 300/300  version 12  360 steps/s
+[2026-12-16 19:17:48] resumed run m1 at step 300 (bias version 12) from checkpoint_300.chk
+[2026-12-16 19:17:48] step 400/600  version 16  1467 steps/s
+[2026-12-16 19:17:49] step 500/600  version 20  658 steps/s
+[2026-12-16 19:17:49] step 600/600  version 24  537 steps/s
+
+  runner: max |dpos| 0.0e+00, |dvel| 0.0e+00, colvar identical True; d01 0.500..0.999, t -1.86..2.47
+.[2026-12-16 19:17:50] start run job at step 0, segment 25 steps, params {'us_kappa_d01': 400.0, 'us_at_d01': 0.6}
+[2026-12-16 19:17:50] step 50/100  version 0  7918 steps/s
+[2026-12-16 19:17:50] step 100/100  version 0  8393 steps/s
+
+  api: identity platform {'force_backend': 'molink', 'name': 'CUDA', 'precision': 'mixed'}; run.json force_backend molink
+.
+molink/test_molink_groups.py 
+  DHFR groups: 11 group points (640 atoms in the largest), 4 COMBINE rows, module CVs 8 (coord added for the COMBINE)
+
+  DHFR group points + combine: s ranges dcom 2.81..2.83, dbig 1.49..1.5, ang 1.29..1.36, tor -2.74..-1.33, px -2.2..-2.18, pz -2.6..-2.58, coord 3.93..4.97, comb 16.9..19; |E| <= 6194.1, |F| <= 6661.0; readout vs numpy 1.3e-13; TorchForce mixed vs double: E 5.1e-03, F 3.3e-02
+  MOLINK mixed vs TorchForce double: E 3.1e-03 (bound 1.5e-02), F 8.1e-03 (bound 9.8e-02)
+  MOLINK double vs TorchForce double: E 3.1e-03 (bound 1.5e-02), F 8.1e-03 (bound 9.8e-02)
+  tor - 3.0 in -5.74..-4.33 (wrapped into [-pi, pi) by the COMBINE)
+  deterministic: 5/5 repeats bitwise equal
+.
+  split groups: 8/8 frames have a group wrapped across a cell face
+
+  split groups + combine: s ranges d 0.891..1.5, dg 0.896..1.42, a 1.05..1.86, t 0.0338..0.972, py 0.272..0.863, c -0.368..1.47; |E| <= 31.7, |F| <= 70.5; readout vs numpy 4.6e-15; TorchForce mixed vs double: E 2.8e-05, F 5.8e-05
+  MOLINK mixed vs TorchForce double: E 3.6e-06 (bound 8.4e-05), F 6.4e-06 (bound 1.7e-04)
+  MOLINK double vs TorchForce double: E 3.6e-06 (bound 8.4e-05), F 6.4e-06 (bound 1.7e-04)
+.
+  path B (d, combine) table: |E| <= 6.12; PathBMetaD mixed vs double E 4.7e-07, F 4.6e-07
+  PathBMolink mixed vs PathBMetaD double: E 4.9e-08 (bound 1.4e-06), F 1.1e-07 (bound 1.4e-06)
+  PathBMolink double vs PathBMetaD double: E 4.9e-08 (bound 1.4e-06), F 1.1e-07 (bound 1.4e-06)
+............[2026-12-16 19:18:12] start run r1 at step 0, segment 25 steps, params {'us_kappa_c': 300.0, 'us_at_c': 1.0}
+[2026-12-16 19:18:13] step 100/600  version 4  2590 steps/s
+[2026-12-16 19:18:13] step 200/600  version 8  352 steps/s
+[2026-12-16 19:18:14] step 300/600  version 12  224 steps/s
+[2026-12-16 19:18:15] step 400/600  version 16  198 steps/s
+[2026-12-16 19:18:15] step 500/600  version 20  195 steps/s
+[2026-12-16 19:18:16] step 600/600  version 24  194 steps/s
+[2026-12-16 19:18:17] start run r1 at step 0, segment 25 steps, params {'us_kappa_c': 300.0, 'us_at_c': 1.0}
+[2026-12-16 19:18:18] step 100/300  version 4  3011 steps/s
+[2026-12-16 19:18:18] step 200/300  version 8  289 steps/s
+[2026-12-16 19:18:19] step 300/300  version 12  217 steps/s
+[2026-12-16 19:18:22] resumed run r1 at step 300 (bias version 12) from checkpoint_300.chk
+[2026-12-16 19:18:22] step 400/600  version 16  1562 steps/s
+[2026-12-16 19:18:22] step 500/600  version 20  223 steps/s
+[2026-12-16 19:18:23] step 600/600  version 24  162 steps/s
+
+  runner: max |dpos| 0.0e+00, |dvel| 0.0e+00, colvar identical True
+.
+molink/test_molink_gyrate.py 
+  DHFR gyrate: s ranges rg 1.32..1.33, rgm 1.24..1.24, r 0.0884..0.0963; |E| <= 2.0, |F| <= 0.7; readout vs numpy 6.7e-16; TorchForce mixed vs double: E 7.5e-06, F 2.9e-06
+  MOLINK mixed vs TorchForce double: E 1.1e-06 (bound 2.2e-05), F 3.1e-07 (bound 8.6e-06)
+  MOLINK double vs TorchForce double: E 1.1e-06 (bound 2.2e-05), F 3.1e-07 (bound 8.6e-06)
+  deterministic: 5/5 repeats bitwise equal
+.
+  split cluster: 8/8 frames have particles wrapped to other cell faces
+
+  split cluster gyrate: s ranges g 0.796..0.811, gm 0.831..0.857; |E| <= 66.8, |F| <= 43.0; readout vs numpy 7.8e-16; TorchForce mixed vs double: E 2.5e-05, F 1.3e-05
+  MOLINK mixed vs TorchForce double: E 8.5e-06 (bound 7.6e-05), F 4.6e-06 (bound 3.9e-05)
+  MOLINK double vs TorchForce double: E 8.5e-06 (bound 7.6e-05), F 4.6e-06 (bound 3.9e-05)
+..
+  chain wider than half a box: s ranges g 2.04..2.04, gm 2.16..2.17, d 1.96..1.97; |E| <= 232.0, |F| <= 13.6; readout vs numpy 4.7e-15; TorchForce mixed vs double: E 1.4e-04, F 2.1e-05
+  MOLINK mixed vs TorchForce double: E 9.8e-06 (bound 4.2e-04), F 1.5e-06 (bound 6.3e-05)
+  MOLINK double vs TorchForce double: E 9.8e-06 (bound 4.2e-04), F 1.5e-06 (bound 6.3e-05)
+  span 6.66 nm (half box 1.50); Rg 2.0445 (old first-atom rule 1.3475)
+.
+molink/test_molink_hydration.py 
+  DHFR: W = 7023 water oxygens, L = 25 / 70
+
+  DHFR hydration: s ranges n25 9.6..14.4, n70 27..32.5, coord 0.00161..0.00176; |E| <= 143.7, |F| <= 879.7; readout vs numpy 4.6e-13; TorchForce mixed vs double: E 6.0e-04, F 1.1e-02
+  MOLINK mixed vs TorchForce double: E 5.0e-04 (bound 1.8e-03), F 1.1e-02 (bound 3.2e-02)
+  MOLINK double vs TorchForce double: E 5.0e-04 (bound 1.8e-03), F 1.1e-02 (bound 3.2e-02)
+  deterministic: 5/5 repeats bitwise equal
+.
+  edge cases (non-periodic): solvent 1 saturated by exactly one solute atom in 8/8 frames
+
+  edge cases non-periodic: s ranges n 17..26.9; |E| <= 928.1, |F| <= 1468.5; readout vs numpy 3.6e-14; TorchForce mixed vs double: E 8.4e-05, F 8.1e-04
+  MOLINK mixed vs TorchForce double: E 4.1e-05 (bound 2.5e-04), F 7.8e-04 (bound 2.4e-03)
+  MOLINK double vs TorchForce double: E 4.1e-05 (bound 2.5e-04), F 7.8e-04 (bound 2.4e-03)
+  saturated solvent 0 / 1: MOLINK force exactly 0 in 16/16 evaluations; TorchForce double |F| 0.0e+00 (floor 1e-30 in its log)
+.
+  edge cases (periodic): solvent 1 saturated by exactly one solute atom in 8/8 frames; 8/8 frames wrapped onto other cell faces
+
+  edge cases periodic: s ranges n 15.8..26.6; |E| <= 904.2, |F| <= 1215.0; readout vs numpy 9.2e-14; TorchForce mixed vs double: E 1.7e-04, F 4.6e-03
+  MOLINK mixed vs TorchForce double: E 1.7e-04 (bound 5.0e-04), F 5.0e-03 (bound 1.4e-02)
+  MOLINK double vs TorchForce double: E 1.7e-04 (bound 5.0e-04), F 5.0e-03 (bound 1.4e-02)
+  saturated solvent 0 / 1: MOLINK force exactly 0 in 16/16 evaluations; TorchForce double |F| 0.0e+00 (floor 1e-30 in its log)
+.........[2026-12-16 19:19:10] start run r1 at step 0, segment 25 steps, params {'us_kappa_n': 20.0, 'us_at_n': 3.0}
+[2026-12-16 19:19:10] step 100/600  version 4  804 steps/s
+[2026-12-16 19:19:11] step 200/600  version 8  157 steps/s
+[2026-12-16 19:19:12] step 300/600  version 12  148 steps/s
+[2026-12-16 19:19:13] step 400/600  version 16  151 steps/s
+[2026-12-16 19:19:14] step 500/600  version 20  124 steps/s
+[2026-12-16 19:19:15] step 600/600  version 24  115 steps/s
+[2026-12-16 19:19:20] start run r1 at step 0, segment 25 steps, params {'us_kappa_n': 20.0, 'us_at_n': 3.0}
+[2026-12-16 19:19:20] step 100/300  version 4  2319 steps/s
+[2026-12-16 19:19:21] step 200/300  version 8  513 steps/s
+[2026-12-16 19:19:21] step 300/300  version 12  326 steps/s
+[2026-12-16 19:19:23] resumed run r1 at step 300 (bias version 12) from checkpoint_300.chk
+[2026-12-16 19:19:23] step 400/600  version 16  1703 steps/s
+[2026-12-16 19:19:23] step 500/600  version 20  473 steps/s
+[2026-12-16 19:19:23] step 600/600  version 24  438 steps/s
+
+  runner: max |dpos| 0.0e+00, |dvel| 0.0e+00, colvar identical True; n 2.851..5.000
+.
+molink/test_molink_hydration_nlist.py 
+  DHFR list vs all pairs: 24/24 evaluations bitwise equal (max |diff| 0.0e+00); E 66.52..390.94 kJ/mol
+.
+  trajectory (DHFR mixed, list-mode Context, 1000 steps): bias group bitwise equal to all pairs at 10/10 points; n25 6.07..8.16, n70 20.28..24.87
+.
+  dynamics with DeterministicForces (DHFR mixed, 1000 steps): all pairs vs list bitwise equal at 10/10 checkpoints
+.
+  path B table over hydration: list vs all pairs bitwise equal 10/10; N 0.00..2.83
+....[2026-12-16 19:19:42] start run r1 at step 0, segment 25 steps, params {'us_kappa_n': 20.0, 'us_at_n': 3.0}
+[2026-12-16 19:19:42] step 100/600  version 4  750 steps/s
+[2026-12-16 19:19:44] step 200/600  version 8  174 steps/s
+[2026-12-16 19:19:47] step 300/600  version 12  67 steps/s
+[2026-12-16 19:19:48] step 400/600  version 16  70 steps/s
+[2026-12-16 19:19:49] step 500/600  version 20  72 steps/s
+[2026-12-16 19:19:50] step 600/600  version 24  74 steps/s
+[2026-12-16 19:19:53] start run r1 at step 0, segment 25 steps, params {'us_kappa_n': 20.0, 'us_at_n': 3.0}
+[2026-12-16 19:19:53] step 100/300  version 4  1924 steps/s
+[2026-12-16 19:19:55] step 200/300  version 8  101 steps/s
+[2026-12-16 19:19:56] step 300/300  version 12  98 steps/s
