@@ -150,6 +150,16 @@ def test_analytic_double_well_and_bookkeeping():
     last = out2["curve"][-1]
     assert last["fraction"] == 1.0 and abs(last["gpu_hours_total"] - 2.0) < 1e-9
     assert abs(last["sim_ns_total"] - 2 * (n - 1) * 50 * 0.002 / 1000) < 1e-9
+    # --fes (2026-12-15): F along x vs the exact F (shapes, mean-shifted) on 30 bins inside [-0.75, 0.75] (beyond, F > 10 kT: too few samples)
+    out3 = run([d], [sA, sB], discard=0.0, blocks=4, points=2, fes=("x", 30, (-0.75, 0.75)))
+    fx = np.array(out3["fes"]["bins"])
+    Fr = np.array([np.nan if v is None else v for v in out3["fes"]["F_runs"][0]])
+    Fx = kt * 4.0 * (fx ** 2 - 0.25) ** 2 / 0.0625 + kt * 1.0 * fx
+    dF = (Fr - Fx) - np.nanmean(Fr - Fx)
+    print(f"--fes: max|F - exact| {np.nanmax(np.abs(dF)):.3f} kJ/mol on {np.isfinite(Fr).sum()} bins")
+    assert np.isfinite(Fr).all() and out3["fes"]["F_mean"] == [None if not np.isfinite(v) else v for v in
+                                                                (Fr - np.nanmin(Fr)).tolist()]
+    assert np.nanmax(np.abs(dF)) < 1.0   # observed 0.59 (tail bins, F up to ~9 kT; bin-width error ~0.03)
 
 
 def test_rejects_overlap_and_bad_method():
@@ -290,3 +300,30 @@ def test_composite_two_opes_components():
     assert r["bias"] == "ox+oy" and r["kernels"] == {"ox": len(ox.kernels), "oy": len(oy.kernels)}
     assert abs(r["dG"] - dg_both) <= 1e-9 * max(1.0, abs(dg_both))
     assert abs(dg_x_only - r["dG"]) > 0.1   # V_oy is in the weights: 1e8 x the identity tolerance above
+
+
+@pytest.mark.parametrize("periodic", [False, True])
+def test_opes_export(tmp_path, periodic):
+    """analysis.opes_export (TODOLIST 1215 H69): the frozen OPES bias reapplied as an external bias equals
+    final_bias at every node (Catmull-Rom passes through the nodes; 1e-9 kJ/mol), 1-D non-periodic and 2-D with a
+    periodic axis."""
+    from om_sampling.analysis.opes_dg import final_bias
+    from om_sampling.analysis.opes_export import export_grid
+    from om_sampling.bias.reference import energy
+    from om_sampling.spec.bias import BiasSpec
+    cfg, name, m = _method("opes_metad", periodic)
+    periods = {c.name: c.period for c in cfg.cvs}
+    nodes = [24, 11] if periodic else [41]
+    e = export_grid(m, nodes, periods, str(tmp_path / "v.npy"))
+    b = BiasSpec(e["name"], "external", tuple(e["cvs"]), {k: e[k] for k in ("file", "grid_min", "grid_max")})
+    v = np.load(tmp_path / "v.npy")
+    assert list(v.shape) == nodes
+    lo, hi = np.array(e["grid_min"]), np.array(e["grid_max"])
+    worst = 0.0
+    for idx in np.ndindex(*v.shape):
+        x = [lo[k] + (hi[k] - lo[k]) * idx[k] / (nodes[k] if periods[e["cvs"][k]] > 0 else nodes[k] - 1)
+             for k in range(len(nodes))]
+        got = energy([b], dict(zip(e["cvs"], x)), periods)
+        worst = max(worst, abs(got - float(final_bias(m, np.array([x]))[0])))
+    print(f"  opes_export periodic={periodic}: max |external - V| at nodes {worst:.1e}")
+    assert worst < 1e-9
