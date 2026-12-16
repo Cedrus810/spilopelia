@@ -237,9 +237,25 @@ class MetaDMethod(HillsLog):
         names = [c.name for c in config.cvs]
         self.idx = [names.index(cv) for cv in b.cvs]  # the sample carries every CV of the config
         self.sigma = [float(s) for s in p["sigma"]]
-        self.height0 = float(p["height"])
         self.biasfactor = p.get("biasfactor")
         self.kbt = KB_PLUMED * float(p["temperature"]) if "temperature" in p else None
+        self.damp = float(p.get("dampfactor", 0.0))          # PLUMED DAMPFACTOR (TODOLIST 1215 H115)
+        self.calc_max_bias = bool(p.get("calc_max_bias", False))
+        self.max_bias = 0.0
+        self.acceleration = bool(p.get("acceleration", False))   # PLUMED ACCELERATION (TODOLIST 1215 H116)
+        self.acc, self.acc_step, self.mean_acc = 0.0, None, 1.0
+        if "tau" in p:              # PLUMED MetaD TAU (TODOLIST 1215 H114): height from tau, timestep and PACE
+            dt = (config.extra.get("run") or {}).get("timestep_ps")
+            if dt is None:
+                raise ValueError(f"metad {b.name}: tau needs run.timestep_ps in the config")
+            if self.biasfactor is not None:
+                g = float(self.biasfactor)
+                self.height0 = ((self.kbt * (g - 1.0)) / float(p["tau"]) if g != 1.0 else self.kbt / float(p["tau"])) \
+                    * float(dt) * int(p["pace"])
+            else:                   # damped only
+                self.height0 = (self.kbt * self.damp) / float(p["tau"]) * float(dt) * int(p["pace"])
+        else:
+            self.height0 = float(p["height"])
         self.welltemp = self.biasfactor is not None
         self.grid_args = (list(p["grid_min"]), list(p["grid_max"]), [int(n) for n in p["grid_bin"]],
                           [period[cv] > 0 for cv in b.cvs])
@@ -247,16 +263,24 @@ class MetaDMethod(HillsLog):
         if self.interval is not None and period[b.cvs[0]] > 0:
             raise ValueError(f"metad {b.name}: interval cannot be used with a periodic CV (as PLUMED)")
         self.grid = PlumedGrid(*self.grid_args)
+        self.calc_rct = bool(p.get("calc_rct", False))      # PLUMED CALC_RCT (TODOLIST 1215 H109)
+        self.rct_every = int(p["pace"]) * int(p.get("rct_ustride", 1))
+        self.rct = 0.0
         self.hills = []          # [step, time_ps, center, height, walker]
         self.new_hills = []      # hills deposited since the worker last collected them (for the HILLS log)
 
     def height(self, center) -> float:
-        if not self.welltemp:
-            return self.height0
-        v = self.grid.get_value(center)
-        if self.biasfactor > 1.0:
-            return self.height0 * math.exp(-v / (self.kbt * (self.biasfactor - 1.0)))
-        return self.height0 * math.exp(-v / self.kbt)
+        """PLUMED MetaD::getHeight: well-tempering, then DAMPFACTOR."""
+        h = self.height0
+        if self.welltemp:
+            v = self.grid.get_value(center)
+            if self.biasfactor > 1.0:
+                h = self.height0 * math.exp(-v / (self.kbt * (self.biasfactor - 1.0)))
+            else:
+                h = self.height0 * math.exp(-v / self.kbt)
+        if self.damp > 0.0:
+            h *= math.exp(-float(self.grid.value.max()) / (self.kbt * self.damp))
+        return h
 
     def on_sample(self, sample: dict) -> None:
         """Single walker (or async multi-walker: each walker's hill as its sample arrives)."""
@@ -267,6 +291,17 @@ class MetaDMethod(HillsLog):
         the grid before any hill of this round is added, then the hills are added in the order given (walker order).
         rescale: reproduce the WALKERS_MPI round trip of the WT height through h * gamma/(gamma - 1) and back
         (all_height * fact), which can change it by an ulp; PLUMED does it only with WALKERS_MPI."""
+        if self.acceleration:       # PLUMED MetaD::calculate, before this step's hill; the first step only sets the origin
+            for s in samples:
+                if int(s.get("walker_id", 0)) != 0:
+                    continue
+                st = int(s["step"])
+                if self.acc_step is not None and st > self.acc_step:
+                    c = [self.grid.bring_back(k, float(s["cv"][i])) for k, i in enumerate(self.idx)]
+                    ene = 0.0 if (self.welltemp and self.biasfactor == 1.0) else self.grid.get_value(c)
+                    self.acc += (st - self.acc_step) * math.exp(ene / self.kbt)
+                    self.mean_acc = self.acc / st
+                self.acc_step = st
         dep = [s for s in samples if s["update"] and not s["initial"]]
         if not dep:
             return
@@ -283,18 +318,43 @@ class MetaDMethod(HillsLog):
             self.grid.add_hill(rec[2], self.sigma, rec[3], self.interval)
             self.hills.append(rec)
             self.new_hills.append(rec)
+        if self.calc_rct and recs and recs[-1][0] % self.rct_every == 0:
+            self.compute_rct()
+        if self.calc_max_bias and recs:
+            self.max_bias = float(self.grid.value.max())
+
+    def compute_rct(self) -> float:
+        """PLUMED MetaD::computeReweightingFactor on the grid nodes (all of them, PLUMED's index order)."""
+        if self.welltemp and self.biasfactor == 1.0:
+            self.rct = 0.0
+            return self.rct
+        if self.welltemp:
+            mbf, mbfv = self.biasfactor / (self.biasfactor - 1.0) / self.kbt, 1.0 / (self.biasfactor - 1.0) / self.kbt
+        else:
+            mbf, mbfv = 1.0 / self.kbt, 0.0
+        v = self.grid.value
+        vmax = float(v.max())
+        z0 = float(np.exp(mbf * (v - vmax)).sum())
+        zv = float(np.exp(mbfv * (v - vmax)).sum())
+        self.rct = self.kbt * math.log(z0 / zv) + vmax
+        return self.rct
 
     def prepare(self, step: int) -> dict:
         return {self.bias.name: self.grid.table_values()}
 
     def summary(self, target: dict) -> dict:
         """What the results log keeps instead of the full table."""
-        return {"hills": len(self.hills), "table_points": len(target[self.bias.name])}
+        return {"hills": len(self.hills), "table_points": len(target[self.bias.name]),
+                **({"rct": self.rct} if self.calc_rct else {}),
+                **({"max_bias": self.max_bias} if self.calc_max_bias else {}),
+                **({"acc": self.mean_acc} if self.acceleration else {})}
 
     def on_commit(self, msg: dict) -> None:
         pass
 
     def state(self) -> dict:
+        if self.acceleration:
+            return {"hills": self.hills, "acc": [self.acc, self.acc_step, self.mean_acc]}
         return {"hills": self.hills}
 
     def load(self, state: dict) -> None:
@@ -305,3 +365,9 @@ class MetaDMethod(HillsLog):
             self.grid.add_hill(center, self.sigma, h, self.interval)
             self.hills.append([step, t, list(center), h, rec[4] if len(rec) > 4 else 0])
         self.new_hills = []
+        if self.calc_rct:            # PLUMED recomputes c(t) on a restart
+            self.compute_rct()
+        if self.calc_max_bias:
+            self.max_bias = float(self.grid.value.max())
+        if self.acceleration and state.get("acc") is not None:
+            self.acc, self.acc_step, self.mean_acc = float(state["acc"][0]), state["acc"][1], float(state["acc"][2])

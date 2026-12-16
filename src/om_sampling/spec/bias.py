@@ -4,7 +4,35 @@ Kinds and energies (PLUMED semantics; d = diff(s, at), wrapped for periodic CVs)
   harmonic    0.5 * kappa * d^2                                   (RESTRAINT, SLOPE=0)
   upper_wall  kappa * ((d + offset) / eps)^exp   if (d + offset) > 0   (UPPER_WALLS)
   lower_wall  kappa * (-(d - offset) / eps)^exp  if (d - offset) < 0   (LOWER_WALLS)
-Each term acts on one CV; a bias with several CVs is the sum of its per-CV terms.
+  abmd        PLUMED ABMD (ratchet, 2026-12-16, TODOLIST 1215 H17): per CV rho = d^2 (d = diff(s, at), at = TO),
+              E = 0.5 * kappa * (rho - rhomin)^2 if rho > rhomin, else 0; rhomin = the smallest rho seen so far, kept by
+              the Sidecar method "abmd" from the boundary samples and sent as the global parameter
+              "<bias>_rhomin_<cv>" (initially 1e30: no force until the first sample). rhomin changes at segment
+              boundaries only (PLUMED updates it every step): the piecewise-constant version, as update_schedule.
+              kappa and at are global parameters as for harmonic; no update_schedule; TorchForce leg only.
+  flat_bottom 0.5 * kappa * (|d| - width)^2 if |d| > width, else 0 (a flat-bottom harmonic: PLUMED UPPER_WALLS AT=at+w
+              plus LOWER_WALLS AT=at-w with EXP=2, KAPPA=kappa/2); "width" (>= 0, per CV, constant); kappa / at global
+              parameters and update_schedule as harmonic; 2026-12-16, TODOLIST 1215 H73. TorchForce leg.
+  linear      kappa * d   (PLUMED RESTRAINT with KAPPA=0 and SLOPE=kappa: a constant force -kappa along the CV, e.g.
+              constant-force pulling; kappa / at global parameters, update_schedule allowed as for harmonic;
+              2026-12-16, TODOLIST 1215 H24)
+  funnel      cvs (z, r) = (position along the funnel axis, distance from it; e.g. axis_projection proj / ext):
+              R(z) = r_cyl + max(z_cc - z, 0) tan(alpha) (a cone that narrows to a cylinder of radius r_cyl at z_cc),
+              E = 0.5 * kappa * (r - R(z))^2 if r > R(z), else 0 (the funnel restraint of funnel metadynamics,
+              Limongelli et al. PNAS 110, 6358 (2013), in its cone + cylinder form). kappa is the global parameter
+              "<bias>_kappa_<r>"; z_cc (nm), alpha (rad, 0 < alpha < pi/2) and r_cyl (nm, >= 0) are constants. No
+              update_schedule; TorchForce leg only (2026-12-15, TODOLIST 1215).
+  external    PLUMED EXTERNAL (2026-12-16, TODOLIST 1215 H35): a fixed bias on a grid of 1 or 2 CVs, E = kappa * V(s);
+              "values" (nested list, shape (n_0[, n_1]), kJ/mol; values[i0][i1] at (grid_min_0 + i0 dx_0, ...)) or "file"
+              (a .npy array of that shape), "grid_min" / "grid_max" per CV ("-pi" / "pi" accepted); a non-periodic axis
+              has n nodes with both ends (dx = (max - min) / (n - 1)); a periodic axis must span exactly its period and
+              omits the repeated end node (dx = period / n). "scale" (default 1) is kappa, the global parameter
+              "<bias>_kappa_<first cv>" (switch the bias on / off or rescale it, e.g. -1 to bias with -F). V between
+              nodes: Catmull-Rom cubic per axis, tensor product in 2-D (C1; no derivative input needed, unlike
+              PLUMED's spline; the indices next to a non-periodic edge are clamped). Outside a non-periodic axis s is
+              clamped to the grid (the edge value, no force along that axis; PLUMED stops instead). No update_schedule;
+              TorchForce leg only.
+Each term acts on one CV; a bias with several CVs is the sum of its per-CV terms (external: one term on all its CVs).
 
 kappa and at are OpenMM global parameters named "<bias>_<kappa|at>_<cv>"; they can be changed between step segments
 (Context.setParameter), which is how umbrella windows and time-dependent restraints are driven. exp/eps/offset are
@@ -17,11 +45,24 @@ With segment length n = 1 this is MOVINGRESTRAINT; with n > 1 it is its piecewis
 
 metad (Phase 3, path B, PLUMED METAD with GRID_*; semantics in sidecar/methods/metad.py, timing in
 docs/physics_contract.md §5). Parameters:
-  sigma [per CV], height (kJ/mol), pace (steps; must equal segment_steps * update_stride of the run),
+  sigma [per CV], height (kJ/mol) or tau (ps; 2026-12-16, TODOLIST 1215 H114: PLUMED TAU, well-tempered only:
+  height = kT (gamma - 1) / tau * run.timestep_ps * pace, gamma = 1: kT / tau * dt * pace; the Sidecar method derives
+  it from the config's run.timestep_ps), pace (steps; must equal segment_steps * update_stride of the run),
   biasfactor (optional: well-tempered), temperature (K; required with biasfactor),
   grid_min / grid_max [per CV; "-pi" / "pi" accepted], grid_bin [per CV],
   interval [lo, hi] (optional; PLUMED METAD INTERVAL: one non-periodic CV, grid_min <= lo < hi <= grid_max; outside
-  [lo, hi] the bias is its value at the nearest limit and its force is 0, hills are still deposited).
+  [lo, hi] the bias is its value at the nearest limit and its force is 0, hills are still deposited),
+  calc_rct (bool) + rct_ustride (optional int, default 1) (2026-12-16, TODOLIST 1215 H109: PLUMED CALC_RCT, needs
+  temperature: c(t) = kT ln(sum exp(gamma/(gamma-1) V/kT) / sum exp(V/((gamma-1) kT))) + max V over the grid nodes
+  (non-well-tempered: exponents V/kT and 0), recomputed after a deposition at steps that are multiples of
+  pace * rct_ustride and on a restart; in the results log summary as "rct"),
+  dampfactor (optional > 0, needs temperature; 2026-12-16, TODOLIST 1215 H115: PLUMED DAMPFACTOR, every height times
+  exp(-max V over the grid nodes / (kT dampfactor)), on top of well-tempering if any; with tau and no biasfactor:
+  height = kT dampfactor / tau * dt * pace), calc_max_bias (bool, H115: PLUMED CALC_MAX_BIAS, max V over the grid
+  nodes after each deposition and on a restart; summary "max_bias"), acceleration (bool, needs temperature; H116:
+  PLUMED ACCELERATION, the running mean <exp(V(s)/kT)> = sum over samples after the first of (step - previous
+  sample's step) exp(V(s, before that sample's hill)/kT) / step; every sample counts, not only the depositing ones;
+  walker 0's samples when there are several; summary "acc"; kept in the Sidecar state).
 A periodic CV needs the grid [-pi, pi]; a non-periodic CV leaving the grid stops the run (as PLUMED), see
 docs/physics_contract.md §5.
 It has no global parameters and no update_schedule: its state (the hills) lives in the Sidecar and reaches the MD as a
@@ -32,10 +73,16 @@ decisions P1-P4 2026-10-19). Parameters (PLUMED keyword in lower case):
   sigma [per CV] (fixed initial widths; SIGMA=ADAPTIVE is not supported, P1), barrier (kJ/mol), pace (steps; =
   segment_steps * update_stride), temperature (K, required: PLUMED's kB),
   optional: biasfactor (> 1 or "inf"; default barrier / kT), epsilon, kernel_cutoff, compression_threshold (default 1,
-  0 = no compression), sigma_min [per CV], fixed_sigma, no_zed, recursive_merge_off (booleans),
+  0 = no compression), sigma_min [per CV], fixed_sigma, no_zed, recursive_merge_off, calc_work (booleans; calc_work
+  2026-12-16, TODOLIST 1215 H107: PLUMED CALC_WORK, the accumulated V_new(s) - V_old(s) at each deposition, per walker,
+  from 0 at every (re)start as PLUMED; in the results log summary and the deposition diagnostics),
+  extra_bias [names] (2026-12-16, TODOLIST 1215 H108: PLUMED EXTRA_BIAS; static biases of the same config, without
+  update_schedule, whose energy at the sample's CVs (spec values of kappa / at, bias.reference.energy) is added to V in
+  the log-weight of each deposition),
   grid_min / grid_max [per CV], grid_bin [per CV]: the path B table (P3; PLUMED's OPES has no grid). Same table rules
   as metad (periodic CVs need [-pi, pi]; non-periodic: clamp, a readout outside the grid stops the run; no mixing).
-Not supported (P2): NLIST, EXCLUDED_REGION, EXTRA_BIAS, CALC_WORK, EXPLORE, several walkers.
+Not supported (P2): NLIST, EXPLORE (as opes_explore instead), WALKERS_MPI (several walkers go through the
+runtime instead).
 
 opes_expanded (path B, PLUMED OPES_EXPANDED with one ECV_UMBRELLAS_LINE; semantics in sidecar/methods/opes_expanded.py,
 design docs/design_opes_expanded.md, EX1-EX6 drafted by Claude with the user's authorisation 2026-11-18). Parameters:
@@ -73,7 +120,9 @@ from dataclasses import dataclass, field
 
 from .cv import NAME_RE
 
-STATIC_KINDS = ("harmonic", "upper_wall", "lower_wall")   # path A: one TorchForce, global parameters
+STATIC_KINDS = ("harmonic", "upper_wall", "lower_wall", "funnel", "abmd", "linear", "external", "flat_bottom")
+ABMD_RHOMIN0 = 1.0e30                     # abmd's rhomin before the Sidecar's first sample: no force   # path A: one TorchForce, global parameters
+FUNNEL_PARAMETERS = ("kappa", "z_cc", "alpha", "r_cyl")   # funnel (2026-12-15, TODOLIST 1215): see the module docstring
 METAD_KINDS = ("metad",)                                   # path B: CustomCVForce + table, state in the Sidecar
 OPES_KINDS = ("opes_metad",)                               # path B as metad; state (kernels) in the Sidecar
 OPES_EXPLORE_KINDS = ("opes_explore",)                     # path B as opes; estimates the target itself (docs/design_opes_explore.md)
@@ -82,10 +131,15 @@ OPES_EXPANDED_KINDS = ("opes_expanded",)                   # path B: umbrella-li
 VES_KINDS = ("ves",)                                       # path B: V = sum a_i f_i(s) tabulated (docs/design_ves.md)
 TABLE_KINDS = METAD_KINDS + OPES_KINDS + OPES_EXPLORE_KINDS + PBMETAD_KINDS + VES_KINDS + OPES_EXPANDED_KINDS  # biases committed as a path B table
 EABF_KINDS = ("eabf",)                                     # path B with an extended variable (PathBEABF)
-BIAS_KINDS = STATIC_KINDS + TABLE_KINDS + EABF_KINDS
+LOWRANK_KINDS = ("lowrank_opes",)                          # local-frame low-rank OPES (docs/design_lowrank_opes.md)
+BIAS_KINDS = STATIC_KINDS + TABLE_KINDS + EABF_KINDS + LOWRANK_KINDS
+LOWRANK_DEFAULTS = {"rank": 8, "clusters": 4, "basis_n": 51, "basis_width": 0.1, "basis_lo": -2.5, "basis_hi": 2.5,
+                    "reservoir": 2048, "em_sweeps": 10, "prior": 1e-8, "frame_every": 50, "seed": 20261207,
+                    "subspace": None}   # subspace dz: readout-as-bias (docs/design_lowrank_opes.md 子空间模式)
 METAD_PER_CV = ("sigma", "grid_min", "grid_max", "grid_bin")
 METAD_SCALARS = ("height", "pace", "biasfactor", "temperature")
-METAD_OPTIONAL = ("interval",)
+METAD_OPTIONAL = ("interval", "calc_rct", "rct_ustride", "tau", "dampfactor", "calc_max_bias",
+                  "acceleration")   # H109 / H114 / H115 / H116   # calc_rct / rct_ustride 2026-12-16 (H109)
 PBMETAD_SCALARS = ("height", "pace", "temperature", "biasfactor")
 OPES_EXPANDED_PER_CV = ("cv_min", "cv_max", "grid_min", "grid_max", "grid_bin")
 OPES_EXPANDED_SCALARS = ("sigma", "pace", "temperature", "spacing", "add_p0", "barrier", "observation_steps")
@@ -93,10 +147,11 @@ VES_PER_CV = ("basis", "order", "basis_min", "basis_max", "grid_bin")
 VES_SCALARS = ("pace", "temperature", "stepsize", "target", "biasfactor", "targetdist_stride")
 OPES_PER_CV = ("sigma", "grid_min", "grid_max", "grid_bin")
 OPES_REQUIRED = ("barrier", "pace", "temperature")
-OPES_OPTIONAL = ("biasfactor", "epsilon", "kernel_cutoff", "compression_threshold", "sigma_min")
-OPES_FLAGS = ("fixed_sigma", "no_zed", "recursive_merge_off")
-OPES_UNSUPPORTED = ("adaptive_sigma_stride", "nlist", "nlist_parameters", "nlist_pace_reset", "excluded_region",
-                    "extra_bias", "calc_work", "explore", "walkers_mpi")
+OPES_OPTIONAL = ("biasfactor", "epsilon", "kernel_cutoff", "compression_threshold", "sigma_min", "excluded_region",
+                 "extra_bias")   # extra_bias 2026-12-16 (TODOLIST 1215 H108)
+OPES_FLAGS = ("fixed_sigma", "no_zed", "recursive_merge_off", "calc_work")   # calc_work 2026-12-16 (H107)
+OPES_UNSUPPORTED = ("adaptive_sigma_stride", "nlist", "nlist_parameters", "nlist_pace_reset",
+                    "explore", "walkers_mpi")
 OPES_EXPLORE_UNSUPPORTED = ("adaptive_sigma_stride", "nlist", "nlist_parameters", "nlist_pace_reset",
                             "excluded_region", "extra_bias", "calc_work", "walkers_mpi", "fixed_sigma")
 GLOBAL_PARAMETERS = ("kappa", "at")
@@ -142,14 +197,29 @@ class BiasSpec:
         if self.kind in EABF_KINDS:
             self._init_eabf(n)
             return
+        if self.kind in LOWRANK_KINDS:
+            self._init_lowrank(n)
+            return
+        if self.kind == "funnel":
+            self._init_funnel(n)
+            return
+        if self.kind == "external":
+            self._init_external(n)
+            return
+        if self.kind == "abmd" and self.update_schedule:
+            raise ValueError(f"bias {self.name}: abmd takes no update_schedule (rhomin comes from the Sidecar)")
         p = dict(self.parameters)
-        allowed = set(GLOBAL_PARAMETERS) | (set(WALL_CONSTANTS) if self.kind != "harmonic" else set())
+        nowall = ("harmonic", "abmd", "linear", "flat_bottom")
+        allowed = set(GLOBAL_PARAMETERS) | (set(WALL_CONSTANTS) if self.kind not in nowall else set())
+        if self.kind == "flat_bottom":
+            allowed.add("width")
+            p.setdefault("width", 0.0)
         if set(p) - allowed:
             raise ValueError(f"bias {self.name}: unknown parameters {sorted(set(p) - allowed)}")
         for k in GLOBAL_PARAMETERS:
             if k not in p:
                 raise ValueError(f"bias {self.name}: missing {k}")
-        if self.kind != "harmonic":
+        if self.kind not in nowall:
             for k, v in WALL_CONSTANTS.items():
                 p.setdefault(k, [v] * n)
         for k in list(p):
@@ -158,7 +228,9 @@ class BiasSpec:
             if len(v) != n:
                 raise ValueError(f"bias {self.name}: {k} has {len(v)} values for {n} cvs")
             p[k] = tuple(float(x) for x in v)
-        if self.kind != "harmonic" and any(e <= 0 for e in p["eps"]):
+        if self.kind == "flat_bottom" and any(not (w >= 0) for w in p["width"]):
+            raise ValueError(f"bias {self.name}: flat_bottom width must be >= 0")
+        if self.kind not in nowall and any(e <= 0 for e in p["eps"]):
             raise ValueError(f"bias {self.name}: eps must be > 0")
         object.__setattr__(self, "parameters", p)
         knots = []
@@ -186,7 +258,9 @@ class BiasSpec:
         unknown = set(p) - set(METAD_PER_CV) - set(METAD_SCALARS) - set(METAD_OPTIONAL)
         if unknown:
             raise ValueError(f"bias {self.name}: unknown metad parameters {sorted(unknown)}")
-        missing = [k for k in METAD_PER_CV + ("height", "pace") if k not in p]
+        if ("height" in p) == ("tau" in p):              # PLUMED: at least one and at most one of HEIGHT / TAU
+            raise ValueError(f"bias {self.name}: metad needs exactly one of height (kJ/mol) and tau (ps)")
+        missing = [k for k in METAD_PER_CV + ("pace",) if k not in p]
         if missing:
             raise ValueError(f"bias {self.name}: metad needs {missing}")
         out = {}
@@ -198,7 +272,14 @@ class BiasSpec:
             if k == "grid_bin" and any(float(x) != int(float(x)) for x in v):
                 raise ValueError(f"bias {self.name}: grid_bin must be integers, got {v}")
             out[k] = tuple(int(float(x)) for x in v) if k == "grid_bin" else tuple(_number(x) for x in v)
-        out["height"] = float(p["height"])
+        if "tau" in p:                                   # TODOLIST 1215 H114: the method derives the height
+            out["tau"] = float(p["tau"])
+            if not (math.isfinite(out["tau"]) and out["tau"] > 0) or (p.get("biasfactor") is None
+                                                                        and p.get("dampfactor") is None):
+                raise ValueError(f"bias {self.name}: tau must be finite > 0 (ps) and needs biasfactor or dampfactor "
+                                 "(PLUMED: TAU only makes sense in well-tempered or damped metadynamics)")
+        else:
+            out["height"] = float(p["height"])
         out["pace"] = int(p["pace"])
         if "biasfactor" in p and p["biasfactor"] is not None:
             out["biasfactor"] = float(p["biasfactor"])
@@ -208,7 +289,7 @@ class BiasSpec:
                 raise ValueError(f"bias {self.name}: well-tempered metad needs temperature")
         if "temperature" in p:
             out["temperature"] = float(p["temperature"])
-        if any(s <= 0 for s in out["sigma"]) or out["height"] <= 0 or out["pace"] < 1:
+        if any(s <= 0 for s in out["sigma"]) or out.get("height", 1.0) <= 0 or out["pace"] < 1:
             raise ValueError(f"bias {self.name}: sigma, height and pace must be > 0")
         if any(b < 1 for b in out["grid_bin"]) or any(hi <= lo for lo, hi in zip(out["grid_min"], out["grid_max"])):
             raise ValueError(f"bias {self.name}: grid_bin >= 1 and grid_max > grid_min required")
@@ -225,6 +306,35 @@ class BiasSpec:
                 raise ValueError(f"bias {self.name}: interval needs grid_min <= lo < hi <= grid_max, got [{lo}, {hi}] "
                                  f"on the grid [{out['grid_min'][0]}, {out['grid_max'][0]}]")
             out["interval"] = (lo, hi)
+        if p.get("dampfactor") is not None:        # PLUMED METAD DAMPFACTOR (TODOLIST 1215 H115)
+            df = float(p["dampfactor"])
+            if not (math.isfinite(df) and df > 0) or "temperature" not in out:
+                raise ValueError(f"bias {self.name}: dampfactor must be finite > 0 and needs temperature")
+            out["dampfactor"] = df
+        if p.get("acceleration") is not None:      # PLUMED METAD ACCELERATION (TODOLIST 1215 H116)
+            if not isinstance(p["acceleration"], bool):
+                raise ValueError(f"bias {self.name}: acceleration must be true or false")
+            if p["acceleration"]:
+                if "temperature" not in out:
+                    raise ValueError(f"bias {self.name}: acceleration needs temperature")
+                out["acceleration"] = True
+        if p.get("calc_max_bias") is not None:
+            if not isinstance(p["calc_max_bias"], bool):
+                raise ValueError(f"bias {self.name}: calc_max_bias must be true or false")
+            if p["calc_max_bias"]:
+                out["calc_max_bias"] = True
+        if p.get("calc_rct") is not None:          # PLUMED METAD CALC_RCT / RCT_USTRIDE (TODOLIST 1215 H109)
+            if not isinstance(p["calc_rct"], bool):
+                raise ValueError(f"bias {self.name}: calc_rct must be true or false")
+            if p["calc_rct"]:
+                if "temperature" not in out:
+                    raise ValueError(f"bias {self.name}: calc_rct needs temperature")
+                out["calc_rct"] = True
+        if p.get("rct_ustride") is not None:
+            us = p["rct_ustride"]
+            if isinstance(us, bool) or not isinstance(us, int) or us < 1 or not out.get("calc_rct"):
+                raise ValueError(f"bias {self.name}: rct_ustride is an integer >= 1 and needs calc_rct")
+            out["rct_ustride"] = us
         object.__setattr__(self, "parameters", out)
 
     def _init_opes_expanded(self, n: int) -> None:
@@ -416,6 +526,21 @@ class BiasSpec:
         for k in ("epsilon", "kernel_cutoff", "compression_threshold"):
             if p.get(k) is not None:
                 out[k] = float(p[k])
+        if p.get("extra_bias") is not None:       # PLUMED EXTRA_BIAS (TODOLIST 1215 H108): names, checked by the method
+            eb = p["extra_bias"]
+            if isinstance(eb, str) or not eb or not all(isinstance(n, str) for n in eb):
+                raise ValueError(f"bias {self.name}: extra_bias is a non-empty list of bias names")
+            out["extra_bias"] = tuple(eb)
+        if p.get("excluded_region") is not None:   # OPES flooding (2026-12-16, TODOLIST 1215 H18): [[cv, lo, hi], ...]
+            box = []
+            for e in p["excluded_region"]:
+                if not (isinstance(e, (list, tuple)) and len(e) == 3 and isinstance(e[0], str)
+                        and float(e[1]) < float(e[2])):
+                    raise ValueError(f"bias {self.name}: excluded_region entries are [cv, lo, hi] with lo < hi, got {e!r}")
+                box.append((e[0], float(e[1]), float(e[2])))
+            if not box:
+                raise ValueError(f"bias {self.name}: excluded_region is empty")
+            out["excluded_region"] = tuple(box)
         for k in OPES_FLAGS:
             if p.get(k) is not None:
                 if not isinstance(p[k], bool):
@@ -435,6 +560,47 @@ class BiasSpec:
             opes_constants(out)
         except ValueError as e:
             raise ValueError(f"bias {self.name}: {e}") from None
+        object.__setattr__(self, "parameters", out)
+
+    def _init_lowrank(self, n: int) -> None:
+        """lowrank_opes (docs/design_lowrank_opes.md §3.1): barrier, temperature, pace, scale (one per CV),
+        freeze_after (steps); optional biasfactor, epsilon and LOWRANK_DEFAULTS. No grid, any number of CVs."""
+        p = dict(self.parameters)
+        allowed = {"barrier", "temperature", "pace", "scale", "freeze_after", "biasfactor", "epsilon",
+                   "subspace_estimator", "subspace_W", *LOWRANK_DEFAULTS}   # optional keys, not in the defaults
+        if set(p) - allowed:
+            raise ValueError(f"bias {self.name}: unknown lowrank_opes parameters {sorted(set(p) - allowed)}")
+        missing = [k for k in ("barrier", "temperature", "pace", "scale", "freeze_after") if k not in p]
+        if missing:
+            raise ValueError(f"bias {self.name}: lowrank_opes needs {missing}")
+        out = dict(LOWRANK_DEFAULTS)
+        out.update({k: v for k, v in p.items() if v is not None})
+        sc = out["scale"]
+        sc = [sc] * n if isinstance(sc, (int, float)) else list(sc)
+        if len(sc) != n:
+            raise ValueError(f"bias {self.name}: scale has {len(sc)} values for {n} cvs")
+        out["scale"] = tuple(float(x) for x in sc)
+        for k in ("rank", "clusters", "basis_n", "reservoir", "em_sweeps", "frame_every", "seed", "pace",
+                  "freeze_after"):
+            out[k] = int(out[k])
+        for k in ("barrier", "temperature", "basis_width", "basis_lo", "basis_hi", "prior"):
+            out[k] = float(out[k])
+        if out["rank"] % out["clusters"]:
+            raise ValueError(f"bias {self.name}: rank must be a multiple of clusters")
+        if out["subspace"] is not None:
+            out["subspace"] = int(out["subspace"])
+            if not 1 <= out["subspace"] < n:
+                raise ValueError(f"bias {self.name}: subspace must be in 1 .. {n - 1} (number of cvs - 1)")
+        if out.get("subspace_estimator") not in (None, "cdiff", "lda"):   # optional (2026-12-10, slow_subspace.py)
+            raise ValueError(f"bias {self.name}: subspace_estimator must be 'cdiff' or 'lda'")
+        if out.get("subspace_W") is not None:   # optional fixed W (2026-12-12, asked by IBS-OPES): dz rows x n cvs
+            if out["subspace"] is None:
+                raise ValueError(f"bias {self.name}: subspace_W needs subspace")
+            W = [[float(x) for x in row] for row in out["subspace_W"]]
+            if len(W) != out["subspace"] or any(len(r) != n for r in W):
+                raise ValueError(f"bias {self.name}: subspace_W must be {out['subspace']} rows x {n} values "
+                                 f"(subspace x number of cvs)")
+            out["subspace_W"] = tuple(tuple(r) for r in W)
         object.__setattr__(self, "parameters", out)
 
     def _init_opes_explore(self, n: int) -> None:
@@ -602,10 +768,64 @@ class BiasSpec:
     def global_name(self, param: str, cv: str) -> str:
         return f"{self.name}_{param}_{cv}"
 
+    def _init_external(self, n: int) -> None:
+        p = dict(self.parameters)
+        if self.update_schedule:
+            raise ValueError(f"bias {self.name}: external takes no update_schedule")
+        if n not in (1, 2):
+            raise ValueError(f"bias {self.name}: external grids have 1 or 2 CVs, got {n}")
+        unknown = set(p) - {"values", "file", "grid_min", "grid_max", "scale"}
+        if unknown:
+            raise ValueError(f"bias {self.name}: unknown external parameters {sorted(unknown)}")
+        if ("values" in p) == ("file" in p):
+            raise ValueError(f"bias {self.name}: external needs exactly one of values / file")
+        out = {}
+        for k in ("grid_min", "grid_max"):
+            v = p.get(k)
+            v = [v] * n if isinstance(v, (int, float, str)) else list(v or [])
+            if len(v) != n:
+                raise ValueError(f"bias {self.name}: {k} has {len(v)} values for {n} cvs")
+            out[k] = tuple(_number(x) for x in v)
+        if any(not (a < b) for a, b in zip(out["grid_min"], out["grid_max"])):
+            raise ValueError(f"bias {self.name}: grid_min < grid_max needed on every axis")
+        if "values" in p:
+            import numpy as np
+            arr = np.asarray(p["values"], dtype=np.float64)
+            if arr.ndim != n or min(arr.shape) < 2 or not np.isfinite(arr).all():
+                raise ValueError(f"bias {self.name}: values must be a finite {n}-D array with >= 2 nodes per axis")
+            out["values"] = arr.tolist()
+        else:
+            out["file"] = str(p["file"])
+        out["kappa"] = float(p.get("scale", 1.0))
+        object.__setattr__(self, "parameters", out)
+
+    def _init_funnel(self, n: int) -> None:
+        p = dict(self.parameters)
+        if n != 2:
+            raise ValueError(f"bias {self.name}: funnel takes cvs (z, r), got {n}")
+        if self.update_schedule:
+            raise ValueError(f"bias {self.name}: funnel takes no update_schedule")
+        if set(p) != set(FUNNEL_PARAMETERS):
+            raise ValueError(f"bias {self.name}: funnel needs exactly {FUNNEL_PARAMETERS}, got {sorted(p)}")
+        p = {k: float(p[k][0] if isinstance(p[k], (list, tuple)) else p[k]) for k in FUNNEL_PARAMETERS}
+        if not all(math.isfinite(v) for v in p.values()) or p["kappa"] < 0 or p["r_cyl"] < 0 \
+                or not 0 < p["alpha"] < math.pi / 2:
+            raise ValueError(f"bias {self.name}: funnel needs kappa >= 0, r_cyl >= 0, 0 < alpha < pi/2 (finite)")
+        object.__setattr__(self, "parameters", p)
+
     def global_parameters(self) -> dict:
         """{global name: initial value} for kappa and at of every CV, in a fixed order ({} for metad)."""
         if self.kind in TABLE_KINDS + EABF_KINDS:
             return {}
+        if self.kind == "funnel":
+            return {self.global_name("kappa", self.cvs[1]): self.parameters["kappa"]}
+        if self.kind == "external":
+            return {self.global_name("kappa", self.cvs[0]): self.parameters["kappa"]}
+        if self.kind == "abmd":
+            out = {self.global_name(k, cv): self.parameters[k][i] for k in GLOBAL_PARAMETERS
+                   for i, cv in enumerate(self.cvs)}
+            out.update({self.global_name("rhomin", cv): ABMD_RHOMIN0 for cv in self.cvs})
+            return out
         return {self.global_name(k, cv): self.parameters[k][i] for k in GLOBAL_PARAMETERS for i, cv in enumerate(self.cvs)}
 
     def scheduled_values(self, step: int) -> dict:
@@ -637,6 +857,8 @@ class BiasSpec:
     def to_dict(self) -> dict:
         d = {"name": self.name, "kind": self.kind, "cvs": list(self.cvs)}
         d.update({k: list(v) if isinstance(v, tuple) else v for k, v in self.parameters.items()})
+        if self.kind == "external":                   # kappa is the "scale" input
+            d["scale"] = d.pop("kappa")
         if self.update_schedule:
             d["update_schedule"] = [{k: (list(v) if isinstance(v, tuple) else v) for k, v in kn.items()} for kn in self.update_schedule]
         return d
