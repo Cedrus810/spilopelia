@@ -1,9 +1,12 @@
-"""Protein backbone resolution for alpharmsd / antibetarmsd (PLUMED MOLINFO semantics).
+"""Protein backbone resolution for alpharmsd / antibetarmsd / parabetarmsd (PLUMED MOLINFO semantics).
 
 PLUMED 2.10 references: src/tools/MolDataClass.cpp (backbone = N, CA, CB, C, O per residue; GLY uses HA2 in the
 CB slot; ACE / NME / NH2 are terminal groups), src/secondarystructure/AlphaRMSD.cpp (contiguous 6-residue
 windows), src/secondarystructure/AntibetaRMSD.cpp (two 3-residue strands: intra-chain [i..i+2] + [j-2..j] with
-j >= i+7, and inter-chain window pairs), src/core/GenericMolInfo.cpp (contiguous runs, terminal groups).
+j >= i+7, and inter-chain window pairs), src/secondarystructure/ParabetaRMSD.cpp (two parallel 3-residue strands:
+intra-chain [i..i+2] + [j..j+2] with i < nres-8, i+6 <= j < nres-2 (PLUMED's loop bounds verbatim), inter-chain as
+antibeta; two references, the lower RMSD of the two per segment; 2026-12-16, TODOLIST 1215 H98),
+src/core/GenericMolInfo.cpp (contiguous runs, terminal groups).
 Differences from PLUMED: residues are 0-based indices of the OpenMM Topology, and "all" takes the protein
 residues of each chain (terminal groups trimmed at the ends) instead of a MOLINFO pdb's residue numbers;
 non-protein residues in other chains contribute nothing (PLUMED never sees them through a solute-only pdb).
@@ -44,6 +47,31 @@ ANTIBETA_REFERENCE_NM = 0.1 * np.array([
     [-2.326, 0.037, -2.095], [-1.858, -1.269, -1.554], [-3.053, -2.199, -1.291], [-0.869, -1.949, -2.512],
     [-1.255, -2.070, -3.710], [0.326, -2.363, -2.072], [1.405, -2.992, -2.872], [2.699, -2.129, -2.917],
     [1.745, -4.399, -2.330], [1.899, -4.545, -1.102]])
+
+# ParabetaRMSD.cpp STRUCTURE1 / STRUCTURE2 (Angstrom there; x0.1 -> nm; rows N CA CB C O of i, i+1, i+2, j, j+1, j+2)
+PARABETA_REFERENCES_NM = (0.1 * np.array([
+    [1.244, -4.620, -2.127], [-0.016, -4.500, -1.395], [0.105, -5.089, 0.024], [-0.287, -3.000, -1.301],
+    [0.550, -2.245, -0.822], [-1.445, -2.551, -1.779], [-1.752, -1.130, -1.677], [-2.113, -0.550, -3.059],
+    [-2.906, -0.961, -0.689], [-3.867, -1.738, -0.695], [-2.774, 0.034, 0.190], [-3.788, 0.331, 1.201],
+    [-3.188, 0.300, 2.624], [-4.294, 1.743, 0.937], [-3.503, 2.671, 0.821], [4.746, -2.363, 0.188],
+    [3.427, -1.839, 0.545], [3.135, -1.958, 2.074], [3.346, -0.365, 0.181], [4.237, 0.412, 0.521],
+    [2.261, 0.013, -0.487], [2.024, 1.401, -0.875], [1.489, 1.514, -2.313], [0.914, 1.902, 0.044],
+    [-0.173, 1.330, 0.052], [1.202, 2.940, 0.828], [0.190, 3.507, 1.718], [0.772, 3.801, 3.104],
+    [-0.229, 4.791, 1.038], [0.523, 5.771, 0.996]]), 0.1 * np.array([
+    [-1.439, -5.122, -1.144], [-0.816, -3.803, -1.013], [0.099, -3.509, -2.206], [-1.928, -2.770, -0.952],
+    [-2.991, -2.970, -1.551], [-1.698, -1.687, -0.215], [-2.681, -0.613, -0.143], [-3.323, -0.477, 1.267],
+    [-1.984, 0.681, -0.574], [-0.807, 0.921, -0.273], [-2.716, 1.492, -1.329], [-2.196, 2.731, -1.883],
+    [-2.263, 2.692, -3.418], [-2.989, 3.949, -1.433], [-4.214, 3.989, -1.583], [2.464, -4.352, 2.149],
+    [3.078, -3.170, 1.541], [3.398, -3.415, 0.060], [2.080, -2.021, 1.639], [0.938, -2.178, 1.225],
+    [2.525, -0.886, 2.183], [1.692, 0.303, 2.346], [1.541, 0.665, 3.842], [2.420, 1.410, 1.608],
+    [3.567, 1.733, 1.937], [1.758, 1.976, 0.600], [2.373, 2.987, -0.238], [2.367, 2.527, -1.720],
+    [1.684, 4.331, -0.148], [0.486, 4.430, -0.415]]))
+
+
+def ss_references(kind: str) -> tuple:
+    """The ideal 30-atom reference(s) of a secondary-structure kind (parabetarmsd has two)."""
+    return {"alpharmsd": (ALPHA_REFERENCE_NM,), "antibetarmsd": (ANTIBETA_REFERENCE_NM,),
+            "parabetarmsd": PARABETA_REFERENCES_NM}[kind]
 
 
 def backbone_of_residue(residue, index: int) -> tuple:
@@ -156,13 +184,39 @@ def _antibeta_segments(cv, runs):
     return segs
 
 
+def _parabeta_segments(cv, runs):
+    style = cv.parameters["style"]
+    segs = []
+    if style in ("all", "intra"):
+        for run in runs:
+            n = len(run)
+            if n < ANTIBETA_INTRA_MIN:
+                raise ValueError(f"CV {cv.name}: run starting at residue {run[0][0]} has {n} residues; "
+                                 f"parabetarmsd intra needs at least {ANTIBETA_INTRA_MIN}")
+            for ires in range(n - 8):
+                for jres in range(ires + 6, n - 2):
+                    segs.append(tuple(_flat(run[ires:ires + ANTIBETA_STRAND] + run[jres:jres + ANTIBETA_STRAND])))
+    if style in ("all", "inter"):
+        for i in range(1, len(runs)):
+            for j in range(i):
+                ni, nj = len(runs[i]), len(runs[j])
+                for ires in range(ni - ANTIBETA_STRAND + 1):
+                    for jres in range(nj - ANTIBETA_STRAND + 1):
+                        segs.append(tuple(_flat(runs[i][ires:ires + ANTIBETA_STRAND] +
+                                                runs[j][jres:jres + ANTIBETA_STRAND])))
+    if not segs:
+        raise ValueError(f"CV {cv.name}: no parabetarmsd segments to investigate")
+    return segs
+
+
 def resolve_ss(cv, topology):
     """Return the CV with parameters["segments"] set (one 30-atom tuple per segment, declaration order)."""
     import dataclasses
 
     residues = list(topology.residues())
     runs = _runs(cv, residues)
-    segments = _alpha_segments(cv, runs) if cv.kind == "alpharmsd" else _antibeta_segments(cv, runs)
+    segments = {"alpharmsd": _alpha_segments, "antibetarmsd": _antibeta_segments,
+                "parabetarmsd": _parabeta_segments}[cv.kind](cv, runs)
     if cv.kind == "alpharmsd" and not segments:
         raise ValueError(f"CV {cv.name}: no alpharmsd segments to investigate")
     return dataclasses.replace(cv, parameters={**cv.parameters, "segments": tuple(segments)})

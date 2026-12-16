@@ -1,4 +1,6 @@
-"""PLUMED ALPHARMSD / ANTIBETARMSD in TorchScript (docs/cv_gyrate_position_secondary.md).
+"""PLUMED ALPHARMSD / ANTIBETARMSD / PARABETARMSD in TorchScript (docs/cv_gyrate_position_secondary.md;
+PARABETARMSD 2026-12-16, TODOLIST 1215 H98: antibeta's strand handling, two references, per segment the lower
+RMSD = PLUMED LOWEST).
 
 Every segment of one CV shares the ideal 30-atom reference hard-coded in PLUMED's AlphaRMSD.cpp /
 AntibetaRMSD.cpp (Angstrom there; x0.1 -> nm here). The segment set is fixed at construction, so each step
@@ -11,18 +13,20 @@ singularity at q = 1 replaced by PLUMED's second-order series (tools/SwitchingFu
 import numpy as np
 import torch
 
-from ...cv.protein import ALPHA_REFERENCE_NM, ANTIBETA_REFERENCE_NM
+from ...cv.protein import ss_references
 from .geometry import mic
 from .rmsd import SQUARINGS, segment_msd
 
 
 class SecondaryBlock(torch.nn.Module):
-    """All segments of one alpharmsd / antibetarmsd CV; forward returns the scalar sum of switching functions."""
+    """All segments of one alpharmsd / antibetarmsd / parabetarmsd CV; forward returns the scalar sum of switching functions."""
 
     def __init__(self, local_idx, kind, pbc: bool, cv_type: str, r0: float, d0: float, nn: int, mm: int,
                  bondlength: float, strands_cutoff: float):
         super().__init__()
-        ref = ALPHA_REFERENCE_NM if kind == "alpharmsd" else ANTIBETA_REFERENCE_NM
+        refs = ss_references(kind)
+        self.two = len(refs) == 2
+        ref, ref2 = refs[0], refs[-1]
         self.alpha = kind == "alpharmsd"
         self.pbc = pbc
         self.drmsd = cv_type == "drmsd"
@@ -34,6 +38,12 @@ class SecondaryBlock(torch.nn.Module):
         self.register_buffer("pair_j", torch.tensor([p[1] for p in pairs], dtype=torch.long))
         self.register_buffer("pair_ref", torch.tensor([d[i, j] for i, j in pairs], dtype=torch.float64))
         self.register_buffer("ref", torch.tensor(ref - ref.mean(0), dtype=torch.float64))
+        d2 = np.linalg.norm(ref2[:, None] - ref2[None, :], axis=-1)
+        pairs2 = [(i, j) for i in range(30) for j in range(i + 1, 30) if d2[i, j] > bondlength]
+        self.register_buffer("pair_i2", torch.tensor([p[0] for p in pairs2], dtype=torch.long))
+        self.register_buffer("pair_j2", torch.tensor([p[1] for p in pairs2], dtype=torch.long))
+        self.register_buffer("pair_ref2", torch.tensor([d2[i, j] for i, j in pairs2], dtype=torch.float64))
+        self.register_buffer("ref2", torch.tensor(ref2 - ref2.mean(0), dtype=torch.float64))
         self.r0, self.d0, self.n_p, self.m_p = float(r0), float(d0), float(nn), float(mm)
         self.cut2 = float(strands_cutoff) ** 2          # 0 = off; PLUMED STRANDS_CUTOFF
         self.squarings = SQUARINGS
@@ -66,8 +76,15 @@ class SecondaryBlock(torch.nn.Module):
             d = X.index_select(1, self.pair_i) - X.index_select(1, self.pair_j)
             r = torch.sqrt((d * d).sum(-1))
             val = torch.sqrt(((r - self.pair_ref) ** 2).sum(-1) / float(self.pair_ref.shape[0]))
+            if self.two:
+                d = X.index_select(1, self.pair_i2) - X.index_select(1, self.pair_j2)
+                r = torch.sqrt((d * d).sum(-1))
+                val = torch.minimum(val, torch.sqrt(((r - self.pair_ref2) ** 2).sum(-1)
+                                                    / float(self.pair_ref2.shape[0])))
         else:
             val = torch.sqrt(segment_msd(X, self.ref, self.optimal, self.squarings))
+            if self.two:
+                val = torch.minimum(val, torch.sqrt(segment_msd(X, self.ref2, self.optimal, self.squarings)))
         q = (val - self.d0) / self.r0
         # RATIONAL with the q = 1 removable singularity handled by PLUMED's second-order series
         x1 = q - 1.0
