@@ -119,7 +119,8 @@ class ST:
         visits, acc, att = np.zeros(self.K), np.zeros(self.K), np.zeros(self.K)
         st_path = os.path.join(ck, "state.json")
         cv_path = os.path.join(self.outdir, "colvar.dat")
-        if os.path.exists(st_path):                       # resume
+        resumed = os.path.exists(st_path)
+        if resumed:
             st = json.load(open(st_path))
             slot, step = st["slot"], st["step"]
             esum, ecount = np.array(st["esum"]), np.array(st["ecount"])
@@ -130,9 +131,8 @@ class ST:
             open(cv_path, "w").writelines(lines)
         set_temperature(integ, self.T[slot])
         head = "#! FIELDS step time_ps slot epot_kJmol " + " ".join(pa.cv_names) + "\n"
-        fresh = not os.path.exists(cv_path)
-        fh = open(cv_path, "a")
-        if fresh:
+        fh = open(cv_path, "a" if resumed else "w")
+        if not resumed:
             fh.write(head)
         dt, seg = float(ro["timestep_ps"]), ro["segment_steps"]
 
@@ -143,7 +143,7 @@ class ST:
             e = epot()
             fh.write(f"{step} {step * dt:.6f} {slot} {e:.12e} " + " ".join(f"{v:.12e}" for v in pa.cv_values(c)) + "\n")
 
-        if step == 0 and os.path.getsize(cv_path) == len(head):
+        if not resumed:
             row()
         rounds = 0
         while step < steps:

@@ -43,7 +43,9 @@ def run(traj, top, sel, ref=None, stride=1, sasa=False, dssp=False) -> dict:
            "rmsf_residue_nm": {int(k): float(np.mean(v)) for k, v in sorted(res.items())}, "rg_nm": rg.tolist(),
            "rmsd_mean": float(rmsd.mean()), "rg_mean": float(rg.mean())}
     if sasa:
-        a = md.shrake_rupley(t.atom_slice(idx), probe_radius=0.14, n_sphere_points=960, mode="atom")
+        ts = t.atom_slice(idx)          # one frame per call: MDTraj 1.11.1 gives +0.13 % from a thread's second frame on
+        a = np.concatenate([md.shrake_rupley(ts[i], probe_radius=0.14, n_sphere_points=960, mode="atom")
+                            for i in range(ts.n_frames)])
         per_res = {}
         for k, i in enumerate(idx):
             rid = t.topology.atom(int(i)).residue.index

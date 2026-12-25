@@ -92,3 +92,36 @@ def test_reus_threads_equal_serial(tmp_path):
     for w in range(len(AT)):
         assert _rows(a, w) == _rows(b, w)
     assert open(a / "replica_windows.dat").read() == open(b / "replica_windows.dat").read()
+
+
+def test_reus_first_row(tmp_path):
+    """Step 0 is written once, with the starting CVs: in a new run, after a resume, and after a run that was cut before its first
+    checkpoint (its rows are not kept next to the new ones). Files written before 2026-12-24 (no step 0) resume without one and are read."""
+    from om_sampling.analysis.umbrella import load_windows
+    from om_sampling.runtime.reus import REUS
+    cfg = _cfg(tmp_path, 400)
+    a, b, c, old = (tmp_path / n for n in ("a", "b", "c", "old"))
+    REUS(cfg, str(a)).run()
+    steps = [[int(l.split()[0]) for l in _rows(a, w)] for w in range(len(AT))]
+    assert all(s == list(range(0, 401, 10)) for s in steps)
+    assert all(float(_rows(a, w)[0].split()[3]) == 0.0 for w in range(len(AT)))          # run.positions
+    REUS(cfg, str(b)).run(200)
+    REUS(cfg, str(b)).run(400)
+    REUS(cfg, str(c)).run(50)                                                              # checkpoint_every 2 rounds, but the end writes one
+    for f in (c / "checkpoint").iterdir():
+        f.unlink()                                                                         # as if killed before the first
+    REUS(cfg, str(c)).run(400)
+    REUS(cfg, str(old)).run(200)
+    st = json.load(open(old / "checkpoint" / "state.json"))
+    for w in range(len(AT)):
+        p = old / f"win{w}" / "colvar.dat"
+        lines = p.read_text().splitlines(True)
+        p.write_text("".join(lines[:1] + lines[2:]))
+    st["colvar_lines"] = [n - 1 for n in st["colvar_lines"]]
+    (old / "checkpoint" / "state.json").write_text(json.dumps(st))
+    REUS(cfg, str(old)).run(400)
+    for w in range(len(AT)):
+        assert _rows(a, w) == _rows(b, w) == _rows(c, w) and _rows(old, w) == _rows(a, w)[1:]
+    rw = open(a / "replica_windows.dat").read()
+    assert all(open(d / "replica_windows.dat").read() == rw for d in (b, c, old))
+    assert len(load_windows([str(old / f"win{w}") for w in range(len(AT))], 0.1)) == len(AT)

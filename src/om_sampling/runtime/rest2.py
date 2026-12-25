@@ -215,7 +215,8 @@ class REST2:
             dump_config(self.base, os.path.join(d, "config.resolved.yaml"))
         rw_path = os.path.join(self.outdir, "replica_windows.dat")
         st_path = os.path.join(ck, "state.json")
-        if os.path.exists(st_path):
+        resumed = os.path.exists(st_path)
+        if resumed:
             st = json.load(open(st_path))
             assign, step, rnd = st["assign"], st["step"], st["round"]
             acc, att = np.array(st["acc"]), np.array(st["att"])
@@ -232,11 +233,10 @@ class REST2:
         files = []
         for w in range(self.K):
             p = os.path.join(self.outdir, f"win{w}", "colvar.dat")
-            fresh = not os.path.exists(p)
-            files.append(open(p, "a"))
-            if fresh:
+            files.append(open(p, "a" if resumed else "w"))
+            if not resumed:
                 files[w].write(head)
-        rw = open(rw_path, "a")
+        rw = open(rw_path, "a" if resumed else "w")
         dt, seg = float(ro["timestep_ps"]), ro["segment_steps"]
 
         def write_rows():
@@ -246,7 +246,7 @@ class REST2:
 
         from concurrent.futures import ThreadPoolExecutor
         pool = ThreadPoolExecutor(self.threads) if self.threads > 1 else None
-        if step == 0 and os.path.getsize(files[0].name) == len(head):
+        if not resumed:
             write_rows()
         while step < steps:
             n = min(self.ex, steps - step)

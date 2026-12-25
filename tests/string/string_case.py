@@ -48,8 +48,9 @@ def image_start(cfg_dict, k):
     return linear_string(np.array(so["points"]), cfg_dict["sidecar"]["walkers"], [1.0, 1.0], [0.0, 0.0])[k]
 
 
-def setup(cfg, k, positions=True, z0=None, integrator="langevin"):
-    """integrator "verlet" (no random numbers) for the bitwise protocol tests: on the Reference platform all Contexts of
+def setup(cfg, k, positions=True, z0=None, integrator="langevin", seed=0):
+    """seed (2026-12-24): independent replicas of the same images, 0 = the streams of the 2026-10-21 runs (Langevin 20261021 + k, velocities 11 + k).
+    integrator "verlet" (no random numbers) for the bitwise protocol tests: on the Reference platform all Contexts of
     one process draw from one random-number stream (2026-10-21: a Langevin Context's trajectory changes when another
     Context of the same process steps in between), so an in-process multi-image reference cannot reproduce walkers
     that run in separate processes unless the integrator is deterministic."""
@@ -62,9 +63,9 @@ def setup(cfg, k, positions=True, z0=None, integrator="langevin"):
         integ = mm.VerletIntegrator(0.002 * u.picoseconds)
     else:
         integ = mm.LangevinMiddleIntegrator(300 * u.kelvin, 5 / u.picosecond, 0.002 * u.picoseconds)
-        integ.setRandomNumberSeed(20261021 + k)
+        integ.setRandomNumberSeed(20261021 + 1000 * seed + k)
     ctx = mm.Context(s, integ, mm.Platform.getPlatformByName("Reference"))
     if positions:
         ctx.setPositions([mm.Vec3(float(z0[0]), float(z0[1]), 0.0)] + anchors())
-        ctx.setVelocitiesToTemperature(300 * u.kelvin, 11 + k)
+        ctx.setVelocitiesToTemperature(300 * u.kelvin, 11 + 1000 * seed + k)
     return pa, ctx

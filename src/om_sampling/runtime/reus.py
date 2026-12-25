@@ -9,7 +9,9 @@ CONFIG is an api config (system loader, cvs, biases, run:) plus a `reus:` block:
            devices: [0, 1] (optional, CUDA / OpenCL: replica k on devices[k % n]), threads: n (optional, default
            len(devices) or 1: replicas stepped concurrently by a thread pool; each replica has its own Context and
            seeds, so the trajectories are the same as stepping them one after another; CUDA / OpenCL only: the Reference /
-           CPU Langevin random numbers come from a process-wide generator; 2026-12-16, TODOLIST 1215 H19)}
+           CPU Langevin random numbers come from a process-wide generator; 2026-12-16, TODOLIST 1215 H19),
+           starts: F.npy (optional, (K, n_atoms, 3) nm, boxes from F.boxes.npy if there: replica k starts from frame k
+           instead of run.positions; analysis.umbrella_windows writes it; 2026-12-23)}
 `bias` names one harmonic bias of the config (other static biases stay on in every replica); window w sets its "at"
 (and "kappa", default the bias's own) to the w-th entry: a number for a one-CV bias, else one value per CV. K windows
 -> K replicas, each its own Context on the same System (path A TorchForce; the windows are the TorchForce's global
@@ -23,13 +25,15 @@ the window's parameters, om_sampling.bias.reference.energy). Windows move, coord
 Output (OUTDIR):
   win<w>/config.resolved.yaml  the config with the window's parameters and no reus block (a plain umbrella window,
                                so `python -m om_sampling.analysis.umbrella OUTDIR/win*/ --cv ...` reads it directly)
-  win<w>/colvar.dat            the CVs of whichever replica holds window w, every run.segment_steps steps
+  win<w>/colvar.dat            the CVs of whichever replica holds window w, at step 0 (the start; written since 2026-12-24)
+                               and every run.segment_steps steps
                                (FIELDS step time_ps replica <cvs>; segment_steps must divide exchange_every)
   replica_windows.dat          step and the window of every replica after each exchange round
   reus.json                    acceptance per neighbour pair, rounds, the windows
   checkpoint/                  every run.checkpoint_every exchange rounds: one OpenMM checkpoint per replica and
                                state.json (step, assignment, RNG state, counters, colvar line counts). Rerunning the
-                               same command resumes from it (colvar files cut back to the saved line counts).
+                               same command resumes from it (colvar files cut back to the saved line counts; without
+                               a checkpoint the run starts again and so do the files).
 run.hydrogen_mass_amu and run.mts_slow_every apply as in api.Job. Table / extended biases are refused (static only).
 """
 from __future__ import annotations
@@ -50,7 +54,7 @@ KB = 0.0083144626
 
 def _windows(cfg):
     r = dict(cfg.extra.get("reus") or {})
-    unknown = set(r) - {"bias", "at", "kappa", "exchange_every", "seed", "devices", "threads"}
+    unknown = set(r) - {"bias", "at", "kappa", "exchange_every", "seed", "devices", "threads", "starts"}
     if unknown:
         raise ValueError(f"reus: unknown keys {sorted(unknown)}")
     byname = {b.name: b for b in cfg.biases}
@@ -103,12 +107,25 @@ def _window_config(cfg, b, at, kappa):
     return dataclasses.replace(cfg, biases=tuple(nb if x.name == b.name else x for x in cfg.biases), extra=extra)
 
 
+def _starts(cfg, K):
+    """(positions (K, n, 3), boxes (K, 3, 3)) of reus.starts, or (None, None)"""
+    p = (cfg.extra.get("reus") or {}).get("starts")
+    if p is None:
+        return None, None
+    x = np.load(p)
+    if x.ndim != 3 or len(x) != K or x.shape[2] != 3:
+        raise ValueError(f"reus.starts {p}: shape {x.shape}, expected ({K}, n_atoms, 3)")
+    b = os.path.splitext(p)[0] + ".boxes.npy"
+    return x, np.load(b) if os.path.exists(b) else None
+
+
 class REUS:
     def __init__(self, config_path: str, outdir: str):
         from .api import Job
         self.cfg = load_config(config_path)
         self.bias, self.at, self.kappa, self.ex, self.seed, self.devices, self.threads = _windows(self.cfg)
         self.K = len(self.at)
+        self.starts, self.boxes = _starts(self.cfg, self.K)
         base = _window_config(self.cfg, self.bias, self.at[0], self.kappa[0])
         self.job = Job.from_config(base, outdir=os.path.join(outdir, "_job"))
         ro = self.job.run_opts
@@ -159,10 +176,13 @@ class REUS:
             if self.devices and plat.getName() in ("CUDA", "OpenCL"):   # replica k on devices[k % len(devices)]
                 pk["DeviceIndex"] = str(self.devices[k % len(self.devices)])
             c = mm.Context(job.system, integ, plat, pk)
-            if job.box is not None:
+            if self.boxes is not None:
+                c.setPeriodicBoxVectors(*(np.asarray(self.boxes[k], dtype=np.float64) * u.nanometer))
+            elif job.box is not None:
                 c.setPeriodicBoxVectors(*(job.box if isinstance(job.box, u.Quantity)
                                           else np.asarray(job.box, dtype=np.float64) * u.nanometer))
-            c.setPositions(job.positions if isinstance(job.positions, u.Quantity)
+            c.setPositions(np.asarray(self.starts[k], dtype=np.float64) * u.nanometer if self.starts is not None
+                           else job.positions if isinstance(job.positions, u.Quantity)
                            else np.asarray(job.positions, dtype=np.float64) * u.nanometer)
             c.setVelocitiesToTemperature(ro["temperature_K"] * u.kelvin, ro["seed"] + 1000000 + k)
             self.ctx.append(c)
@@ -185,7 +205,8 @@ class REUS:
             os.makedirs(d, exist_ok=True)
             dump_config(self.wcfg[w], os.path.join(d, "config.resolved.yaml"))
         rw_path = os.path.join(self.outdir, "replica_windows.dat")
-        if os.path.exists(st_path):                        # resume
+        resumed = os.path.exists(st_path)
+        if resumed:
             st = json.load(open(st_path))
             assign, step, rnd = st["assign"], st["step"], st["round"]
             acc, att = np.array(st["acc"]), np.array(st["att"])
@@ -198,11 +219,10 @@ class REUS:
                 open(p, "w").writelines(lines)
         for w in range(self.K):
             p = os.path.join(self.outdir, f"win{w}", "colvar.dat")
-            fresh = not os.path.exists(p)
-            files.append(open(p, "a"))
-            if fresh:
+            files.append(open(p, "a" if resumed else "w"))
+            if not resumed:
                 files[w].write(self._fields())
-        rw = open(rw_path, "a")
+        rw = open(rw_path, "a" if resumed else "w")
         dt = float(self.ro["timestep_ps"])
         seg = self.ro["segment_steps"]
         from concurrent.futures import ThreadPoolExecutor
@@ -215,7 +235,7 @@ class REUS:
                 s = self.pa.cv_values(c)
                 files[assign[k]].write(f"{step} {step * dt:.6f} {k} " + " ".join(f"{v:.12e}" for v in s) + "\n")
 
-        if step == 0 and os.path.getsize(files[0].name) == len(self._fields()):
+        if not resumed:
             write_rows()
         while step < steps:
             n = min(self.ex, steps - step)

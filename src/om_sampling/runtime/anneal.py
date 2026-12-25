@@ -98,7 +98,8 @@ class Anneal:
         step, T, best = 0, T0, (float("inf"), -1)
         st_path = os.path.join(ck, "state.json")
         cv_path = os.path.join(self.outdir, "colvar.dat")
-        if os.path.exists(st_path):                       # resume
+        resumed = os.path.exists(st_path)
+        if resumed:
             st = json.load(open(st_path))
             step, T, best = st["step"], st["T"], tuple(st["best"])
             c.loadCheckpoint(open(os.path.join(ck, "anneal.chk"), "rb").read())
@@ -106,9 +107,8 @@ class Anneal:
             open(cv_path, "w").writelines(lines)
         integ.setTemperature(T * u.kelvin)
         head = "#! FIELDS step time_ps T_K epot_kJmol " + " ".join(pa.cv_names) + "\n"
-        fresh = not os.path.exists(cv_path)
-        fh = open(cv_path, "a")
-        if fresh:
+        fh = open(cv_path, "a" if resumed else "w")
+        if not resumed:
             fh.write(head)
         dt, seg = float(ro["timestep_ps"]), ro["segment_steps"]
         top = job.topology
@@ -128,7 +128,7 @@ class Anneal:
                 best = (e, step)
                 save_pdb(os.path.join(self.outdir, "lowest.pdb"))
 
-        if step == 0 and os.path.getsize(cv_path) == len(head):
+        if not resumed:
             row()
         blocks = 0
         while step < steps:

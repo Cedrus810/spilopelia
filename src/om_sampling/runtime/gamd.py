@@ -141,7 +141,8 @@ class GaMD:
         stats = {"n": 0, "sum": 0.0, "sum2": 0.0, "max": -math.inf, "min": math.inf}
         par, step = None, 0
         st_path, cv_path = os.path.join(ck, "state.json"), os.path.join(self.outdir, "colvar.dat")
-        if os.path.exists(st_path):
+        resumed = os.path.exists(st_path)
+        if resumed:
             st = json.load(open(st_path))
             step, stats, par = st["step"], st["stats"], st["par"]
             c.loadCheckpoint(open(os.path.join(ck, "gamd.chk"), "rb").read())
@@ -152,9 +153,8 @@ class GaMD:
             ig.setGlobalVariableByName("k", par["k"])
             ig.setGlobalVariableByName("boostOn", 1.0)
         head = "#! FIELDS step time_ps stage epot_kJmol dV_kJmol " + " ".join(pa.cv_names) + "\n"
-        fresh = not os.path.exists(cv_path)
-        fh = open(cv_path, "a")
-        if fresh:
+        fh = open(cv_path, "a" if resumed else "w")
+        if not resumed:
             fh.write(head)
         dt, seg = float(ro["timestep_ps"]), int(ro["segment_steps"])
         groups = None if group is None else {group}
@@ -171,7 +171,7 @@ class GaMD:
                      + " ".join(f"{v:.12e}" for v in pa.cv_values(c)) + "\n")
             return V
 
-        if step == 0 and os.path.getsize(cv_path) == len(head):
+        if not resumed:
             row()
         n_seg = 0
         while step < steps:

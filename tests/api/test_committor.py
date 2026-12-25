@@ -53,3 +53,27 @@ def test_frames_histogram(tmp_path):
     print(f"  frames p_B {p}, mean {h['p_B_mean']:.2f}, sd {h['p_B_sd']:.2f}, sd_binomial {h['sd_binomial']:.2f}")
     se = np.sqrt(0.25 / 40)                                                      # the largest binomial se at 40 shots
     assert p[0] < p[2] - 2 * se and sum(h["histogram"]) == 3 and (out / "frame1" / "committor.json").exists()
+
+
+def test_frame_seeds(tmp_path):
+    """--frame-seeds: independent = every frame its own seeds, from its number in the file: frames 2 and 0 alone repeat their shots of the
+    full run shot for shot, and two frames with the same coordinates no longer give the same shots; shared (default) = the seeds of
+    before 2026-12-24 (run.seed + k) in every frame."""
+    import numpy as np
+    from om_sampling.runtime.committor import main
+    np.save(tmp_path / "f.npy", np.zeros((3, 1, 3)))                       # three times the barrier top
+    base = [_cfg(tmp_path, 0.0)]
+    tail = ["--shots", "12", "--A", "A:x=-2,-0.35", "--B", "B:x=0.35,2", "--check-every", "20", "--frames-npy", str(tmp_path / "f.npy")]
+
+    def run(name, *extra):
+        assert main(base + [str(tmp_path / name)] + tail + list(extra)) == 0
+        return lambda i: json.load(open(tmp_path / name / f"frame{i}" / "committor.json"))["per_shot"]
+    full, sub, shared = run("full", "--frame-seeds", "independent"), run("sub", "--frame-seeds", "independent", "--frame-list", "2,0"), run("shared")
+    assert full(2) == sub(2) and full(0) == sub(0)
+    seeds = [s["integrator_seed"] for i in range(3) for s in full(i)]
+    assert sorted(seeds) == list(range(20261216, 20261216 + 36))
+    ends = [[s["cvs"]["x"] for s in full(i)] for i in range(3)]
+    assert ends[0] != ends[1] and ends[1] != ends[2]
+    assert shared(0) == shared(1) == shared(2) == full(0)
+    assert [s["velocity_seed"] for s in shared(1)] == [20261216 + 1000000 + k for k in range(12)]
+    print(f"  p_B of three equal frames, independent seeds: {[sum(s['outcome'] == 'B' for s in full(i)) / 12 for i in range(3)]}")

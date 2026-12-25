@@ -18,7 +18,7 @@ every window gives an independent MBAR + F; std(ddof 1) / sqrt(blocks) per bin o
 all of them. kT from --temperature, else the first window's run.temperature_K. kJ/mol throughout. Output JSON:
 {f_k (kJ/mol), windows, bins (centres), F, F_err, n_frames, iterations, n_eff (Kish effective sample size of the
 unbiased weights, MBAR only; 2026-12-16)}; with --cv2 also fes2 = the 2-D F(cv, cv2)
-(fes_2d, same weights, no error) (2026-12-16). No conclusions are written.
+(fes_2d, same weights, no error) (2026-12-16), "frames" = the kept frames per cell (2026-12-23). No conclusions are written.
 
 --method wham (2026-12-16, TODOLIST 1215 H32): binned WHAM (Kumar et al. 1992) on the --cv histogram instead of MBAR.
 Every window's biases must act on --cv only (refused otherwise); the bias of window k in bin b is its value at the bin
@@ -277,7 +277,8 @@ def analyse(windows, cv: str, kt: float, bins: int = 50, rng=None, blocks: int =
         e2 = np.linspace(lo2, hi2, bins + 1)
         e2[-1] = np.nextafter(e2[-1], np.inf)
         F2 = fes_2d(x, y, logw, edges, e2, kt)
-        fes2 = {"cv2": cv2, "bins2": [float(v) for v in 0.5 * (e2[1:] + e2[:-1])], "F": [nan(r) for r in F2]}
+        fes2 = {"cv2": cv2, "bins2": [float(v) for v in 0.5 * (e2[1:] + e2[:-1])], "F": [nan(r) for r in F2],
+                "frames": np.histogram2d(x, y, bins=[edges, e2])[0].astype(int).tolist()}
     return {"fes2": fes2, "windows": [w[0] for w in windows], "f_k": [float(v * kt) for v in f], "cv": cv, "kT": kt,
             "bins": [float(v) for v in 0.5 * (edges[1:] + edges[:-1])], "F": nan(F), "F_err": nan(err),
             "n_frames": [int(n) for n in n_k], "iterations": int(it), "blocks": blocks, "method": method, "n_eff": n_eff,

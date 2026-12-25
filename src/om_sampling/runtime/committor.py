@@ -14,10 +14,14 @@ Output OUTDIR/committor.json (per shot: outcome, steps, final CVs). No conclusio
 
 Many starting points (2026-12-16, TODOLIST 1215 H64): --frames-npy F.npy (array (n_frames, n_atoms, 3), nm; e.g. frames
 selected near a putative transition state by analysis.select_frames, with --boxes-npy F.boxes.npy) or --traj TRAJ [--top PDB] [--frame-list i,j,...] (MDTraj; the frames'
-unit cells as boxes): every frame gets --shots shots (seeds as above, the same per frame) in OUTDIR/frame<i>/, and
+unit cells as boxes): every frame gets --shots shots in OUTDIR/frame<i>/, and
 OUTDIR/pb_histogram.json holds p_B per frame, its mean and standard deviation, a 10-bin histogram on [0, 1], and
 sd_binomial = sqrt(mean p_B (1 - p_B) / n): the spread a perfect reaction coordinate would give from the finite number
 of shots alone (Peters, J. Chem. Phys. 2006; the p_B histogram test). No conclusions are written.
+--frame-seeds shared (default): shot k uses the seeds above in every frame, so frames are compared under the same noise and
+their p_B are correlated. independent (2026-12-24): frame i (its number in the file, not its place in --frame-list) uses the
+seeds run.seed + i * shots + k (velocities + 1000000), so a subset of frames repeats the shots of the full run exactly;
+take this one for the histogram test, whose sd_binomial assumes independent frames.
 """
 from __future__ import annotations
 
@@ -45,7 +49,7 @@ def _in_box(vals: dict, box) -> bool:
 
 
 def shoot(config_path, outdir, shots, a_box, b_box, max_steps=20000, check_every=50, threads=1, pdb=None,
-          positions=None, box_nm=None, start=None) -> dict:
+          positions=None, box_nm=None, start=None, seed_offset=0) -> dict:
     import openmm as mm
     import openmm.app as app
     import openmm.unit as u
@@ -57,6 +61,7 @@ def shoot(config_path, outdir, shots, a_box, b_box, max_steps=20000, check_every
     cfg = dataclasses.replace(cfg, biases=(), extra={k: v for k, v in cfg.extra.items() if k not in ("sidecar",)})
     job = Job.from_config(cfg, outdir=os.path.join(outdir, "_job"))
     ro = job.run_opts
+    seed = ro["seed"] + int(seed_offset)
     if threads > 1 and ro["platform"] not in ("CUDA", "OpenCL"):
         raise ValueError("--threads > 1 only on CUDA / OpenCL (Reference / CPU Langevin random numbers are shared)")
     pa = PathABias.from_config(job.config, job.system, job.topology, cuda_graphs=bool(ro["cuda_graphs"]))
@@ -78,12 +83,12 @@ def shoot(config_path, outdir, shots, a_box, b_box, max_steps=20000, check_every
     def one(k):
         integ = mm.LangevinMiddleIntegrator(ro["temperature_K"] * u.kelvin, ro["friction_per_ps"] / u.picosecond,
                                             ro["timestep_ps"] * u.picoseconds)
-        integ.setRandomNumberSeed(ro["seed"] + k)
+        integ.setRandomNumberSeed(seed + k)
         c = mm.Context(job.system, integ, plat, props)
         if box is not None:
             c.setPeriodicBoxVectors(*_nm(box))
         c.setPositions(_nm(pos))
-        c.setVelocitiesToTemperature(ro["temperature_K"] * u.kelvin, ro["seed"] + 1000000 + k)
+        c.setVelocitiesToTemperature(ro["temperature_K"] * u.kelvin, seed + 1000000 + k)
         steps, outcome = 0, None
         vals = dict(zip(names, pa.cv_values(c)))
         while steps < max_steps:
@@ -97,8 +102,8 @@ def shoot(config_path, outdir, shots, a_box, b_box, max_steps=20000, check_every
                 outcome = "B"
                 break
         del c
-        return {"shot": k, "outcome": outcome, "stop": stop(outcome), "velocity_seed": ro["seed"] + 1000000 + k,
-                "integrator_seed": ro["seed"] + k, "steps": steps, "cvs": {n: float(v) for n, v in vals.items()}}
+        return {"shot": k, "outcome": outcome, "stop": stop(outcome), "velocity_seed": seed + 1000000 + k,
+                "integrator_seed": seed + k, "steps": steps, "cvs": {n: float(v) for n, v in vals.items()}}
 
     if threads > 1:
         from concurrent.futures import ThreadPoolExecutor
@@ -121,20 +126,24 @@ def shoot(config_path, outdir, shots, a_box, b_box, max_steps=20000, check_every
 
 
 def shoot_frames(config_path, outdir, shots, a_box, b_box, frames, boxes=None, max_steps=20000, check_every=50,
-                 threads=1, labels=None, npy=None) -> dict:
-    """Committor of every frame (positions (n_frames, n_atoms, 3) nm) and the p_B histogram summary."""
+                 threads=1, labels=None, npy=None, frame_seeds="shared") -> dict:
+    """Committor of every frame (positions (n_frames, n_atoms, 3) nm) and the p_B histogram summary. labels: the frames' own
+    numbers (default 0, 1, ...); with frame_seeds "independent" they set the seeds."""
+    if frame_seeds not in ("shared", "independent"):
+        raise ValueError(f"frame_seeds must be 'shared' or 'independent', got {frame_seeds!r}")
     pbs, per = [], []
     for i, x in enumerate(frames):
         lab = i if labels is None else labels[i]
         r = shoot(config_path, os.path.join(outdir, f"frame{lab}"), shots, a_box, b_box, max_steps, check_every,
                   threads, positions=x, box_nm=None if boxes is None else boxes[i],
-                  start=frame_record(npy, lab) if npy else {"source": "frames", "file": None, "index": int(lab)})
+                  start=frame_record(npy, lab) if npy else {"source": "frames", "file": None, "index": int(lab)},
+                  seed_offset=int(lab) * shots if frame_seeds == "independent" else 0)
         per.append({"frame": int(lab), "p_B": r["p_B"], "n_A": r["n_A"], "n_B": r["n_B"], "undecided": r["undecided"]})
         if r["p_B"] is not None:
             pbs.append(r["p_B"])
     pb = np.array(pbs)
     n_dec = [q["n_A"] + q["n_B"] for q in per if q["p_B"] is not None]
-    out = {"frames": per, "shots": shots}
+    out = {"frames": per, "shots": shots, "frame_seeds": frame_seeds}
     if len(pb):
         m = float(pb.mean())
         out.update({"p_B_mean": m, "p_B_sd": float(pb.std(ddof=1)) if len(pb) > 1 else None,
@@ -163,6 +172,8 @@ def main(argv=None) -> int:
     ap.add_argument("--traj", default=None, help="trajectory (MDTraj): one committor per frame")
     ap.add_argument("--top", default=None)
     ap.add_argument("--frame-list", default=None, help="i,j,... frames of --traj / --frames-npy (default all)")
+    ap.add_argument("--frame-seeds", choices=("shared", "independent"), default="shared",
+                    help="the same seeds in every frame, or a frame's own seeds from its number")
     a = ap.parse_args(argv)
     if a.frames_npy or a.traj:
         boxes = None
@@ -176,7 +187,8 @@ def main(argv=None) -> int:
             boxes = None if t.unitcell_vectors is None else t.unitcell_vectors.astype(np.float64)
         idx = list(range(len(frames))) if a.frame_list is None else [int(v) for v in a.frame_list.split(",")]
         r = shoot_frames(a.config, a.outdir, a.shots, parse_state(a.a)[1], parse_state(a.b)[1], frames[idx],
-                         None if boxes is None else boxes[idx], a.max_steps, a.check_every, a.threads, idx, a.frames_npy or a.traj)
+                         None if boxes is None else boxes[idx], a.max_steps, a.check_every, a.threads, idx, a.frames_npy or a.traj,
+                         a.frame_seeds)
         print(json.dumps({k: v for k, v in r.items() if k != "frames"}))
         return 0
     r = shoot(a.config, a.outdir, a.shots, parse_state(a.a)[1], parse_state(a.b)[1], a.max_steps, a.check_every,

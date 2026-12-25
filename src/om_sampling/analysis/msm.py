@@ -171,9 +171,9 @@ def pcca(T, pi, n):
 
 
 def run(run_dirs, cvs, n_states, lag, lags=None, discard=0.1, grid=False, seed=1, a_box=None, b_box=None,
-        macro=None, dt_ps=None, ck=None) -> dict:
+        macro=None, dt_ps=None, ck=None, model=None) -> dict:
     from ..spec.config import load_config
-    rows, dt, period, kt = [], None, {}, None
+    rows, dt, period, kt, first = [], None, {}, None, []
     for d in run_dirs:
         is_file = os.path.isfile(d)                      # a colvar-style file (analysis.driver output; H90)
         names, data = read_colvar(d if is_file else os.path.join(d, "colvar.dat"))
@@ -190,6 +190,7 @@ def run(run_dirs, cvs, n_states, lag, lags=None, discard=0.1, grid=False, seed=1
         if bad:
             raise ValueError(f"{d}: CVs {bad} not in colvar columns {names}")
         k0 = int(math.floor(discard * len(data)))
+        first.append(k0)
         data = data[k0:]
         rows.append(data[:, [names.index(c) for c in cvs]])
         if len(data) > 1 and "time_ps" in names:
@@ -220,9 +221,18 @@ def run(run_dirs, cvs, n_states, lag, lags=None, discard=0.1, grid=False, seed=1
         dtrajs = [lab[a:b] for a, b in zip(sizes[:-1], sizes[1:])]
         centres = np.array([allx[lab == j].mean(0) if np.any(lab == j) else np.full(len(cvs), np.nan)
                             for j in range(n_states)])
+        for j, c in enumerate(cvs):                          # circular mean in +-period/2: the plain mean of a state across the boundary lies far outside it (2026-12-23)
+            p = period.get(c, 0.0)
+            if p > 0:
+                z = np.exp(2j * math.pi * allx[:, j] / p)
+                s = np.bincount(lab, z.real, n_states) + 1j * np.bincount(lab, z.imag, n_states)
+                centres[:, j] = np.where(np.isfinite(centres[:, j]), np.angle(s) * p / (2 * math.pi), np.nan)
     C = count_matrix(dtrajs, n_states, lag)
     keep = largest_connected(C)
     T, pi = reversible_mle(C[np.ix_(keep, keep)])
+    if model is not None:                                # filled for analysis.tpt / runtime.ts_shoot (2026-12-23)
+        model.update(T=T, pi=pi, keep=keep, counts=C[np.ix_(keep, keep)], dtrajs=dtrajs, rows=rows, dt=dt, kt=kt, period=period,
+                     centres=np.asarray(centres, dtype=np.float64).reshape(n_states, -1), lag_time=lag * (dt or 1.0), first=first)
     its = timescales(T, lag * (dt or 1.0))
     out = {"cvs": cvs, "states": n_states, "connected": int(len(keep)), "lag_rows": lag, "row_dt_ps": dt,
            "timescales_ps": its[:10], "pi": {int(k): float(p) for k, p in zip(keep, pi)},
