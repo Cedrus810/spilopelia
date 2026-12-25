@@ -7,7 +7,7 @@
 面向 **OpenMM** 的 GPU 原生增强采样运行时，将集体变量（CV）与偏置力计算**留在 GPU 内部**。在高端 GPU 上，无偏 MD 积分本身已经极快，传统在 CPU 端计算 CV 和偏置力（如主机端插件）的做法会成为主要瓶颈。Spilopelia 将 CV 与偏置评估移入 OpenMM 模拟循环内部，并提供两条可互换的力后端：
 
 - **PyTorch / TorchForce 后端**（可微数值参考与默认路径）；
-- **原生 CUDA 后端**——C-ABI 模块 `ost_geom_bias`（当前版本 **`0.8.30`**），通过 `MOLINKForce` 在 OpenMM CUDA 上下文内直接执行，支持可选异步旁路流重叠（`run.molink_async`）。
+- **原生 CUDA 后端**——C-ABI 模块 `ost_geom_bias`（默认构建 **`0.8.30`**，源码已更新至 **`0.8.35`**），通过 `MOLINKForce` 在 OpenMM CUDA 上下文内直接执行，支持可选异步旁路流重叠（`run.molink_async`）。
 
 两条后端共用同一套采样运行层、偏置更新时序与联合 checkpoint/恢复合同。独立的 ZeroMQ **Sidecar** 进程负责历史依赖偏置更新、统计量与多 walker 协调，其状态与 OpenMM 状态一同写入联合 checkpoint，保证精确续跑。PLUMED 仅作为独立的数值与性能对照基准，生产运行不依赖它。
 
@@ -26,7 +26,7 @@
 | **静态偏置** | 网格插值表、谐振子约束、上下墙（upper/lower wall）、恒力 `linear`、平底约束 `flat_bottom`、漏斗约束 `funnel`、外部网格 `external`（后三种只有 TorchForce 路径） |
 | **Well-Tempered MetaD** | 周期与非周期查表偏置，沉积生效时序与 PLUMED 对齐 |
 | **OPES_METAD** | 固定核宽，支持单 walker 与多 walker（`WALKERS_MPI` 语义）、分块增量缓存表；原生端支持 GPU 建表与二维双三次样条拟合（`0.8.22`） |
-| **Composite 组合偏置** | 多个独立查表偏置分量（OPES / MetaD）组合，支持分量定时冻结与多 walker |
+| **Composite 组合偏置** | 多个独立查表偏置分量（OPES / MetaD）组合，支持分量定时冻结与多 walker；默认将静态偏置与表合并为单个 `MOLINKForce`（旧运行按原布局续跑） |
 | **eABF + CZAR** | 一维与二维子采样扩展系综 ABF 及 CZAR 自由能估计器 |
 | **Restrained String** | 每个 walker 对应一个路径点，共用单一 Sidecar |
 | **多 walker** | 单传输通道共享 Sidecar，支持不同 walker 使用独立初始结构与 GPU 分配 |
@@ -48,6 +48,7 @@
 | `smd`、`until` | 拉伸 MD（正反双向）、跑到指定状态为止 |
 | `gamd`、`alchemy` | 高斯加速 MD、炼金去耦 |
 | `build`、`prep`、`check`、`energy_decomp` | 建体系、预平衡、开跑前检查、能量分解 |
+| `adaptive`、`ts_shoot`、`milestoning`、`event_driven` | 自适应短轨迹、过渡态打靶、milestoning、事件触发自动采样（`reus.starts` 支持每副本独立起点） |
 
 `run.mts_slow_every: k`：CV / 偏置力每步算一次，体系的力算 k 次；`run.mts_integrator: middle` 用 LangevinMiddle 的写法。
 
@@ -58,6 +59,7 @@
 - **找 CV**：`make_features`、`tica`（含 PCA）、`cart_pca`、`events`（读数里的罕见事件及其方向）、`subspace_export`、`make_path`、`lmax`
 - **结构与轨迹**：`driver`（事后算 CV）、`cluster`、`structure`、`hbonds`、`density`、`contact_freq`、`select_frames`
 - **核查**：`update_ledger`（每次偏置更新用了哪些样本）、`path_trace`、`rex_mixing`
+- **水与路径/实验观测**：`water_exchange`、`permeation`、`water_wire`、`fes_path`、`umbrella_windows`、`tpt`、`milestoning`、`observables`（NOE / FRET / Karplus）、`maxent`、`auto_projection`
 
 全部命令行工具：`python -m om_sampling`。每项的细节和日期见英文版 [`README.md`](README.md)。
 
@@ -72,10 +74,11 @@
 - **溶剂与局域序参量**：`hydration`（可选 OpenMM 邻居表模式）、Steinhardt 序参量 `q4` / `q6` / `local_q4` / `local_q6`（单次成对定点原子力归约）
 - **扭转角求和**：`alphabeta`、`dihcor`（2026-12-22）
 - **模块 0.8.29 起**（默认构建已包含）：`displacement`、`axis_projection`、`vector_angle`、`plane_distance`、`native_q`、`dhenergy`
+- **模块 0.8.31–0.8.35（源码）**：大核表分块（> 1,024 个核）、原生 `dipole` / `point_distance` / `plane_angle` / `puckering` / `min_distance` 及带距离裁剪的原生 `site_match`
 
 ### 只有 TorchForce 路径的 CV
 
-`model`（冻结的 TorchScript 模型）、`custom`（表达式）、`dipole`、`puckering`、`gyration_shape`、`plane_angle`、`point_distance`、`min_distance`、`contactmap_dist`、`hbond_count`、`cylinder_count`、`bridge`、`bridge2`、`cavity_volume`、`pocket_water`、`graph_heat_trace`、`pca_projection`、`cell`；`graph_fiedler`、`piv` 只作读数。原子组可写成 `"sel:resname=HOH name=O"`。
+`model`（冻结的 TorchScript 模型）、`custom`（表达式）、`dipole`、`puckering`、`gyration_shape`、`plane_angle`、`point_distance`、`min_distance`、`contactmap_dist`、`hbond_count`、`cylinder_count`、`bridge`、`bridge2`、`cavity_volume`、`pocket_water`、`graph_heat_trace`、`pca_projection`、`cell`、`site_match`、`sprint`、`water_wire`、`ligand_pose`；`graph_fiedler`、`piv` 只作读数。原子组可写成 `"sel:resname=HOH name=O"`。
 
 ### 执行架构特性
 
@@ -98,7 +101,7 @@
 
 > 所有性能数字均绑定对应的显卡、构建版本与测试协议。当前 SERT 与 PTP1B 轨迹均不主张平衡自由能 $\Delta G$ 收敛。
 
-倍率取决于比的是什么。对 5 万原子蛋白上的轻 CV（PTP1B G2），无偏 OpenMM 本身就要 207 µs/步，相对 CPU 端后端的上限只有约 2.3×；对水合这类重 CV，差距由 CV 本身决定，不受 MD 地板限制。各杠杆的上限与拆账见 [`docs/ACCELERATION_ROADMAP_2026-12-06.md`](docs/ACCELERATION_ROADMAP_2026-12-06.md)。
+倍率取决于比的是什么。对 5 万原子蛋白上的轻 CV（PTP1B G2），无偏 OpenMM 本身就要 207 µs/步，相对 CPU 端后端的上限只有约 2.3×；对水合这类重 CV，差距由 CV 本身决定，不受 MD 地板限制。
 
 ---
 
@@ -170,22 +173,17 @@ PYTHONPATH=src:/path/to/molink:examples/user_system python -m om_sampling.runtim
 
 | 主题 | 文档 |
 |---|---|
-| 技术报告（实测结果，模块 0.8.22） | [`docs/TECHNICAL_REPORT.md`](docs/TECHNICAL_REPORT.md) |
-| Spilopelia 2.0 总体架构与实施计划 | [`docs/SPILOPELIA_2.0_PLAN_2026-12-06.md`](docs/SPILOPELIA_2.0_PLAN_2026-12-06.md) |
-| 整体加速路线：各杠杆的上限与顺序 | [`docs/ACCELERATION_ROADMAP_2026-12-06.md`](docs/ACCELERATION_ROADMAP_2026-12-06.md) |
-| 交付顺序（预印本 → v1.1 → v2.0 → v3.0） | [`docs/ROADMAP_v2_2026-11-29.md`](docs/ROADMAP_v2_2026-11-29.md) |
-| 总体架构与设计基准（v0.3） | [`OpenMM_ES_Plan_v0.3.md`](OpenMM_ES_Plan_v0.3.md) |
+| 技术报告（实测结果，模块 0.8.22；2026-12 增补） | [`docs/TECHNICAL_REPORT.md`](docs/TECHNICAL_REPORT.md) |
 | 物理合同（CV/偏置语义、生效时序、多 walker） | [`docs/physics_contract.md`](docs/physics_contract.md) |
 | MD ↔ Sidecar 通信协议（`esc.v2`） | [`docs/protocol.md`](docs/protocol.md) |
-| RMSD 与 PATHMSD 规范 | [`docs/rmsd_path.md`](docs/rmsd_path.md) |
 | 验证矩阵与测试分组 | [`docs/VALIDATION.md`](docs/VALIDATION.md) |
-| GPU CV Atlas（194 类候选 CV、12 类 GPU 原语） | [`spilopelia_GPU_CV_Atlas_2026-11-10.md`](spilopelia_GPU_CV_Atlas_2026-11-10.md) |
+| PLUMED 转换能力表（自动生成） | [`docs/PLUMED_TABLE.md`](docs/PLUMED_TABLE.md) |
 
 ---
 
 ## 路线图：迈向 Spilopelia 2.0
 
-除标注"已完成"或"已开始"的条目外，本节全部是**规划，尚未实现**。完整设计、验收标准与 Go/No-Go 门控见 [`docs/SPILOPELIA_2.0_PLAN_2026-12-06.md`](docs/SPILOPELIA_2.0_PLAN_2026-12-06.md)。
+除标注"已完成"或"已开始"的条目外，本节全部是**规划，尚未实现**。
 
 在主展示负载 PTP1B G2 上，原生路径为 225 µs/步，无偏 OpenMM 为 207 µs/步。剩余 18 µs/步决定了轻 CV 的单步开销最多再挤约 1.08×，所以 2.0 不再围绕它优化，转向五大支柱：
 
@@ -203,7 +201,7 @@ PYTHONPATH=src:/path/to/molink:examples/user_system python -m om_sampling.runtim
 
 ## 项目状态
 
-运行层与双力后端均已可用并通过回归测试，当前默认原生模块为 **`0.8.30`**（2026-12-23 换入，已跑全量回归）。涵盖 DHFR、SERT OPES 与 PTP1B 复杂度阶梯、kernel 改版、成熟态边界优化及 900 ns 三组采样的预印本正在收口发布中。
+运行层与双力后端均已可用并通过回归测试，当前默认原生模块构建为 **`0.8.30`**（源码已更新至 **`0.8.35`**，含新原生 CV、大核表分块及 `composite` 单 `MOLINKForce` 合并）。涵盖 DHFR、SERT OPES 与 PTP1B 复杂度阶梯、kernel 改版、成熟态边界优化及 900 ns 三组采样的预印本正在收口发布中。
 
 ## 开源协议
 

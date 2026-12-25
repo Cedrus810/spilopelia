@@ -7,7 +7,7 @@
 An OpenMM enhanced-sampling runtime that keeps collective variables (CVs) and bias forces **on the GPU**. On modern GPUs, unbiased MD integration is fast enough that evaluating CVs and bias forces on the host (e.g., via host-side plugins) becomes the dominant bottleneck. Spilopelia moves CV and bias evaluation into the OpenMM simulation loop behind two interchangeable backends:
 
 - **PyTorch / TorchForce backend** (differentiable reference and default path), and
-- **Native CUDA backend** — the C-ABI module `ost_geom_bias` (currently **0.8.30**), executed inside OpenMM via `MOLINKForce` with optional asynchronous side-stream overlap (`run.molink_async`).
+- **Native CUDA backend** — the C-ABI module `ost_geom_bias` (default build **`0.8.30`**; source updated through **`0.8.35`**), executed inside OpenMM via `MOLINKForce` with optional asynchronous side-stream overlap (`run.molink_async`).
 
 Both backends share the same sampling runtime, bias-update timing, and joint checkpoint/recovery contracts. A ZeroMQ **Sidecar** manages history-dependent bias updates, statistics, and multi-walker coordination; its state is stored inside the joint MD checkpoint for exact restarts. PLUMED is used solely as an independent numerical and performance reference — production runs do not depend on it.
 
@@ -26,7 +26,7 @@ Both backends share the same sampling runtime, bias-update timing, and joint che
 | **Static bias** | Tabulated grids, harmonic restraints, upper/lower walls, constant force `linear` (2026-12-16) |
 | **Well-Tempered MetaD** | Periodic and non-periodic tabulated bias; hill timing aligned with PLUMED; `calc_rct` on-the-fly c(t) (= PLUMED CALC_RCT), `tau` instead of `height` (= PLUMED TAU), `dampfactor` + `calc_max_bias` (= PLUMED DAMPFACTOR / CALC_MAX_BIAS), `acceleration` on-the-fly <exp(V/kT)> (= PLUMED ACCELERATION) (2026-12-16) |
 | **OPES_METAD** | `excluded_region` box for OPES flooding, `calc_work` (= PLUMED CALC_WORK), `extra_bias` (= PLUMED EXTRA_BIAS, static biases in the reweighting) (2026-12-16); fixed-sigma, single- and multi-walker (`WALKERS_MPI` semantics), incremental block-cached tables; GPU table construction and 2-D bicubic spline fitting on the native leg (`0.8.22`) |
-| **Composite bias** | Multiple independent table-bias components (OPES / MetaD) with optional component freezing and multi-walker support |
+| **Composite bias** | Multiple independent table-bias components (OPES / MetaD) with optional component freezing and multi-walker support; static biases and tables merged into one `MOLINKForce` by default (older runs resume on their original layout) |
 | **eABF + CZAR** | 1-D and 2-D subsampled extended-system ABF with CZAR free-energy estimator |
 | **Restrained String** | One image per walker sharing a single Sidecar |
 | **Multi-walker** | Shared Sidecar over one transport; per-walker starting structures and GPU assignment supported |
@@ -61,6 +61,7 @@ Both backends share the same sampling runtime, bias-update timing, and joint che
 | **Steered MD** | `python -m om_sampling.runtime.smd`: constant-velocity pulling of a harmonic bias's centre (`smd: {bias, at_to, steps, replicas}`), K seeded replicas through the resume path, Jarzynski / cumulant work summary via `analysis.smd_work`; `reverse: true` + `equil_steps` adds equilibrated reverse replicas and the Crooks / BAR estimate (2026-12-16); both directions can start from independently equilibrated or supplied structures (`start`, `starts`), and `analysis.smd_work` checks the reverse protocol and reports the overlap; example `examples/smd_harmonic/` (2026-12-22) |
 | **ADCG (repelling replicas)** | `python -m om_sampling.runtime.adcg`: K replicas repel each other in a few CVs (−α kT ln det M), one of them always unbiased, strengths exchanged at no physical energy cost; the repulsion is a RESPA kick at the current coordinates, resumable (2026-12-22) |
 | **Forward flux sampling** | `python -m om_sampling.runtime.ffs`: direct FFS along a CV (basin flux, stage-wise trials with stored velocities), k_AB = flux x product of P_i (2026-12-16) |
+| **Adaptive / transition / milestoning** | `runtime.adaptive` (adaptive short-trajectory sampling), `runtime.ts_shoot` (transition-state candidate shooting), `runtime.milestoning` (short trajectories from milestones), `runtime.event_driven` (unbiased search → bias along the first detected event → validation on new trajectories); `reus.starts` for per-replica starting frames |
 | **Multiple time stepping** | `run.mts_slow_every: k` — CV/bias forces once per step, the System's forces k times (OpenMM `MTSLangevinIntegrator`) (2026-12-15); `run.mts_integrator: middle` = the same splitting on LangevinMiddle, without the temperature / energy shift the former shows with constraints (2026-12-22) |
 
 ### Analysis tools (offline, `om_sampling.analysis`)
@@ -99,6 +100,9 @@ Both backends share the same sampling runtime, bias-update timing, and joint che
 - `sum_hills`: MetaD free energy from the final bias, F = -gamma/(gamma-1) V (2026-12-16); `--external v.npy` exports the final bias as an `external` grid bias (frozen MetaD bias) (2026-12-16)
 - `msm`: Markov state model from colvar files (k-means or grid states, reversible MLE, stationary distribution, implied timescales vs lag) (2026-12-16); `--A/--B` mean first passage times and rates between two state boxes, `--macro n` PCCA+ macrostates, `--ck K` Chapman–Kolmogorov test on them (2026-12-16)
 - `make_path`: a `cvpath` (s and z) built from the first A → B passage of a run, equally spaced frames and lambda by the usual rule (2026-12-16)
+- `water_exchange`, `permeation`, `water_wire`: site residence / water exchange, channel permeation events, and water-chain hops / breaks / lifetimes
+- `fes_path`, `umbrella_windows`, `tpt`, `milestoning`: FES basins / saddles / minimum-barrier paths, REUS window placement along paths, transition path theory, and milestoning MFPT
+- `observables`, `maxent`, `auto_projection`: NOE / FRET / Karplus observables, maximum-entropy reweighting, and automatic `opes_kernels` projection / dimensionality / kernel width selection from unbiased runs
 
 ### Derived & model CVs on the TorchForce path (2026-12-15)
 
@@ -123,10 +127,11 @@ Also native since 2026-12-22: `alphabeta`, `dihcor` (any module >= 0.8.14); `dis
 - `cell` (PLUMED VOLUME / CELL: box volume and box-vector components, for biasing the volume under a barostat) (2026-12-16)
 - Atom selections `"sel:resname=HOH name=O"`, `"sel:resid=0-2 heavy"` (resname / name / resid / index / element, heavy / water / not_water / protein) anywhere an atom group is expected (2026-12-16)
 - `dhenergy` (PLUMED DHENERGY: Debye–Hückel electrostatic energy between / within groups; charges default to the System's NonbondedForce) (2026-12-16)
+- `site_match`, `sprint`, `water_wire`, `ligand_pose`: distinct-atom site matching, contact-graph SPRINT coordinates, shortest water-chain gap, and symmetry-aware receptor-frame ligand pose (`cv.pose`)
 
 Bias tables are delivered as OpenMM `Continuous*` tables (or constructed and spline-fitted directly on the GPU for 2-D non-periodic OPES in module `0.8.22`). Joint checkpoints are written asynchronously in a background thread with binary `.npz` array storage for numeric table/kernel state. Resume identity uses `run_id`, sequence numbers, and monotonic version counters (never content hashes).
 
-### Native CV Families (`ost_geom_bias` 0.8.30)
+### Native CV Families (`ost_geom_bias` default build 0.8.30; source through 0.8.35)
 
 - **Geometric & group**: `distance`, `angle`, `torsion`, `position`, group `COM` / `CENTER` (chained minimum-image reconstruction)
 - **Derived & composite**: nested `COMBINE`, `trig` ($\cos/\sin$ periodic embedding with offset), `cvpath` (CV-space path)
@@ -135,6 +140,7 @@ Bias tables are delivered as OpenMM `Continuous*` tables (or constructed and spl
 - **Solvent & order**: `hydration` (optional OpenMM neighbor-list mode), Steinhardt order parameters `q4` / `q6` / `local_q4` / `local_q6` (pair-once fixed-point force accumulation)
 - **Dihedral sums**: `alphabeta`, `dihcor`
 - **Module 0.8.29+**: `displacement`, `axis_projection`, `vector_angle`, `plane_distance`, `native_q`, `dhenergy`
+- **Module 0.8.31–0.8.35 (source)**: large kernel-sum tables (> 1,024 kernels split over 64 blocks), native `dipole`, `point_distance`, `plane_angle`, `puckering`, `min_distance`, and native `site_match` with distance culling
 
 ### Execution Architecture
 
@@ -159,7 +165,7 @@ Shared pair/MSD/group primitives, deterministic fixed-order force gather, PATHMS
 
 > All performance claims are tied to the stated GPU, build, and protocol. Neither the SERT nor the PTP1B trajectories claim converged equilibrium $\Delta G$.
 
-The ratio depends on what is being compared. For light CVs on a 50k-atom protein (PTP1B G2) unbiased OpenMM already costs 207 µs/step, so the ceiling over a CPU-side backend is about 2.3×. For heavy CVs such as hydration the gap is set by the CV itself, not by the MD floor. See [`docs/ACCELERATION_ROADMAP_2026-12-06.md`](docs/ACCELERATION_ROADMAP_2026-12-06.md) for the breakdown of each lever and its upper bound.
+The ratio depends on what is being compared. For light CVs on a 50k-atom protein (PTP1B G2) unbiased OpenMM already costs 207 µs/step, so the ceiling over a CPU-side backend is about 2.3×. For heavy CVs such as hydration the gap is set by the CV itself, not by the MD floor.
 
 ---
 
@@ -231,24 +237,17 @@ Full test grouping and matrix: `tests/run_matrix.sh {cpu|plumed|gpu|crash|all}` 
 
 | Topic | Document |
 |---|---|
-| Technical report (measured results, module 0.8.22) | [`docs/TECHNICAL_REPORT.md`](docs/TECHNICAL_REPORT.md) |
-| Spilopelia 2.0 architecture and implementation plan | [`docs/SPILOPELIA_2.0_PLAN_2026-12-06.md`](docs/SPILOPELIA_2.0_PLAN_2026-12-06.md) |
-| Acceleration roadmap: levers and their upper bounds | [`docs/ACCELERATION_ROADMAP_2026-12-06.md`](docs/ACCELERATION_ROADMAP_2026-12-06.md) |
-| Delivery order (preprint → v1.1 → v2.0 → v3.0) | [`docs/ROADMAP_v2_2026-11-29.md`](docs/ROADMAP_v2_2026-11-29.md) |
-| Architecture & design baseline (v0.3) | [`OpenMM_ES_Plan_v0.3.md`](OpenMM_ES_Plan_v0.3.md) |
+| Technical report (measured results, module 0.8.22; Dec 2026 addendum) | [`docs/TECHNICAL_REPORT.md`](docs/TECHNICAL_REPORT.md) |
 | Physics contract (CV/bias semantics, timing, multi-walker) | [`docs/physics_contract.md`](docs/physics_contract.md) |
 | MD ↔ Sidecar protocol (`esc.v2`) | [`docs/protocol.md`](docs/protocol.md) |
-| RMSD & PATHMSD specification | [`docs/rmsd_path.md`](docs/rmsd_path.md) |
 | Validation matrix & test grouping | [`docs/VALIDATION.md`](docs/VALIDATION.md) |
-| GPU CV Atlas (194 CV candidates, 12 GPU primitives) | [`spilopelia_GPU_CV_Atlas_2026-11-10.md`](spilopelia_GPU_CV_Atlas_2026-11-10.md) |
-
-The planning documents are written in Chinese.
+| PLUMED conversion capability table (auto-generated) | [`docs/PLUMED_TABLE.md`](docs/PLUMED_TABLE.md) |
 
 ---
 
 ## Roadmap: Toward Spilopelia 2.0
 
-Everything in this section is **planned, not implemented**, except where marked done or started. The full design, acceptance criteria, and Go/No-Go gates are in [`docs/SPILOPELIA_2.0_PLAN_2026-12-06.md`](docs/SPILOPELIA_2.0_PLAN_2026-12-06.md).
+Everything in this section is **planned, not implemented**, except where marked done or started.
 
 On the PTP1B G2 showcase the native path costs 225 µs/step against 207 for unbiased OpenMM. The remaining 18 µs/step cap further per-step tuning at about 1.08×, so 2.0 stops optimizing single-step overhead for light CVs and moves to five pillars:
 
@@ -266,7 +265,7 @@ Explicit non-goals: general-purpose autodiff, model training inside this reposit
 
 ## Project Status
 
-The runtime and both backends are functional and regression-tested at native module **`0.8.30`** (live since 2026-12-23, full regression run). A preprint manuscript covering DHFR, SERT OPES, and the PTP1B complexity ladder, kernel rework, mature-bias boundary optimization, and 900 ns three-arm sampling is being finalized for release.
+The runtime and both backends are functional and regression-tested at default native module **`0.8.30`** (source updated through **`0.8.35`** with new native CVs, large kernel-sum tables, and single-`MOLINKForce` composite merging). A preprint manuscript covering DHFR, SERT OPES, and the PTP1B complexity ladder, kernel rework, mature-bias boundary optimization, and 900 ns three-arm sampling is being finalized for release.
 
 ## License
 

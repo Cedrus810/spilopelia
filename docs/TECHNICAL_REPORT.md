@@ -78,7 +78,7 @@ A host-side planner walks the CV graph in topological order without building a C
 | Reference structure | `RMSD` (`OPTIMAL` / `SIMPLE`, separate align/displace weights; double-precision quaternion solver), `ALPHARMSD` / `ANTIBETARMSD` (`DRMSD` / `OPTIMAL` / `SIMPLE`), `gyrate`, `PATHMSD` (s and z share frame distances) |
 | Solvent and order | `hydration` (optional OpenMM neighbor-list mode), Steinhardt `q4` / `q6` / `local_q4` / `local_q6` (pair-once fixed-point force accumulation) |
 
-Definitions, including the coordination-weighted Steinhardt aggregate (which generally differs from PLUMED `LOCAL_Q MEAN`), are in [`physics_contract.md`](physics_contract.md) and [`rmsd_path.md`](rmsd_path.md).
+Definitions, including the coordination-weighted Steinhardt aggregate (which generally differs from PLUMED `LOCAL_Q MEAN`), are in [`physics_contract.md`](physics_contract.md).
 
 ### 3.2 Bias and sampling methods (both backends)
 
@@ -255,13 +255,13 @@ Earlier PTP1B pilots are recorded but closed: a variant biasing a 10-frame dihed
 
 ## 10. Next steps
 
-See [`ROADMAP_v2_2026-11-29.md`](ROADMAP_v2_2026-11-29.md): v1.1 stabilizes the production runtime (R5 runtime acceptance, extending GPU tables / binary checkpoints, merging same-frequency composite forces, lighter boundary readouts); v2.0 targets heavy explicit-solvent CVs — multiple-time-step integration, a SERT water-bridge CV and frozen neural CVs on shared native features — measured against the unbiased throughput they retain.
+v1.1 stabilizes the production runtime (R5 runtime acceptance, extending GPU tables / binary checkpoints, merging same-frequency composite forces, lighter boundary readouts); v2.0 targets heavy explicit-solvent CVs — multiple-time-step integration, a SERT water-bridge CV and frozen neural CVs on shared native features — measured against the unbiased throughput they retain.
 
 Since then ([§11](#11-december-2026-addendum)): 4 fs HMR is implemented and measured, the low-rank OPES bias runs on both force legs with readout-subspace modes, and kernel-sum OPES tables exist for 1–4 CVs. Multiple-time-step integration, the SERT water-bridge CV and frozen neural CVs remain open, as does 4090/5090 timing of the low-rank and kernel-sum legs.
 
 ## 11. December 2026 addendum
 
-Sections 1–10 are the 6 December baseline (module 0.8.22) and are unchanged. This section records the work of 6–12 December: 4 fs hydrogen mass repartitioning, the low-rank OPES bias (`lowrank_opes`) on both force legs, readout-subspace modes, and kernel-sum OPES tables (modules 0.8.23–0.8.25). None of it changes a claim in §1–§10. Evidence is in the linked `experiments/` reports; the design is in [`design_lowrank_opes.md`](design_lowrank_opes.md) and [`design_hmr.md`](design_hmr.md). Paused exploratory directions (ADCG in 2-D, NOISECRAFT, ORACLE-WE) are recorded in `ROADMAP_v2_2026-11-29.md` §6 and not here.
+Sections 1–10 are the 6 December baseline (module 0.8.22) and are unchanged. This section records the work of 6–12 December: 4 fs hydrogen mass repartitioning, the low-rank OPES bias (`lowrank_opes`) on both force legs, readout-subspace modes, and kernel-sum OPES tables (modules 0.8.23–0.8.25). None of it changes a claim in §1–§10. Evidence is in the local experiment records.
 
 ### 11.1 Module versions
 
@@ -317,7 +317,7 @@ The native leg is 6.7× the TorchForce leg, 72% of the unbiased rate and 90% of 
 
 ### 11.4 High-dimensional bias evidence
 
-All of it is on analytical potentials (CPU host, overdamped Langevin unless stated) or on alanine dipeptide; no production system and no free-energy claim. Consolidated in [`REPORT_highdim_bias_2026-12-07.md`](REPORT_highdim_bias_2026-12-07.md).
+All of it is on analytical potentials (CPU host, overdamped Langevin unless stated) or on alanine dipeptide; no production system and no free-energy claim.
 
 - **Isotropic kernel-sum OPES** (slow double well plus d − 1 fast modes, 3 seeds, 200 ps): kernels 51 / 752 / 2,708 / 3,735 / 3,965 / 3,997 of 4,000 for d = 1–6 — compression fails from d ≥ 4 — and round trips fall from 65 to 31, while ΔG stays within ±2 kJ/mol. With σ = 0.3 on the fast dimensions round trips recover to 63–74 for d = 2–6 (kernels 285–2,853), so the failure is one of metric, not of cost.
 - **Low-rank rounds.** Separable 6-D: round trips 33–48 against 19–32 (OPES), 15–24 (PBMetaD) and 59–68 (OPES on the known slow axis). Coupled, rotated 6-D: rank 8 unrotated fails (1–3), rank 32 gives 25–33; global weighted-PCA rotation with streaming EM revives rank 8 (23–38, ΔG sd 1.65); local frames (K = 4 × rank 2, frozen after 50 ps, 10 seeds) give ΔG sd 0.99 / RMS 1.07 with 2,624 parameters against OPES's sd 1.00 / RMS 0.95 with ~52,000. Over 2,000 ps the OPES cost per 10⁶ steps grows from 76 to 501 s (≈ 519k parameters) while the low-rank cost stays flat, and ΔG errors stay within 0.6 kJ/mol for all arms. On potentials B / C / E the low-rank ΔG sd is ~1.4–1.5× OPES's (not significant) with equal or more round trips.
