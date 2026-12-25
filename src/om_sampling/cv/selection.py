@@ -155,13 +155,24 @@ def resolve_cv(cv: CVSpec, topology=None, n_atoms: int | None = None) -> CVSpec:
         atoms = (dh, acc)
     elif cv.kind in ("bridge", "bridge2"):                       # (A, B, K): groups of single atoms, kept as tuples
         atoms = tuple((g,) if isinstance(g, int) else g for g in (resolve_entry(e, topology) for e in atoms))
-    elif cv.kind in ("cavity_volume", "pocket_water", "piv"):   # groups; the anchors may be single atoms
+    elif cv.kind in ("cavity_volume", "pocket_water", "piv", "site_match", "water_wire", "ligand_pose"):   # groups; the anchors may be single atoms
         atoms = tuple((g,) if isinstance(g, int) else g for g in (resolve_entry(e, topology) for e in atoms))
         r = cv.parameters.get("radius")
         if isinstance(r, tuple) and len(r) != len(atoms[3]):
             raise ValueError(f"CV {cv.name}: radius has {len(r)} values for {len(atoms[3])} pocket atoms")
         if cv.kind == "piv" and cv.parameters.get("rank", 0) > len({(min(i, j), max(i, j)) for i in atoms[0] for j in atoms[1] if i != j}):
             raise ValueError(f"CV {cv.name}: rank is larger than the number of pairs")
+        if cv.kind == "water_wire" and (len(set(atoms[2])) != len(atoms[2]) or (set(atoms[0]) | set(atoms[1])) & set(atoms[2]) or set(atoms[0]) & set(atoms[1])):
+            raise ValueError(f"CV {cv.name}: water_wire: A, B and the waters must be distinct atoms")
+        if cv.kind == "ligand_pose":
+            n, p = len(atoms[3]), cv.parameters
+            if len(set(atoms[3])) != n or set(atoms[3]) & {a for g in atoms[:3] for a in g}:
+                raise ValueError(f"CV {cv.name}: ligand_pose: the ligand atoms must be distinct and not part of a receptor point")
+            if any(not 0 <= k < n for k in p.get("vector", ())) or len(p.get("reference", atoms[3])) != n or \
+                    any(sorted(q) != list(range(n)) for q in p.get("permutations", ())):
+                raise ValueError(f"CV {cv.name}: ligand_pose: vector, reference and permutations must fit the {n} ligand atoms")
+        if cv.kind == "site_match" and (len(set(atoms[-1])) != len(atoms[-1]) or {a for g in atoms[:-1] for a in g} & set(atoms[-1])):
+            raise ValueError(f"CV {cv.name}: site_match: the movable atoms must be distinct and not part of a site")
     elif cv.kind == "cylinder_count":               # (a, b, counted atoms as a tuple of single atoms)
         cnt = resolve_entry(atoms[2], topology)
         atoms = (resolve_entry(atoms[0], topology), resolve_entry(atoms[1], topology),

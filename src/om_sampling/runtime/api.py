@@ -544,7 +544,12 @@ class Job:
             from .openmm_torchforce import PathBMulti
             if ro["force_backend"] == "molink":
                 from .molink_force import PathBMolink
-                metad = PathBMulti([PathBMolink(pa, b, self.system, **nl) for b in table])
+                comps, one = [], self._composite_one_force()   # 2026-12-24: every component a module of one MOLINKForce
+                for b in table:
+                    host = None if not one else pa if pa.force is not None else comps[0] if comps else None
+                    comps.append(PathBMolink(pa, b, self.system, host=host, **nl))
+                pa.composite_one_force = self._cvgraph["used"]["molink_composite_one_force"] = one
+                metad = PathBMulti(comps)
             else:
                 metad = PathBMulti([PathBMetaD(pa, b, self.system, cuda_graphs=graphs) for b in table])
         elif lowrank:                                         # docs/design_lowrank_opes.md M3
@@ -695,6 +700,18 @@ class Job:
         if os.path.exists(os.path.join(self.outdir, "state.json")) and os.path.exists(ident):
             return bool(json.load(open(ident)).get("platform", {}).get("molink_merged_force", False))
         return True
+
+    def _composite_one_force(self) -> bool:
+        """Composite on the MOLINK leg (docs/design_composite_one_force.md): the static biases and every table as modules of one
+        MOLINKForce, one gather and scatter instead of 1 + K. As S1: a fresh run does unless run.cv_sharing is false, a resume follows its
+        identity.json (runs from before 2026-12-24 have no such key and keep their 1 + K Forces); molink builds without addModule: 1 + K."""
+        from .molink_force import many_modules
+        if self.run_opts["cv_sharing"] is not None:
+            return bool(self.run_opts["cv_sharing"]) and many_modules()
+        ident = os.path.join(self.outdir, "identity.json")
+        if os.path.exists(os.path.join(self.outdir, "state.json")) and os.path.exists(ident):
+            return bool(json.load(open(ident)).get("platform", {}).get("molink_composite_one_force", False))
+        return many_modules()
 
     def _cvgraph_record(self, pa) -> None:
         """Compact CVGraph plan of this job (docs/design_cvgraph.md §2.3) for run.json: what each leg computes per step

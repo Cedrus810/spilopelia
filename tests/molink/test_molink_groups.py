@@ -209,7 +209,7 @@ GOOD = {"cv_kind": [0, 11], "cv_atoms": [-1, 3, -1, -1, -1, -1, -1, -1], "cv_grp
     ({"comb_cv": [], "comb_arg": [], "comb_coef": [], "comb_off": [], "comb_pow": [], "comb_period": []},
      "has no comb_\\* row"),
     ({"cv_kind": [6, 11]}, "group points only for"),
-    ({"cv_kind": [0, 22]}, "cv_kind must be 0..21"),
+    ({"cv_kind": [0, 44]}, "cv_kind must be 0..43"),
 ])
 def test_create_errors(change, reason):
     _module_context(GOOD)       # the unchanged config creates

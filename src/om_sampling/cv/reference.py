@@ -308,7 +308,7 @@ def evaluate(cvs, positions, box, masses, use_pbc: bool = True) -> dict:
             comp = cv.parameters["component"]
             out[cv.name] = float(np.linalg.norm(d) if comp == "norm" else d["xyz".index(comp)])
             continue
-        if cv.kind in ("cavity_volume", "pocket_water", "graph_heat_trace", "graph_fiedler", "piv"):
+        if cv.kind in ("cavity_volume", "pocket_water", "graph_heat_trace", "graph_fiedler", "piv", "site_match", "sprint", "water_wire", "ligand_pose"):
             from .reference_blocks import value
             out[cv.name] = value(cv, positions, box, mic if pbc else (lambda d, _: d))
             continue
@@ -392,7 +392,7 @@ def evaluate(cvs, positions, box, masses, use_pbc: bool = True) -> dict:
             elif ty == "alt_min":
                 out[cv.name] = float(-np.log(np.exp(-b * rs).sum()) / b)
             else:
-                out[cv.name] = float(b * np.log(np.exp(rs / b).sum()))
+                out[cv.name] = float(rs.max() + b * np.log(np.exp((rs - rs.max()) / b).sum()))
             continue
         if cv.kind == "pca_projection":               # spec/cv.py pca_projection: Kabsch by SVD (independent of
             x = positions[list(cv.atoms)]             # the torch quaternion route)

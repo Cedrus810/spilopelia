@@ -1035,6 +1035,8 @@ class _ESIdentity:
         out = super()._platform_identity()
         if getattr(self.bias, "merged", False):   # CVGraph S1 (docs/design_cvgraph.md CG3): static terms in the table's
             out["molink_merged_force"] = True     # module; only when merged, so older identities stay valid
+        if getattr(self.bias, "composite_one_force", False):   # 2026-12-24: composite's modules on one MOLINKForce, same rule
+            out["molink_composite_one_force"] = True
         return out
 
 

@@ -272,7 +272,7 @@ def _module_context(config):
     ({"msd_cv": [], "msd_optimal": [], "msd_squared": [], "msd_whole": [], "msd_n": [], "msd_atoms": [],
       "msd_ref": [], "msd_align": [], "msd_displace": []}, "has no msd_\\* entry"),
     ({"msd_squared": []}, "one entry per RMSD CV"),
-    ({"cv_kind": [22]}, "cv_kind must be 0..21"),
+    ({"cv_kind": [44]}, "cv_kind must be 0..43"),
 ])
 def test_create_errors(change, reason):
     good = {"cv_kind": [9], "cv_atoms": [-1, -1, -1, -1], "cv_pbc": [0], "term_cv": [0], "term_kind": [0],

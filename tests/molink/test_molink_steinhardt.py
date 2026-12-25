@@ -154,7 +154,7 @@ GOOD = {"cv_kind": [13], "cv_atoms": [-1, -1, -1, -1], "cv_pbc": [0], "term_cv":
     ({"st_l": []}, "one entry per Steinhardt CV"),
     ({"st_cv": [], "st_l": [], "st_r0": [], "st_nn": [], "st_start": [], "st_end": [], "st_na": [], "st_nb": [],
       "st_centres": [], "st_neigh": []}, "has no st_\\* entry"),
-    ({"cv_kind": [22]}, "cv_kind must be 0..21"),
+    ({"cv_kind": [44]}, "cv_kind must be 0..43"),
 ])
 def test_create_errors(change, reason):
     _module_context(GOOD)       # the unchanged config creates

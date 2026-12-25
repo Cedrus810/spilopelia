@@ -62,7 +62,7 @@ import openmm as mm
 
 from .openmm_torchforce import PathABias, PathBEABF, PathBMetaD, PathBPBMetaD
 from ..cv.selection import combine_closure, combine_depth, derived_rows
-from ..spec.cv import DERIVED_KINDS
+from ..spec.cv import DERIVED_KINDS, MIN_DISTANCE_TYPES
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 CV_KINDS = {"distance": 0, "angle": 1, "torsion": 2}
@@ -70,12 +70,17 @@ POSITION = {"x": 3, "y": 4, "z": 5}
 VEC_KINDS = {("displacement", "x"): 14, ("displacement", "y"): 15, ("displacement", "z"): 16,   # module 0.8.29
              ("axis_projection", "proj"): 17, ("axis_projection", "ext"): 18, ("vector_angle", "angle"): 19,
              ("plane_distance", "signed"): 20, ("plane_distance", "abs"): 21}
+# module 0.8.32: {component: cv_kind}; plane_angle and puckering take a second row (_mate_rows) for their points 3-5
+SPLIT_KINDS = {("plane_angle", "angle"): 30, ("plane_angle", "acute"): 31, ("puckering", "phs"): 34, ("puckering", "amp"): 35,
+               ("puckering", "Zx"): 36, ("puckering", "Zy"): 37, ("puckering", "qx"): 38, ("puckering", "qy"): 39,
+               ("puckering", "qz"): 40, ("puckering", "phi"): 41, ("puckering", "theta"): 42, ("puckering", "amplitude"): 43}
+NORM_XYZ = ("norm", "x", "y", "z")           # dipole cv_kind 22-25, point_distance 26-29 (module 0.8.32)
 NEED = {"distance": 2, "angle": 3, "torsion": 4, "position": 1, "displacement": 2, "axis_projection": 3, "vector_angle": 4,
         "plane_distance": 4}
 TERM_KINDS = {"harmonic": 0, "upper_wall": 1, "lower_wall": 2, "linear": 3}   # linear: module 0.8.23 (spec kind since 2026-12-22)
 PAIR_KINDS = ("coordination", "contacts")   # cv_kind 7 (module 0.3.0, M3)
 DRMSD_KINDS = ("drmsd",)                     # cv_kind 7 with pcv_fn 1 / pcv_sqrt (module 0.8.20, docs/design_drmsd.md)
-PAIR_FN = {"drmsd": 1, "native_q": 2, "dhenergy": 3}   # pcv_fn; 2, 3: module 0.8.29
+PAIR_FN = {"drmsd": 1, "native_q": 2, "dhenergy": 3, "min_distance": 4, "site_match": 7}   # pcv_fn; 2, 3: module 0.8.29; min_distance 4 min, 5 alt_min, 6 max: 0.8.32; 7: 0.8.33
 SS_KINDS = ("alpharmsd", "antibetarmsd")    # cv_kind 8: drmsd (module 0.3.0, M3), optimal / simple (0.8.1, A4)
 SS_TYPES = {"drmsd": 0, "optimal": 1, "simple": 2}
 MSD_KINDS = ("rmsd",)                        # cv_kind 9 (module 0.4.0, M3 R1)
@@ -161,11 +166,23 @@ def _pair_entries(cfg: dict, c, use_pbc: bool) -> None:
         for a, b, i, j in dh_pairs(c):
             sums[min(a, b), max(a, b)] = sums.get((min(a, b), max(a, b)), 0.0) + C * q[i] * q[j]
         pairs, w = list(sums), list(sums.values())
+    elif fn == 4:                                        # every A x B pair, b = beta in pcv_r0
+        fn, par = 4 + MIN_DISTANCE_TYPES.index(p["type"]), p["beta"]
+        pairs = [(a, b) for a in c.atoms[0] for b in c.atoms[1]]
+        w = [1.0] * len(pairs)
+    elif fn == 7:                                        # site 1 x every movable atom, site 2 x ..., in this order (matchKernel)
+        sites, movable = c.atoms[:-1], c.atoms[-1]
+        if any(not isinstance(g, int) and len(g) > 1 for g in sites) or len(sites) > 32 or p["max_atoms"] > 128:
+            raise ValueError(f"CV {c.name}: force_backend molink takes site_match with single atoms as sites, at most 32 sites and "
+                             "max_atoms <= 128; use force_backend torch")
+        nn, par = len(sites), p["max_atoms"]
+        pairs = [(g if isinstance(g, int) else g[0], w) for g in sites for w in movable]
+        w = [p["strength"]] * len(pairs)
     else:
         pairs = pair_indices(c)
         w = list(p["reference"]) if drmsd else list(p["weights"]) if c.kind == "contacts" else [1.0] * len(pairs)
     if fn >= 2:
-        _need_module(c, (0, 8, 29))
+        _need_module(c, (0, 8, 33) if fn == 7 else (0, 8, 32) if fn >= 4 else (0, 8, 29))
     cfg["pair_i"] += [int(i) for i, _ in pairs]
     cfg["pair_j"] += [int(j) for _, j in pairs]
     cfg["pair_cv"] += [ci] * len(pairs)
@@ -173,8 +190,8 @@ def _pair_entries(cfg: dict, c, use_pbc: bool) -> None:
     cfg["pcv_cv"].append(ci)
     cfg["pcv_r0"].append(float(par))
     cfg["pcv_nn"].append(nn)
-    cfg["pcv_cut_start"].append(float(p["cutoff_start"]) if "cutoff" in p else 0.0)
-    cfg["pcv_cut_end"].append(float(p["cutoff"]) if "cutoff" in p else 0.0)
+    cfg["pcv_cut_start"].append(p["r_on"] if fn == 7 else float(p["cutoff_start"]) if "cutoff" in p else 0.0)
+    cfg["pcv_cut_end"].append(p["r_off"] if fn == 7 else float(p["cutoff"]) if "cutoff" in p else 0.0)
     # module 0.8.20: pcv_fn / pcv_sqrt only once a CV with fn > 0 exists (other configs stay byte-for-byte the same)
     if fn and "pcv_fn" not in cfg:
         n_before = len(cfg["pcv_cv"]) - 1
@@ -368,18 +385,38 @@ def _st_entries(cfg: dict, c, use_pbc: bool, neighbor_list: bool = False) -> Non
 
 
 def _pad_grp(cfg: dict, n_cv: int) -> None:
-    """Keep cv_grp (4 per CV, -1 = atom) aligned with the CVs, if any group is used (module 0.6.0)."""
-    if "cv_grp" in cfg:
-        cfg["cv_grp"] += [-1] * (4 * n_cv - len(cfg["cv_grp"]))
+    """Keep cv_grp (4 per CV, -1 = atom; module 0.6.0), cv_par (3 per CV) and cv_mate (one per CV, -1 = none; both 0.8.32)
+    aligned with the CVs, each only if some CV uses it."""
+    for key, k, fill in (("cv_grp", 4, -1), ("cv_par", 3, 0.0), ("cv_mate", 1, -1)):
+        if key in cfg:
+            cfg[key] += [fill] * (k * n_cv - len(cfg[key]))
 
 
-def _attach_lists(force, lists) -> None:
+def _module_on(host, cfg: dict):
+    """(MOLINKForce, trailing module argument): a new Force with ost_geom_bias as its only module, or one more module on `host`
+    (molink M-B: one gather / scatter for all; every module numbers its own globals, tables and lists from 0). The argument is () for
+    module 0, so calls look as before to molink builds without addModule."""
+    lib = module_library("ost_geom_bias")
+    if host is not None:
+        return host, (host.addModule(lib, json.dumps(cfg)),)
+    f = molinkforce().MOLINKForce("abi.module")
+    f.setModuleLibrary(lib)
+    f.setModuleConfig(json.dumps(cfg))
+    return f, ()
+
+
+def many_modules() -> bool:
+    """does the molink build take several modules on one Force"""
+    return hasattr(molinkforce().MOLINKForce, "addModule")
+
+
+def _attach_lists(force, lists, module=()) -> None:
     """Declare the hydration neighbor lists (module 0.7.0) on the MOLINKForce, before any Context is created."""
     for name, a, b, dmax in lists:
         if not hasattr(force, "addNeighborList"):
             raise RuntimeError("hydration_ / steinhardt_neighbor_list need molink's neighbor-list build (MOLINKForce.addNeighborList; "
                                "OM_ES_MOLINK_BUILD = .../build/np-*/cuda)")
-        force.addNeighborList(name, [int(i) for i in a], [int(j) for j in b], float(dmax))
+        force.addNeighborList(name, [int(i) for i in a], [int(j) for j in b], float(dmax), *module)
 
 
 def finish_config(cfg: dict) -> dict:
@@ -401,6 +438,8 @@ def _group_index(cfg: dict, group, center: str, whole: bool, masses, name: str) 
         cfg.setdefault(k, [])
     if center == "geometric":
         w = [1.0] * len(group)
+    elif center == "weights":                            # masses = one weight per group atom (dipole)
+        w = [float(v) for v in masses]
     else:
         if masses is None:
             raise ValueError(f"force_backend molink: CV {name}: a COM point needs the System's masses")
@@ -419,6 +458,62 @@ def _group_index(cfg: dict, group, center: str, whole: bool, masses, name: str) 
     cfg["grp_atoms"] += list(key[0])
     cfg["grp_w"] += w
     return len(keys) - 1
+
+
+def _add_cv(cfg: dict, kind: int, atoms, groups, pbc: int, par=None) -> int:
+    """Append a geometric CV row (atoms / groups: one per point, -1 where the other is used) and return its index."""
+    ci = len(cfg["cv_kind"])
+    cfg["cv_kind"].append(int(kind))
+    cfg["cv_atoms"] += [int(a) for a in atoms] + [-1] * (4 - len(atoms))
+    cfg["cv_pbc"].append(int(pbc))
+    if any(g >= 0 for g in groups) or "cv_grp" in cfg:
+        cfg.setdefault("cv_grp", [])
+        _pad_grp(cfg, ci)
+        cfg["cv_grp"] += [int(g) for g in groups] + [-1] * (4 - len(groups))
+    if par is not None:
+        cfg.setdefault("cv_par", [])
+        _pad_grp(cfg, ci)
+        cfg["cv_par"] += [float(v) for v in par] + [0.0] * (3 - len(par))
+    return ci
+
+
+def _points(cfg: dict, atoms, center: str, pbc: int, masses, name: str):
+    """(atoms, groups) of a list of points, as cv_atoms / cv_grp take them"""
+    a, g = [], []
+    for e in atoms:
+        group = e if isinstance(e, tuple) else (e,)
+        one = len(group) == 1
+        a.append(int(group[0]) if one else -1)
+        g.append(-1 if one else _group_index(cfg, group, center, bool(pbc), masses, name))
+    return a, g
+
+
+def _dipole_entry(cfg: dict, c, pbc: int) -> None:
+    """dipole (module 0.8.32): mu = sum q'_i x_i = Q (C+ - C-), q' = q - mean(q), Q = sum of the positive q' (= minus the
+    sum of the negative ones), C+ / C- = the centres of all atoms (one chain, as CVSet) with weights max(q', 0) / max(-q', 0)."""
+    if c.parameters.get("charges") is None:
+        raise ValueError(f"CV {c.name}: dipole charges missing (PathABias fills them from the System)")
+    q = np.asarray(c.parameters["charges"], dtype=np.float64)
+    q = q - q.mean()
+    pos, neg = np.maximum(q, 0.0), np.maximum(-q, 0.0)
+    total = float(pos.sum())
+    if not (total > 0 and neg.sum() > 0):                # equal charges: mu = 0
+        pos = neg = np.ones(len(q))
+        total = 0.0
+    atoms = [int(a) for a in c.atoms]
+    g = [_group_index(cfg, atoms, "weights", bool(pbc), w, c.name) for w in (neg, pos)]
+    _add_cv(cfg, 22 + NORM_XYZ.index(c.parameters["component"]), [-1, -1], g, pbc, [total])
+
+
+def _mate_rows(cfg: dict, split, use_pbc: bool, masses) -> None:
+    """The second rows of plane_angle / puckering CVs (points 3-5), after every CV of the configuration; split: (index, CV)."""
+    for ci, c in split:
+        pbc = cfg["cv_pbc"][ci]
+        a, g = _points(cfg, c.atoms[3:], c.parameters.get("center", "mass"), pbc, masses, c.name)
+        m = _add_cv(cfg, 32 if len(a) == 3 else 33, a, g, pbc)
+        cfg.setdefault("cv_mate", [])
+        _pad_grp(cfg, m + 1)
+        cfg["cv_mate"][ci], cfg["cv_mate"][m] = m, ci
 
 
 def _torsion_sums(names, byname: dict) -> dict:
@@ -545,7 +640,7 @@ def _cv_entries(cfg: dict, names, byname, use_pbc: bool, masses=None, hyd_list: 
             extra += [a for a in combine_closure(name, byname) if a not in names and a not in extra]
     order = names + extra
     index = {n: base + i for i, n in enumerate(order)}
-    combs, msd_seen = [], {}
+    combs, msd_seen, split = [], {}, []
     for name in order:
         c = byname[name]
         _pad_grp(cfg, len(cfg["cv_kind"]))
@@ -583,6 +678,17 @@ def _cv_entries(cfg: dict, names, byname, use_pbc: bool, masses=None, hyd_list: 
         if c.kind in ST_KINDS:
             _st_entries(cfg, c, use_pbc, st_list)
             continue
+        if c.kind in ("dipole", "point_distance", "plane_angle", "puckering"):   # module 0.8.32
+            _need_module(c, (0, 8, 32))
+            pbc, p = 1 if (use_pbc and c.pbc) else 0, c.parameters
+            if c.kind == "dipole":
+                _dipole_entry(cfg, c, pbc)
+            elif c.kind == "point_distance":
+                _add_cv(cfg, 26 + NORM_XYZ.index(p["component"]), *_points(cfg, c.atoms, p.get("center", "mass"), pbc, masses, name), pbc, p["point"])
+            else:
+                split.append((_add_cv(cfg, SPLIT_KINDS[c.kind, p["component"]],
+                                      *_points(cfg, c.atoms[:3], p.get("center", "mass"), pbc, masses, name), pbc), c))
+            continue
         if c.kind not in NEED:
             raise ValueError(f"force_backend molink: CV {name} of kind {c.kind!r} has no MOLINK module yet "
                              f"(M1: {sorted(NEED)}; M3: {list(PAIR_KINDS) + list(PAIR_FN) + list(SS_KINDS) + list(MSD_KINDS) + list(GYRATE_KINDS)}; "
@@ -614,6 +720,7 @@ def _cv_entries(cfg: dict, names, byname, use_pbc: bool, masses=None, hyd_list: 
             _pad_grp(cfg, len(cfg["cv_kind"]) - 1)
             cfg["cv_grp"] += slots_g + [-1] * (4 - len(slots_g))
         cfg["cv_pbc"].append(pbc)
+    _mate_rows(cfg, split, use_pbc, masses)
     # combine rows in topological order (stable: declaration order within a depth, so non-nested configurations get
     # the same rows in the same order as before 2026-11-20)
     depth = combine_depth([byname[n] for n in order])
@@ -860,7 +967,10 @@ class PathBMolink(PathBMetaD):
 
     def __init__(self, pa: PathABias, spec, system: mm.System, *, force_group: int | None = None,
                  hydration_neighbor_list: bool = False, steinhardt_neighbor_list: bool = False,
-                 pair_share: bool = False, **ignored):
+                 pair_share: bool = False, host=None, **ignored):
+        """host (2026-12-24, composite): a path A / path B object whose MOLINKForce takes this table as one more module"""
+        if host is not None and getattr(pa, "merged", False):
+            raise ValueError(f"{spec.name}: host is for composite, where the static terms keep their own module")
         if spec.kind == "pbmetad":
             raise ValueError(f"{spec.name}: pbmetad uses PathBPBMolink (N one-dimensional families), not PathBMolink")
         # Sidecar method, VES stop rule and basis checks, periodicity checks, grid, table name: PathBMetaD's own code
@@ -905,21 +1015,19 @@ class PathBMolink(PathBMetaD):
             self.values = {"kernels": np.zeros((0, 5)), "zed": 1.0, "kdenorm": 1.0, "n": -1}
         else:
             table = _table_array(self.values) if self.table_fit else _table_array(self._coefficients(self.values))
-        f = molinkforce().MOLINKForce("abi.module")
-        f.setModuleLibrary(module_library("ost_geom_bias"))
-        f.setModuleConfig(json.dumps(cfg))
-        self.table_index = f.addTable("bias", [len(table)])
-        f.setTableValues(self.table_index, table)
-        _attach_lists(f, lists)
+        f, self._m = _module_on(None if host is None else host.force, cfg)
+        self.table_index = f.addTable("bias", [len(table)], *self._m)
+        f.setTableValues(self.table_index, table, *self._m)
+        _attach_lists(f, lists, self._m)
         _merged_globals(f, pa)
         if self.table_fit:
-            f.addGlobalParameter(self.table_seq_name, 0.0)
+            f.addGlobalParameter(self.table_seq_name, 0.0, *self._m)
         if self.opes_gpu:
-            f.addGlobalParameter(self.opes_n_name, -1.0)
+            f.addGlobalParameter(self.opes_n_name, -1.0, *self._m)
         if force_group is not None:
             f.setForceGroup(force_group)
         self.cvforce = self.force = f
-        self.force_index = system.addForce(f)
+        self.force_index = system.addForce(f) if host is None else host.force_index
 
     OPES_KERNEL_CAPACITY = 65536   # design_opes_gpu_table.md D2 (OM_ES_OPES_KERNEL_CAP overrides)
 
@@ -965,9 +1073,9 @@ class PathBMolink(PathBMetaD):
         if hasattr(self.force, "setTableValuesRange"):
             # molink B6 (build b6-20261127T102558): write only the header and the kernels in use; the plugin uploads
             # only the range that changed. Older builds: the whole capacity.
-            self.force.setTableValuesRange(self.table_index, 0, buf[:3 + 5 * max(n, 0)])
+            self.force.setTableValuesRange(self.table_index, 0, buf[:3 + 5 * max(n, 0)], *self._m)
         else:
-            self.force.setTableValues(self.table_index, buf)
+            self.force.setTableValues(self.table_index, buf, *self._m)
         context.setParameter(self.opes_n_name, float(n))
         self.values = {"kernels": np.array(K), "zed": float(values["zed"]), "kdenorm": float(values["kdenorm"])}
         if n < 0:
@@ -995,13 +1103,13 @@ class PathBMolink(PathBMetaD):
         if vals.ndim != 1:
             raise ValueError(f"metad {self.name}: table must be 1-D, got shape {vals.shape}")
         if self.table_fit:   # 0.8.21: node values only; the new version makes the module refit before its next use
-            self.force.setTableValues(self.table_index, _table_array(vals))
+            self.force.setTableValues(self.table_index, _table_array(vals), *self._m)
             # strictly above every value this Force has set and the Context's current value (a checkpoint restores
             # it): the module refits whenever the value differs from its last fit, so it must never come back
             self.table_seq = max(self.table_seq, int(context.getParameter(self.table_seq_name))) + 1
             context.setParameter(self.table_seq_name, float(self.table_seq))
         else:
-            self.force.setTableValues(self.table_index, _table_array(self._coefficients(vals)))
+            self.force.setTableValues(self.table_index, _table_array(self._coefficients(vals)), *self._m)
         self.force.updateParametersInContext(context)
         self.values = vals
 

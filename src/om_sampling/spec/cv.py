@@ -22,7 +22,7 @@ Conventions (fixed, tested):
     dipole -> PLUMED DIPOLE: atoms = a flat list of >= 2 single atoms, made whole by chaining (as gyrate) if pbc;
     charges q_i ("charges", e; default: the System's NonbondedForce charges, filled in by the TorchForce leg's
     PathABias) shifted by their mean so the group is neutral; mu = sum_i q_i' x_i; "component" norm (default, |mu|)
-    | x | y | z; e nm, non-periodic. 2026-12-16 (TODOLIST 1215 H14), TorchForce leg.
+    | x | y | z; e nm, non-periodic. 2026-12-16 (TODOLIST 1215 H14); MOLINK: module >= 0.8.32.
     dihcor -> PLUMED DIHCOR: atoms = ((a1..a8), ...) one tuple of 8 single atoms per term (torsion a1-a4 and torsion
     a5-a8); s = sum_terms 0.5 (1 + cos(phi - psi)); minimum image on the bond vectors if pbc; dimensionless,
     non-periodic. 2026-12-16 (TODOLIST 1215 H14). MOLINK since 2026-12-22 (as torsion, combine and trig rows).
@@ -30,7 +30,7 @@ Conventions (fixed, tested):
     atoms, made whole by chaining if pbc); "component" for 5: phs (rad, periodic), amp (rad), Zx, Zy (rad; from the
     torsions (1,2,3,4) and (3,4,0,1), Altona-Sundaralingam form as PLUMED); for 6 (Cremer-Pople): qx, qy, qz,
     amplitude (nm), theta (rad, computed as atan2(sqrt(2(A^2+B^2)), C), equal to PLUMED's acos form), phi (rad,
-    periodic, atan2(-A, B) in (-pi, pi]; PLUMED declares [0, 2pi): the same angle modulo 2pi). TorchForce leg.
+    periodic, atan2(-A, B) in (-pi, pi]; PLUMED declares [0, 2pi): the same angle modulo 2pi). MOLINK: module >= 0.8.32.
     gyration_shape -> PLUMED GYRATION TYPE = TRACE | KAPPA2 | ASPHERICITY | ACYLINDRICITY | GTPC_1..3 | GYRATION_1..3
     ("type" lower case; 2026-12-16, TODOLIST 1215 H20): atoms a flat list of single atoms (made whole if pbc), weights
     unit ("center" geometric, PLUMED default) or masses ("center" mass, MASS_WEIGHTED); T = sum_i w_i d_i d_i^T / W
@@ -79,7 +79,7 @@ Conventions (fixed, tested):
     (A, B) two disjoint groups of single atoms, r over all A x B pairs (minimum image if pbc); "beta" (> 0, required, as
     PLUMED) and "type": min (default) b / log sum exp(b / r) | alt_min -(1/b) log sum exp(-b r) | max b log sum
     exp(r / b) (PLUMED MultiColvarShortcuts; log-sum-exp evaluated shifted, same value without overflow); nm.
-    TorchForce leg.
+    MOLINK: module >= 0.8.32.
     native_q -> fraction of native contacts (Best, Hummer & Eaton, PNAS 110, 17874 (2013)), 2026-12-16 (TODOLIST 1215
     H43): atoms = ((a, b), ...) explicit pairs of single atoms, "reference" = their native distances r0 (nm, > 0),
     Q = (1/N) sum_pairs 1 / (1 + exp(beta (r - lambda r0))), "beta" (nm^-1, default 50) and "lambda" (default 1.8:
@@ -114,12 +114,39 @@ Conventions (fixed, tested):
     lambda_2 = lambda_3).
     piv -> permutation-invariant pair descriptor: atoms = (A, B), over the distinct pairs the values S(r): "power" q (1-8):
     sum S^q; or "rank" k: the k-th largest S, readout only. All of these: minimum image if pbc, TorchForce leg.
+    site_match -> how many sites are filled by different atoms: atoms = (site_1, ..., site_M, W), a site an atom or a group
+    (geometric centre), W the interchangeable atoms (e.g. water oxygens, ions). Soft matching in which a site takes at most
+    one atom and an atom at most one site, with weights "strength" x S(r) (default 100; one site with one atom at r <= "r_on"
+    counts 0.90; 1000: 0.97), S = 1 up to "r_on", 0 from "r_off" (nm). Between 0 and M; smooth; swapping two atoms of W
+    changes nothing; an atom near two sites is not counted twice (hydration does). "max_atoms" (default 64) atoms nearest to a site
+    are used; if more are within r_off -> NaN (2026-12-23). MOLINK: module >= 0.8.33 (sites single atoms, at most 32, max_atoms <= 128).
+    sprint -> SPRINT coordinates (Pietrucci and Andreoni 2011) of the contact graph on the points `atoms`, A_ij = S(r_ij):
+    s_i = sqrt(N) lambda v_i, lambda and v >= 0 the leading eigenpair of A. "component": lambda (default) | total (sum of s_i) |
+    node (s of point "index", from 1) | rank (the "index"-th smallest s_i, readout only: its gradient jumps where two swap
+    order). If the graph falls apart into parts with equal lambda, v is not defined and the gradient of total / node diverges;
+    lambda has the kink of a level crossing there (2026-12-23), TorchForce leg. Both: minimum image if pbc.
+    water_wire -> how much is missing for a water wire between two points, nm (2026-12-23, TODOLIST 16): atoms = (A, B, W), A and B atoms or
+    groups (geometric centres), W the waters (oxygens). Over all chains A - w - ... - B of at most "max_links" links (default 12), whose
+    waters lie in the tube of radius "r_off" about the segment A-B (weight S, 1 up to "r_on"):
+    W = -(1/beta) ln sum_chains prod S(w) prod exp(-beta c(d)), c(d) = hop + smooth ln(1 + e^((d - r0) / smooth)): a soft minimum over chains of
+    (sum of what the links exceed "r0" by) + hop x (number of links). About hop x links when a chain of links <= r0 exists, plus the width of the gap when
+    not; with no water |AB| - r0. Every link pulls with at most 1, and a change of the best chain is smooth. "r0" default 0.35 (O-O limit of a
+    hydrogen bond, Luzar and Chandler 1996), "smooth" 0.01 nm, "beta" 100 nm^-1, "hop" 0.02 nm (without it the number of detours would lower W; the
+    neighbours of a water times e^(-beta hop) should stay below 1). "max_atoms" (default 64): more waters in the tube -> NaN. |AB|, and |AB| / 2 + r_off, must
+    stay below half the box. Positions only: no hydrogens, no direction. analysis.water_wire gives chain, break and lifetime of a trajectory.
+    ligand_pose -> pose of a ligand in the frame of three receptor points (2026-12-23, TODOLIST 17): atoms = (P1, P2, P3, L): origin P1, axis e1 = P1 -> P2,
+    P3 in the e1 e2 plane (atoms or groups, geometric centres), L the ligand's single atoms (made whole by chaining if pbc). "component":
+    axial (centre of L along e1, nm) | radial (its distance from the axis, nm; no gradient on the axis) | cosine (of the angle between e1 and the vector L_i -> L_j, "vector": [i, j],
+    counted from 0 in L) | cosine2 (its square: the same for a vector and its reverse) | rmsd, msd (nm, nm^2; to "reference", the (n, 3) coordinates of L in that
+    frame, no fit of the ligand: shift, turn and shape all count). "permutations": equivalent orders of L (from 0; default only the given one); the msd is then
+    sum_p m_p e^(-b m_p) / sum_p e^(-b m_p), b = "sharpness" (nm^-2, default 1000: poses within 0.001 nm^2 of the best one are mixed), smooth where two equivalents swap.
+    cv.pose writes reference and permutations from a PDB. Both kinds: minimum image if pbc, TorchForce leg.
     point_distance -> distance of one point (atom or group, "center" as distance) from a fixed point in space
     "point" = [x, y, z] (nm) (PLUMED FIXEDATOM + DISTANCE), minimum image if pbc; "component" norm (default, nm) | x |
-    y | z (the minimum-imaged displacement point - fixed). 2026-12-16 (TODOLIST 1215 H56), TorchForce leg.
+    y | z (the minimum-imaged displacement point - fixed). 2026-12-16 (TODOLIST 1215 H56); MOLINK: module >= 0.8.32.
     plane_angle -> points (a, b, c, d, e, f): the angle between the normals n1 = (b - a) x (c - a) and n2 = (e - d) x
     (f - d) (minimum image if pbc), "component" angle (default, [0, pi] rad) | acute (acos|cos|, [0, pi/2]: planes
-    without orientation, e.g. ring stacking; not differentiable at pi/2). 2026-12-16 (TODOLIST 1215 H68), TorchForce leg.
+    without orientation, e.g. ring stacking; not differentiable at pi/2). 2026-12-16 (TODOLIST 1215 H68); MOLINK: module >= 0.8.32.
     vector_angle -> points (a, b, c, d), angle between b - a and d - c in [0, pi] rad (minimum image if pbc;
     "component" defaults to angle); non-periodic; MOLINK: module >= 0.8.29. 2026-12-16 (TODOLIST 1215 H25). PLUMED ANGLE ATOMS=a,b,c,d with 4
     atoms takes the vectors a - b and d - c (colvar/Angle.cpp: delta(pos[1], pos[0]), delta(pos[2], pos[3])), i.e.
@@ -171,17 +198,18 @@ TRIG_FUNCTIONS = ("cos", "sin")
 CELL_COMPONENTS = ("volume", "ax", "by", "cz", "bx", "cx", "cy")   # cell (2026-12-16, TODOLIST 1215 H37)
 KINDS = (tuple(GEOMETRIC_KINDS) + PAIR_KINDS + DRMSD_KINDS + RMSD_KINDS + SS_KINDS + ("gyrate", "position", "hydration")
          + DERIVED_KINDS + STEINHARDT_KINDS + MODEL_KINDS + CUSTOM_KINDS + tuple(VEC_KINDS)
-         + ("dipole", "dihcor", "puckering", "gyration_shape", "dhenergy", "cell", "native_q", "cylinder_count", "bridge", "bridge2", "cavity_volume", "pocket_water", "graph_heat_trace", "graph_fiedler", "piv", "point_distance", "contactmap_dist", "hbond_count", "pca_projection", "min_distance", "alphabeta"))
+         + ("dipole", "dihcor", "puckering", "gyration_shape", "dhenergy", "cell", "native_q", "cylinder_count", "bridge", "bridge2", "cavity_volume", "pocket_water", "graph_heat_trace", "graph_fiedler", "piv", "site_match", "sprint", "water_wire", "ligand_pose", "point_distance", "contactmap_dist", "hbond_count", "pca_projection", "min_distance", "alphabeta"))
 DEFAULT_UNITS = {"distance": "nm", "angle": "rad", "torsion": "rad", "combine": "", "trig": "", "cvpath": "",
                  "coordination": "", "contacts": "", "drmsd": "nm", "rmsd": "nm", "pathmsd": "",
                  "gyrate": "nm", "position": "nm", "alpharmsd": "", "antibetarmsd": "", "parabetarmsd": "", "hydration": "",
                  "q4": "", "q6": "", "local_q4": "", "local_q6": "", "model": "", "custom": "",
-                 "displacement": "nm", "axis_projection": "nm", "vector_angle": "rad", "plane_distance": "nm", "plane_angle": "rad", "dipole": "e nm", "dihcor": "", "puckering": "", "gyration_shape": "", "dhenergy": "kJ/mol", "cell": "nm", "native_q": "", "cylinder_count": "", "bridge": "", "bridge2": "", "cavity_volume": "nm^3", "pocket_water": "nm^3", "graph_heat_trace": "", "graph_fiedler": "", "piv": "", "point_distance": "nm", "contactmap_dist": "", "hbond_count": "", "pca_projection": "nm", "min_distance": "nm", "alphabeta": ""}
+                 "displacement": "nm", "axis_projection": "nm", "vector_angle": "rad", "plane_distance": "nm", "plane_angle": "rad", "dipole": "e nm", "dihcor": "", "puckering": "", "gyration_shape": "", "dhenergy": "kJ/mol", "cell": "nm", "native_q": "", "cylinder_count": "", "bridge": "", "bridge2": "", "cavity_volume": "nm^3", "pocket_water": "nm^3", "graph_heat_trace": "", "graph_fiedler": "", "piv": "", "site_match": "", "sprint": "", "water_wire": "nm", "ligand_pose": "nm", "point_distance": "nm", "contactmap_dist": "", "hbond_count": "", "pca_projection": "nm", "min_distance": "nm", "alphabeta": ""}
 READOUT_ONLY = ("graph_fiedler",)     # plus piv with rank: gradients that jump; no bias may act on them (readout_only)
 
 
 def readout_only(cv) -> bool:
-    return cv.kind in READOUT_ONLY or (cv.kind == "piv" and "rank" in cv.parameters)
+    return cv.kind in READOUT_ONLY or (cv.kind == "piv" and "rank" in cv.parameters) or \
+        (cv.kind == "sprint" and cv.parameters.get("component") == "rank")
 
 
 MIN_DISTANCE_TYPES = ("min", "alt_min", "max")   # PLUMED DISTANCES MIN / ALT_MIN / MAX (TODOLIST 1215 H102)
@@ -517,6 +545,67 @@ class CVSpec:
                 if isinstance(p[k], bool) or not isinstance(p[k], int) or p[k] < 1 or (k == "power" and p[k] > 8):
                     raise ValueError(f"CV {self.name}: piv {k} must be an integer >= 1 (power <= 8)")
                 allowed.add(k)
+            unknown = set(p) - allowed
+        elif self.kind == "water_wire":
+            if isinstance(self.atoms, str) or len(self.atoms) != 3:
+                raise ValueError(f"CV {self.name}: water_wire needs atoms = (A, B, waters)")
+            if "r_on" not in p or "r_off" not in p or not 0 < float(p["r_on"]) < float(p["r_off"]) < math.inf:
+                raise ValueError(f"CV {self.name}: water_wire needs 0 < r_on < r_off (nm)")
+            p["r_on"], p["r_off"] = float(p["r_on"]), float(p["r_off"])
+            for k, dflt in (("r0", 0.35), ("smooth", 0.01), ("beta", 100.0), ("hop", 0.02)):
+                p[k] = float(p.get(k, dflt))
+                if not math.isfinite(p[k]) or p[k] < 0 or (p[k] == 0 and k != "hop"):
+                    raise ValueError(f"CV {self.name}: water_wire needs {k} > 0")
+            p["max_links"], p["max_atoms"] = int(p.get("max_links", 12)), int(p.get("max_atoms", 64))
+            if p["max_links"] < 2 or p["max_atoms"] < 1:
+                raise ValueError(f"CV {self.name}: water_wire needs max_links >= 2 and max_atoms >= 1")
+            unknown = set(p) - {"r_on", "r_off", "r0", "smooth", "beta", "hop", "max_links", "max_atoms"}
+        elif self.kind == "ligand_pose":
+            if isinstance(self.atoms, str) or len(self.atoms) != 4:
+                raise ValueError(f"CV {self.name}: ligand_pose needs atoms = (P1, P2, P3, ligand atoms)")
+            c = p.get("component")
+            if c not in ("axial", "radial", "cosine", "cosine2", "rmsd", "msd"):
+                raise ValueError(f"CV {self.name}: ligand_pose component must be axial, radial, cosine, cosine2, rmsd or msd")
+            allowed = {"component"}
+            if c in ("cosine", "cosine2"):
+                v = p.get("vector")
+                if not isinstance(v, (list, tuple)) or len(v) != 2 or v[0] == v[1] or any(isinstance(k, bool) or not isinstance(k, int) for k in v):
+                    raise ValueError(f"CV {self.name}: ligand_pose {c} needs vector = [i, j], two positions in the ligand's atom list")
+                allowed.add("vector")
+            elif c in ("rmsd", "msd"):
+                r = p.get("reference")
+                if not isinstance(r, (list, tuple)) or not r or any(not isinstance(q, (list, tuple)) or len(q) != 3 for q in r):
+                    raise ValueError(f"CV {self.name}: ligand_pose {c} needs reference = one [x, y, z] (nm, receptor frame) per ligand atom (cv.pose writes it)")
+                p["reference"] = tuple(tuple(float(z) for z in q) for q in r)
+                p["sharpness"] = float(p.get("sharpness", 1000.0))
+                if not (math.isfinite(p["sharpness"]) and p["sharpness"] > 0):
+                    raise ValueError(f"CV {self.name}: ligand_pose needs sharpness > 0")
+                allowed |= {"reference", "permutations", "sharpness"}
+            if self.units == DEFAULT_UNITS["ligand_pose"] and c in ("cosine", "cosine2", "msd"):
+                object.__setattr__(self, "units", "nm^2" if c == "msd" else "")
+            unknown = set(p) - allowed
+        elif self.kind in ("site_match", "sprint"):
+            if isinstance(self.atoms, str) or len(self.atoms) < 2:
+                raise ValueError(f"CV {self.name}: {self.kind} needs " + ("atoms = (site, ..., movable atoms)" if self.kind == "site_match" else "at least 2 points"))
+            if "r_on" not in p or "r_off" not in p or not 0 < float(p["r_on"]) < float(p["r_off"]) < math.inf:
+                raise ValueError(f"CV {self.name}: {self.kind} needs 0 < r_on < r_off (nm)")
+            p["r_on"], p["r_off"] = float(p["r_on"]), float(p["r_off"])
+            allowed = {"r_on", "r_off"}
+            if self.kind == "site_match":
+                p["strength"], p["max_atoms"] = float(p.get("strength", 100.0)), int(p.get("max_atoms", 64))
+                if not (math.isfinite(p["strength"]) and p["strength"] > 0) or p["max_atoms"] < 1:
+                    raise ValueError(f"CV {self.name}: site_match needs strength > 0 and max_atoms >= 1")
+                allowed |= {"strength", "max_atoms"}
+            else:
+                p["component"] = p.get("component", "lambda")
+                if p["component"] not in ("lambda", "total", "node", "rank"):
+                    raise ValueError(f"CV {self.name}: sprint component must be lambda, total, node or rank")
+                allowed.add("component")
+                if p["component"] in ("node", "rank"):
+                    k = p.get("index")
+                    if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= len(self.atoms):
+                        raise ValueError(f"CV {self.name}: sprint {p['component']} needs index 1 .. {len(self.atoms)}")
+                    allowed.add("index")
             unknown = set(p) - allowed
         elif self.kind == "cylinder_count":
             if isinstance(self.atoms, str) or len(self.atoms) != 3:

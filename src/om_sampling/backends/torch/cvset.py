@@ -21,6 +21,8 @@ from ...spec.cv import (CELL_COMPONENTS, MIN_DISTANCE_TYPES, DERIVED_KINDS, GYRA
 from .geometry import angle, mic, norm, periodic_wrap, torsion
 from .bridge2 import Bridge2Block
 from .graph import GraphBlock, PIVBlock
+from .match import SiteMatchBlock, SprintBlock
+from .wire import LigandPoseBlock, WaterWireBlock
 from .hydration import HydrationBlock
 from .pocket import PocketBlock
 from .steinhardt import SteinhardtBlock
@@ -40,7 +42,7 @@ def _f64(x) -> torch.Tensor:
     return torch.tensor(np.asarray(x, dtype=np.float64).reshape(-1), dtype=torch.float64)
 
 
-BLOCK_KINDS = ("bridge2", "cavity_volume", "pocket_water", "graph_heat_trace", "graph_fiedler", "piv")
+BLOCK_KINDS = ("bridge2", "cavity_volume", "pocket_water", "graph_heat_trace", "graph_fiedler", "piv", "site_match", "sprint", "water_wire", "ligand_pose")
 
 
 def _block(c, g, pbc: bool):
@@ -52,6 +54,16 @@ def _block(c, g, pbc: bool):
         return PocketBlock(g[:3], g[3], g[4] if c.kind == "pocket_water" else [], p, pbc)
     if c.kind == "piv":
         return PIVBlock(g[0], g[1], p["r_on"], p["r_off"], p.get("power", 0), p.get("rank", 0), pbc)
+    if c.kind == "site_match":
+        return SiteMatchBlock(g[:-1], g[-1], p["r_on"], p["r_off"], p["strength"], p["max_atoms"], pbc)
+    if c.kind == "water_wire":
+        return WaterWireBlock(g[0], g[1], g[2], p["r_on"], p["r_off"], p["r0"], p["smooth"], p["beta"], p["hop"], p["max_links"], p["max_atoms"], pbc)
+    if c.kind == "ligand_pose":
+        i, j = p.get("vector", (0, 0))
+        return LigandPoseBlock(g[:3], g[3], p["component"], i, j, p.get("reference", ()), p.get("permutations", (tuple(range(len(g[3]))),)),
+                               p.get("sharpness", 0.0), pbc)
+    if c.kind == "sprint":
+        return SprintBlock(g, p["r_on"], p["r_off"], p["component"], p.get("index", 1), pbc)
     return GraphBlock(g, p["r_on"], p["r_off"], p.get("t", 0.0), c.kind == "graph_fiedler", pbc)
 
 

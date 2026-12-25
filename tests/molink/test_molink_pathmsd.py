@@ -263,7 +263,7 @@ GOOD = {"cv_kind": [12, 12], "cv_atoms": [-1] * 8, "cv_pbc": [0, 0], "term_cv": 
     ({"pblk_n": [3, 3], "pblk_nf": [2, 1], "pblk_whole": [0, 0], "pblk_atoms": [0, 1, 2, 0, 1, 2],
       "pblk_ref": GOOD["pblk_ref"] + [0.0] * 9, "pblk_align": [1.0] * 9, "pblk_displace": [1.0] * 9},
      "path block 1 is not used"),
-    ({"cv_kind": [22, 12]}, "cv_kind must be 0..21"),
+    ({"cv_kind": [44, 12]}, "cv_kind must be 0..43"),
 ])
 def test_create_errors(change, reason):
     _module_context(GOOD)       # the unchanged config creates
