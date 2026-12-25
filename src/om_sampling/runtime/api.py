@@ -33,6 +33,9 @@ PathBMetaD (method opes_expanded); with force_backend molink the hosts are PathB
 (pbmetad, docs/design_pbmetad_molink.md) on the same Sidecar methods; eabf ->
 PathBEABF + SidecarRunner (method eabf); static biases -> the path A TorchForce (plus the Sidecar's schedule method
 if a `sidecar:` block is present, as in the sidecar_restart example); no biases -> CV-readout-only SegmentRunner.
+opes_kernels -> molink_force.PathBKernels + SidecarRunner (method opes_kernels: OPES on a kernel list, 1-8 dimensions, no
+grid); kernel_table -> molink_force.KernelTableBias (a fixed table from a file, no Sidecar). Both need force_backend
+molink and ost_geom_bias >= 0.8.25 (more than 4 kernel dimensions: 0.8.26).
 At most one table/extended bias per run, and combinations that were never validated together (e.g. metad + eabf),
 are refused.
 
@@ -43,7 +46,10 @@ LangevinMiddle as above, unchanged) switches to OpenMM's MTSLangevinIntegrator (
 package adds (path A TorchForce, path B tables, MOLINKForces) moves to one free force group evaluated once per
 integrator step; every force group of the user's System is evaluated k times per step (inner step timestep_ps / k).
 timestep_ps stays the length of one integrator step, so pace / segment_steps / steps keep their meaning (in outer
-steps). Recorded in run.json (mts_slow_every, mts_slow_group), not in the identity (as timestep and HMR).
+steps). Recorded in run.json (mts_slow_every, mts_slow_group, mts_integrator), not in the identity (as timestep and HMR).
+run.mts_integrator: openmm (default, as above) | middle (2026-12-22, T137) = runtime/integrators.py MiddleRESPA, the same
+splitting built on LangevinMiddle; MTSLangevinIntegrator lowers T and raises the potential energy against LangevinMiddle
+when there are constraints, also without splitting (numbers: experiments/2026-12-22_mts_check/RESULTS.md).
 
 Seeds (T4): one run.seed; walker k derives integrator seed seed + k and velocity seed seed + 1000000 + k (this is
 the recorded formula; it replaces the hardcoded 7919 + k / 104729 + k of the pre-api examples). run.minimize
@@ -80,13 +86,13 @@ import time
 import numpy as np
 
 from .. import __version__
-from ..spec.bias import EABF_KINDS, STATIC_KINDS, TABLE_KINDS
+from ..spec.bias import EABF_KINDS, KERNEL_TABLE_KINDS, OPES_KERNEL_KINDS, STATIC_KINDS, TABLE_KINDS
 from ..spec.config import Config, config_from_dict, dump_config, load_config
 
 RUN_KEYS = ("platform", "precision", "cuda_graphs", "mode", "segment_steps", "checkpoint_every", "steps",
             "temperature_K", "friction_per_ps", "timestep_ps", "seed", "minimize", "trajectory", "force_backend",
             "async_checkpoint", "hydration_neighbor_list", "steinhardt_neighbor_list", "cv_sharing", "molink_async",
-            "walker_gpus", "hydrogen_mass_amu", "mts_slow_every")
+            "walker_gpus", "hydrogen_mass_amu", "mts_slow_every", "mts_integrator")
 NEIGHBOR_KEYS = ("hydration_neighbor_list", "steinhardt_neighbor_list")
 
 
@@ -94,6 +100,7 @@ def _set_molink_async(pa, metad) -> int:
     """run.molink_async: switch on molink's async execution on every MOLINKForce of the job (path A, path B, composite
     components), before the Context is created. Returns how many; refuses if the molink build lacks the option."""
     hosts = [pa] + (list(getattr(metad, "components", None) or [metad]) if metad is not None else [])
+    hosts += list(getattr(pa, "kernel_tables", ()))
     forces = []
     for h in hosts:
         f = getattr(h, "force", None)
@@ -417,6 +424,12 @@ class Job:
             raise ValueError(f"run.mts_slow_every must be an integer >= 1, got {mts!r}")
         run_opts["mts_slow_every"] = mts
         run_opts["mts_slow_group"] = None
+        mi = run.get("mts_integrator", "openmm")    # T137 (2026-12-22)
+        if mi not in ("openmm", "middle"):
+            raise ValueError(f"run.mts_integrator must be openmm or middle, got {mi!r}")
+        if "mts_integrator" in run and mts is None:
+            raise ValueError("run.mts_integrator needs run.mts_slow_every")
+        run_opts["mts_integrator"] = None if mts is None else mi
         _walker_overrides(cfg.extra.get("system"), walkers)   # system.walkers checked before anything starts
         missing = [k for k in ("segment_steps", "temperature_K", "friction_per_ps", "timestep_ps")
                    if run_opts[k] is None]
@@ -484,6 +497,7 @@ class Job:
         table = [b for b in cfg.biases if b.kind in TABLE_KINDS]
         ext = [b for b in cfg.biases if b.kind in EABF_KINDS]
         table = table + [b for b in cfg.biases if b.kind == "lowrank_opes"]   # docs/design_lowrank_opes.md
+        table = table + [b for b in cfg.biases if b.kind in OPES_KERNEL_KINDS]
         sidecar = dict(cfg.extra.get("sidecar", {}) or {})
         if sidecar.get("method") == "composite":   # several adaptive biases (docs/design_multibias.md §2)
             from ..sidecar.methods.composite import component_biases
@@ -496,7 +510,8 @@ class Job:
         if (table or ext) and not sidecar:
             kind = (table or ext)[0].kind
             method = {"metad": "metad", "opes_metad": "opes", "opes_explore": "opes_explore", "pbmetad": "pbmetad", "ves": "ves",
-                      "opes_expanded": "opes_expanded", "eabf": "eabf", "lowrank_opes": "lowrank_opes"}[kind]
+                      "opes_expanded": "opes_expanded", "eabf": "eabf", "lowrank_opes": "lowrank_opes",
+                      "opes_kernels": "opes_kernels"}[kind]
             raise ValueError(f"bias {(table or ext)[0].name} ({kind}) needs a sidecar: block with method: {method} "
                              "(the table/extended state lives in the Sidecar process)")
         if not cfg.biases and sidecar:
@@ -520,6 +535,7 @@ class Job:
         else:
             pa = PathABias.from_config(self.config, self.system, self.topology, cuda_graphs=graphs)
         self._cvgraph_record(pa)
+        pa.kernel_tables = self._fixed_tables(pa, nl if ro["force_backend"] == "molink" else None)
         table = [b for b in self.config.biases if b.kind in TABLE_KINDS]
         ext = [b for b in self.config.biases if b.kind in EABF_KINDS]
         lowrank = [b for b in self.config.biases if b.kind == "lowrank_opes"]
@@ -538,6 +554,13 @@ class Job:
             else:
                 from .openmm_torchforce import PathBLowRank
                 metad = PathBLowRank(pa, lowrank[0], self.system, cuda_graphs=graphs)
+        elif any(b.kind in OPES_KERNEL_KINDS for b in self.config.biases):
+            from .molink_force import PathBKernels
+            spec = next(b for b in self.config.biases if b.kind in OPES_KERNEL_KINDS)
+            if ro["force_backend"] != "molink":
+                raise ValueError(f"bias {spec.name}: opes_kernels exists only on the native path (run.force_backend: "
+                                 "molink)")
+            metad = PathBKernels(pa, spec, self.system, **nl)
         elif table or ext:
             spec = (table or ext)[0]
             if ro["force_backend"] == "molink":
@@ -590,6 +613,33 @@ class Job:
             runner = SegmentRunner(ctx, pa, ro["segment_steps"], **common)
         return ctx, pa, metad, runner
 
+    def _fixed_tables(self, pa, nl) -> list:
+        """the kernel_table biases as forces. The table's arrays are kept in the run directory
+        (kernel_table_<bias>.npz); a resume compares them with the file the config names, field by field, because one
+        trajectory cannot change its bias half way (another table, feature order or projection)."""
+        from ..bias.kernel_table import KernelTable
+        specs = [b for b in self.config.biases if b.kind in KERNEL_TABLE_KINDS]
+        if not specs:
+            return []
+        if nl is None:
+            raise ValueError(f"bias {specs[0].name}: kernel_table exists only on the native path (run.force_backend: "
+                             "molink)")
+        from .molink_force import KernelTableBias
+        os.makedirs(self.outdir, exist_ok=True)
+        resume = os.path.exists(os.path.join(self.outdir, "state.json"))
+        out = []
+        for b in specs:
+            t = KernelTable.load(b.parameters["file"])
+            kept = os.path.join(self.outdir, f"kernel_table_{b.name}.npz")
+            if resume and os.path.exists(kept):
+                diff = KernelTable.load(kept).differences(t)
+                if diff:
+                    raise ValueError(f"bias {b.name}: {b.parameters['file']} differs from the table this run started "
+                                     f"with ({kept}) in {diff}; start a new run directory for another bias")
+            out.append(KernelTableBias(pa, b, t, self.system, **nl))
+            t.save(kept)
+        return out
+
     # ---- provenance (T9)
     def _mts_integrator(self, n_user_forces: int):
         """MTSLangevinIntegrator (module docstring, Multiple time stepping): our forces -> one free group, once per
@@ -610,6 +660,9 @@ class Job:
             f.setForceGroup(slow)
         ro["mts_slow_group"] = slow
         k = int(ro["mts_slow_every"])
+        if ro["mts_integrator"] == "middle":
+            from .integrators import MiddleRESPA
+            return MiddleRESPA(ro["temperature_K"], ro["friction_per_ps"], ro["timestep_ps"], slow, user, k)
         return mm.MTSLangevinIntegrator(ro["temperature_K"] * u.kelvin, ro["friction_per_ps"] / u.picosecond,
                                         ro["timestep_ps"] * u.picoseconds, [(slow, 1)] + [(g, k) for g in user])
 
@@ -632,6 +685,8 @@ class Job:
         table = [b for b in self.config.biases if b.kind in TABLE_KINDS]
         if not static or not table:
             return False
+        if any(b.kind in KERNEL_TABLE_KINDS for b in self.config.biases):
+            return False   # its module would take the merged static terms a second time
         if dict(self.config.extra.get("sidecar", {}) or {}).get("method") == "composite":
             return False   # K table modules would each take the static terms; composite keeps PathAMolink's own Force
         if self.run_opts["cv_sharing"] is not None:
@@ -677,6 +732,7 @@ class Job:
                        "hmr": self.run_opts["hmr"],
                        "mts_slow_every": self.run_opts["mts_slow_every"],          # TODOLIST 1215 H1
                        "mts_slow_group": self.run_opts["mts_slow_group"],
+                       "mts_integrator": self.run_opts["mts_integrator"],          # T137
                        # 0.8.21 (docs/design_gpu_spline.md D3): where 2D non-periodic MOLINK tables are fitted; bitwise
                        # the same coefficients either way, so recorded here, not in the identity
                        "table_fit": os.environ.get("OM_ES_TABLE_FIT", "device"),

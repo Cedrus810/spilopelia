@@ -47,7 +47,7 @@ int ost_spline2d(int nx, int ny, const double* x, const double* y, const double*
 
 // Multithreaded 2D (2026-11-05; user "修一修"; experiments/2026-11-05_spline_mt/RESULTS.md). OpenMM 8.5.2's
 // create2DSpline (openmmapi/src/SplineFitter.cpp, copy in experiments/2026-11-05_spline_mt/upstream/) is single-threaded
-// and was ~4 ms for 101x101, ~9.5 ms for 211x111 on 181, on the strict critical path at every table commit. Same
+// and was ~4 ms for 101x101, ~9.5 ms for 211x111 on the dev host, on the strict critical path at every table commit. Same
 // algorithm, same arithmetic in the same order, so the result is bitwise OpenMM's (checked against ost_spline2d):
 //  - the row / column 1-D splines and their node derivatives are OpenMM's createSpline / evaluateSplineDerivative code
 //    (Axis1D below), with the axis-only quantities (matrix, sweep factors, Sherman-Morrison vector) computed once per

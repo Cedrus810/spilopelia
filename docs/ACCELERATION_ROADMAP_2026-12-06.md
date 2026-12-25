@@ -1,6 +1,6 @@
 # Spilopelia 整体加速路线：三个比较基准、各杠杆的上限与顺序
 
-制定于 2026-12-06。来由：用户同日提出"开脑洞，直接让它快上 50 倍"，并要求研究之后写成一份文档。
+制定于 2026-12-06，用于评估在现有 OpenMM + MOLINK 架构下各加速杠杆的理论上限与优先级。
 
 本文只做分析与规划：没有改动代码、环境或任何现有文件，也没有新跑 GPU 作业。标【复算】的数字来自对已存 nsys profile 的重新拆分，脚本见附录 A。本文与 `ROADMAP_v2_2026-11-29.md` 不冲突：那边是交付顺序，这边回答"加速的空间在哪、各有多大"。
 
@@ -45,7 +45,7 @@ G2 比纯 OpenMM 多出的开销的去向。从头跑是 225 对 207，多 18 µ
 
 | profile | 体系 | 内容 |
 |---|---|---|
-| `experiments/2026-11-10_molink_perf/run_fulda/base.sqlite` | DHFR，23,558 原子 | 纯 OpenMM，无偏置 |
+| `experiments/2026-11-10_molink_perf/<rtx5090-run>/base.sqlite` | DHFR，23,558 原子 | 纯 OpenMM，无偏置 |
 | `experiments/2026-11-24_layer_streams/nsys_async/async0/v1_C1/prof.sqlite` | PTP1B，48,652 原子 | C1（最轻的一层）+ 异步 MOLINK |
 | `experiments/2026-11-27_boundary_perf/out/nsys_G2/timeline.txt` | PTP1B | G2 普通步的时间线 |
 
@@ -151,7 +151,7 @@ PTP1B 无偏步按 207 µs 算的近似构成：第一个力内核之前约 83 �
 
 - **B4 composite 合并。** 实测 composite 比 C3 每步多约 22 µs（两个额外的原生力）和约 20 µs（第二张表的边界工作）。同频分量合并后，前一项可省。
 - **B5 读数。** G2 读数摊到每步 4.2 µs。保持 float64 读数合同，原子子集传输要重测后再决定。
-- **B6 内核融合。** molink 窗口量过：PTP1B C2 的 20 个二面角/三角行，ost_geom_bias 每步加成 19.1 µs，KERNELCRAFT 融合算子 8.2 µs（5090，本窗口未核实）。G2 时间线里原生内核与 OpenMM 的 FFT 同时驻留，少占 SM 时间就是少争用。这类改动受逐位约束。
+- **B6 内核融合。** molink 侧测得：PTP1B C2 的 20 个二面角/三角行，ost_geom_bias 每步加成 19.1 µs，KERNELCRAFT 融合算子 8.2 µs（5090，待独立复测）。G2 时间线里原生内核与 OpenMM 的 FFT 同时驻留，少占 SM 时间就是少争用。这类改动受逐位约束。
 - **B7 直接对 kernel 求和。** 换表现在只占 0.7 µs/步，速度上不值得做。它的价值在别处：没有表和样条，1D、3D、周期表、`OPES_EXPLORE` 不需要各做一套 GPU 建表（V1.1-2 的建表部分可以不做），维数高了也不受网格规模限制。它与表路径不逐位相同，要作为新模式进运行身份。
 
 ### A1 / A2. 把重 CV 轴当头条数字

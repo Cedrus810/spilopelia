@@ -19,7 +19,10 @@ from ...cv.selection import combine_depth, combine_order, derived_rows, dh_const
 from ...spec.cv import (CELL_COMPONENTS, MIN_DISTANCE_TYPES, DERIVED_KINDS, GYRATION_TYPES, MODEL_KINDS, TERMINAL_KINDS, POSITION_COMPONENTS, PUCKER_COMPONENTS, SS_KINDS,
                         VEC_COMPONENTS, VEC_KINDS)
 from .geometry import angle, mic, norm, periodic_wrap, torsion
+from .bridge2 import Bridge2Block
+from .graph import GraphBlock, PIVBlock
 from .hydration import HydrationBlock
+from .pocket import PocketBlock
 from .steinhardt import SteinhardtBlock
 from .rmsd import MSDBlock
 from .cvpath import CVPathBlock
@@ -35,6 +38,21 @@ def _long(x) -> torch.Tensor:
 
 def _f64(x) -> torch.Tensor:
     return torch.tensor(np.asarray(x, dtype=np.float64).reshape(-1), dtype=torch.float64)
+
+
+BLOCK_KINDS = ("bridge2", "cavity_volume", "pocket_water", "graph_heat_trace", "graph_fiedler", "piv")
+
+
+def _block(c, g, pbc: bool):
+    """the module of a BLOCK_KINDS CV; g = its atom groups as local indices"""
+    p = c.parameters
+    if c.kind == "bridge2":
+        return Bridge2Block(g[0], g[1], g[2], p["r_on"], p["r_off"], p["rw_on"], p["rw_off"], p["max_waters"], pbc)
+    if c.kind in ("cavity_volume", "pocket_water"):
+        return PocketBlock(g[:3], g[3], g[4] if c.kind == "pocket_water" else [], p, pbc)
+    if c.kind == "piv":
+        return PIVBlock(g[0], g[1], p["r_on"], p["r_off"], p.get("power", 0), p.get("rank", 0), pbc)
+    return GraphBlock(g, p["r_on"], p["r_off"], p.get("t", 0.0), c.kind == "graph_fiedler", pbc)
 
 
 class CVSet(torch.nn.Module):
@@ -89,6 +107,7 @@ class CVSet(torch.nn.Module):
         msd_defs, rmsd_rows, path_rows = {}, [], []  # rmsd / pathmsd (docs/rmsd_path.md)
         gyr_rows, pos_rows, ss_rows = [], [], []     # gyrate / position / secondary structure
         pca_rows = []                                # pca_projection (TODOLIST 1215 H101)
+        br2_rows = []                                # BLOCK_KINDS (T142-T144): one module per CV on the gathered atoms
         hyd_rows = []                                # hydration (docs/cv_hydration.md)
         st_rows = []                                 # q4 / q6 / local_q* (contract §1.5, design_steinhardt §6)
         dr_pairs, dr_rows = [], []                   # drmsd (docs/design_drmsd.md): pair terms, CVs
@@ -111,6 +130,9 @@ class CVSet(torch.nn.Module):
         pk_rows = {5: [], 6: []}                     # puckering (TODOLIST 1215 H14): (entry ids, component, slot)
         for c in cvs:
             if c.kind in DERIVED_KINDS or c.kind in TERMINAL_KINDS:
+                continue
+            if c.kind in BLOCK_KINDS:
+                br2_rows.append(c)
                 continue
             if c.kind == "hydration":
                 hyd_rows.append(c)
@@ -271,6 +293,7 @@ class CVSet(torch.nn.Module):
                        | {a for c in ss_rows for seg in c.parameters["segments"] for a in seg}
                        | {a for c in pca_rows for a in c.atoms}
                        | {a for c in hyd_rows for group in c.atoms for a in group}
+                       | {a for c in br2_rows for g in c.atoms for a in ((g,) if isinstance(g, int) else g)}
                        | {a for c in st_rows for group in c.atoms for a in group})
         local = {a: i for i, a in enumerate(atoms)}
         blocks, offsets, off = [], [], 0
@@ -308,7 +331,7 @@ class CVSet(torch.nn.Module):
         # Entries are created one per point in point order, so then xe == P.
         self.direct = all(spans[pt][1] == 1 for pt in spans) and not self.unwrap
         self.register_buffer("p_atom", _long([entries[spans[pt][0]][1] for pt in range(len(points))]))
-        self.need_x = bool(blocks) or bool(ss_rows) or bool(hyd_rows) or bool(st_rows) or not self.direct   # blocks index x (local)
+        self.need_x = bool(blocks) or bool(ss_rows) or bool(hyd_rows) or bool(br2_rows) or bool(st_rows) or not self.direct   # blocks index x (local)
         for k, rows in kinds.items():
             n = {"distance": 2, "angle": 3, "torsion": 4}[k]
             self.register_buffer(f"{k}_pts", _long([r[0] for r in rows]).reshape(-1, n))
@@ -318,7 +341,7 @@ class CVSet(torch.nn.Module):
         # one geometric kind only, outputs in declaration order: s is that kind's values (no zeros + index_copy)
         geo = [k for k in ("distance", "angle", "torsion") if kinds[k]]
         only_geo = (len(geo) == 1 and not pairs and not msd_defs and not gyr_rows and not pos_rows and not ss_rows and not pca_rows
-                    and not hyd_rows and not st_rows and not dr_rows and not any(c.kind in DERIVED_KINDS or c.kind in TERMINAL_KINDS or c.kind in VEC_KINDS
+                    and not hyd_rows and not br2_rows and not st_rows and not dr_rows and not any(c.kind in DERIVED_KINDS or c.kind in TERMINAL_KINDS or c.kind in VEC_KINDS
                                         or c.kind in ("dipole", "dihcor", "puckering", "gyration_shape", "dhenergy", "cell", "native_q", "cylinder_count", "bridge", "point_distance", "contactmap_dist", "hbond_count", "min_distance", "alphabeta")
                                         for c in cvs))
         self.sole = geo[0] if only_geo and [r[2] for r in kinds[geo[0]]] == list(range(len(cvs))) else ""
@@ -486,6 +509,10 @@ class CVSet(torch.nn.Module):
                      bool(use_pbc and c.pbc) and len(c.atoms) > 1) for c in pca_rows])
         self.pca_out = [slot[c.name] for c in pca_rows]
         self.register_buffer("pca_out_t", _long(self.pca_out))
+        self.br2_blocks = torch.nn.ModuleList([
+            _block(c, [[local[a] for a in ((g,) if isinstance(g, int) else g)] for g in c.atoms], bool(use_pbc and c.pbc))
+            for c in br2_rows])
+        self.register_buffer("br2_out_t", _long([slot[c.name] for c in br2_rows]))
         self.hyd_blocks = torch.nn.ModuleList([
             HydrationBlock([local[a] for a in c.atoms[0]], [local[a] for a in c.atoms[1]], c.parameters["r_on"],
                            c.parameters["r_off"], bool(use_pbc and c.pbc))
@@ -876,6 +903,11 @@ class CVSet(torch.nn.Module):
             for blk in self.pca_blocks:
                 pcv.append(blk(x, box).reshape(1))
             s = s.index_copy(0, self.pca_out_t, torch.cat(pcv).to(s.dtype))
+        if len(self.br2_blocks) > 0:
+            br2: List[torch.Tensor] = []
+            for bb in self.br2_blocks:
+                br2.append(bb(x, box).reshape(1))
+            s = s.index_copy(0, self.br2_out_t, torch.cat(br2).to(s.dtype))
         if len(self.hyd_blocks) > 0:
             hyd: List[torch.Tensor] = []
             for blk in self.hyd_blocks:

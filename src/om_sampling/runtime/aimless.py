@@ -27,10 +27,11 @@ import sys
 import numpy as np
 
 from .committor import _in_box, _nm
+from .path_start import load_frame, record, stop
 
 
 def run(config_path, outdir, a_box, b_box, shots=50, dt_steps=10, max_steps=20000, check_every=10, pdb=None,
-        seed=1) -> dict:
+        seed=1, frames_npy=None, frame=0) -> dict:
     import openmm as mm
     import openmm.app as app
     import openmm.unit as u
@@ -56,7 +57,10 @@ def run(config_path, outdir, a_box, b_box, shots=50, dt_steps=10, max_steps=2000
                                             ro["timestep_ps"] * u.picoseconds)
         integ.setRandomNumberSeed(ro["seed"] + h)
         ctx.append(mm.Context(job.system, integ, plat, props))
-    if pdb is not None:
+    if frames_npy is not None:
+        x, b = load_frame(frames_npy, frame)
+        pos, box = _nm(x), (_nm(b) if b is not None else None if job.box is None else _nm(job.box))
+    elif pdb is not None:
         f = app.PDBFile(pdb)
         pos, box = _nm(f.getPositions()), f.topology.getPeriodicBoxVectors()
     else:
@@ -86,7 +90,7 @@ def run(config_path, outdir, a_box, b_box, shots=50, dt_steps=10, max_steps=2000
         c0.setPeriodicBoxVectors(*box)
     c0.setPositions(pos)
     sp = c0.getState(getPositions=True)                         # shooting point (positions; velocities drawn per shot)
-    log, acc = [], 0
+    log, acc, src = [], 0, {"shot": None, "half": None}          # src: the accepted shot whose +-dt point is shot from
     for k in range(shots):
         c0.setState(sp)
         c0.setVelocitiesToTemperature(ro["temperature_K"] * u.kelvin, ro["seed"] + 1000000 + k)
@@ -98,13 +102,16 @@ def run(config_path, outdir, a_box, b_box, shots=50, dt_steps=10, max_steps=2000
         o2, n2, s2 = half(ctx[1], bwd)
         ok = {o1, o2} == {"A", "B"}
         log.append({"shot": k, "shooting_point": sp_cvs, "outcomes": [o1, o2], "accepted": ok,
-                    "path_steps": n1 + n2})
+                    "path_steps": n1 + n2, "stop": [stop(o1), stop(o2)], "point_from": src,
+                    "velocity_seed": ro["seed"] + 1000000 + k, "integrator_seeds": [ro["seed"], ro["seed"] + 1]})
         if ok:
             acc += 1
-            nxt = s1 if rng.random() < 0.5 else s2
+            h = 1 if rng.random() < 0.5 else 2
+            nxt = s1 if h == 1 else s2
             if nxt is not None:
-                sp = nxt
+                sp, src = nxt, {"shot": k, "half": h}
     out = {"shots": shots, "accepted": acc, "acceptance": acc / shots if shots else None, "dt_steps": dt_steps,
+           "start_record": record(pdb, frames_npy, frame),
            "log": log}
     os.makedirs(outdir, exist_ok=True)
     with open(os.path.join(outdir, "aimless.json"), "w") as fh:
@@ -124,10 +131,12 @@ def main(argv=None) -> int:
     ap.add_argument("--max-steps", type=int, default=20000)
     ap.add_argument("--check-every", type=int, default=10)
     ap.add_argument("--pdb", default=None)
+    ap.add_argument("--frames-npy", default=None, help="start from frame --frame of analysis.select_frames output")
+    ap.add_argument("--frame", type=int, default=0)
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args(argv)
     r = run(a.config, a.outdir, parse_state(a.a)[1], parse_state(a.b)[1], a.shots, a.dt_steps, a.max_steps,
-            a.check_every, a.pdb, a.seed)
+            a.check_every, a.pdb, a.seed, a.frames_npy, a.frame)
     print(json.dumps({k: v for k, v in r.items() if k != "log"}))
     return 0
 

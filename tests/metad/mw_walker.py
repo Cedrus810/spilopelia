@@ -57,11 +57,11 @@ def main():
         from molink.runtime.segment import SegmentRunner
         base = SegmentRunner._checkpoint
 
-        def patched(self, step):
+        def patched(self, step, *rest):
             if step == a.crash_before_checkpoint:
                 print(f"walker {a.walker_id}: injected crash before writing checkpoint {step}", flush=True)
                 os._exit(3)
-            base(self, step)
+            base(self, step, *rest)
         SegmentRunner._checkpoint = patched
     from om_sampling.spec import load_config
     cfg = load_config(a.config)

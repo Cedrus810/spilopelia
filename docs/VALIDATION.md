@@ -9,11 +9,11 @@ tests/run_matrix.sh {cpu|plumed|gpu|crash|all}
 ```
 
 The runs are hardware-dependent: `cpu` runs anywhere (Reference platform); `plumed` needs `plumed4dev` + `mpirun`
-(181 only, GLIBC 2.43+); `gpu` needs a CUDA GPU + CUDA Graphs (181); `crash` injects process kills (any node, but most crash
+(PLUMED host only, GLIBC 2.43+); `gpu` needs a CUDA GPU + CUDA Graphs (GPU host); `crash` injects process kills (any node, but most crash
 tests also carry `gpu`). This table is updated by hand after each accepted run — the evidence pointer is the
 authoritative record, not this table. Last full-group runs (2026-10-28, after the backends/torch kernel trim,
-`tests/_out/matrix_2026-10-28_trim_*.log`; no newer full-group run is recorded): `cpu` 144 passed (181);
-`plumed` 49 passed (181); `gpu or crash` minus plumed: 44 passed on the RTX 5090 host.
+`tests/_out/matrix_2026-10-28_trim_*.log`; no newer full-group run is recorded): `cpu` 144 passed (`<dev-host>`);
+`plumed` 49 passed (`<dev-host>`); `gpu or crash` minus plumed: 44 passed on the RTX 5090 host.
 
 | Row | cpu | plumed (oracle) | gpu | crash |
 |---|---|---|---|---|

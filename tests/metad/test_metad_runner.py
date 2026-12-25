@@ -185,7 +185,7 @@ def test_strict_equals_local_lag1(ala2, ref):
     assert dp0 > 0 and first == PACE + N  # the first boundary after the first hill
 
 
-@pytest.mark.plumed  # plumed4dev + mpirun (181 only)
+@pytest.mark.plumed  # plumed4dev + mpirun (PLUMED host only)
 def test_hills_vs_plumed(ref):
     from om_sampling.diagnostics.plumed_driver import metad_replay
     from test_metad_grid import TOL_CENTRE, rounding_bound

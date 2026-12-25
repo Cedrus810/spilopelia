@@ -1,0 +1,35 @@
+# OPES on 7 projections y = A r + b of 8 distances (ala2); sigma is in units of y
+#   export OM_ES_MOLINK_BUILD=<molink CUDA build>  OM_ES_MOLINK_MODULES=<dir with ost_geom_bias >= 0.8.26>
+#   python -m om_sampling.runtime.check  <this file>                     # module version, dimensions, CVs: before running
+#   python -m om_sampling.runtime.api    <this file> --outdir runs/x     # same command again = resume
+#   python -m om_sampling.analysis.opes_export runs/x                    # freeze the final bias as a kernel_table
+system: {loader: ala2}
+cvs:
+  - {name: r1x8, kind: distance, atoms: [1, 8]}
+  - {name: r1x14, kind: distance, atoms: [1, 14]}
+  - {name: r4x14, kind: distance, atoms: [4, 14]}
+  - {name: r4x16, kind: distance, atoms: [4, 16]}
+  - {name: r8x16, kind: distance, atoms: [8, 16]}
+  - {name: r10x18, kind: distance, atoms: [10, 18]}
+  - {name: r5x15, kind: distance, atoms: [5, 15]}
+  - {name: r6x18, kind: distance, atoms: [6, 18]}
+biases:
+  - name: k
+    kind: opes_kernels
+    cvs: [r1x8, r1x14, r4x14, r4x16, r8x16, r10x18, r5x15, r6x18]
+    projection:
+        - [-3.056109, 6.108287, -2.700382, -3.763023, -11.107681, -2.547574, 13.280196, 5.065800]
+        - [11.898089, -0.883858, 5.370024, 3.885000, -10.361848, 9.828572, -2.264498, 2.151102]
+        - [-6.695935, -15.730421, -4.152841, -1.507368, -4.657488, 6.283824, 3.273132, -4.038319]
+        - [-2.658393, 6.714727, -9.630737, 12.922818, 1.613513, 7.364302, 2.644527, -4.925968]
+        - [-7.384190, -3.271769, 1.825277, 10.810403, -4.905490, -5.621525, -6.140891, 11.008946]
+        - [-9.581122, 7.320681, -0.084726, -7.987453, -4.118648, 8.688009, -9.893617, 0.689006]
+        - [-3.434462, -0.437365, 7.714952, 0.538653, 9.679340, 9.622862, 7.563191, 9.203890]
+    sigma: 0.4
+    barrier: 15.0
+    pace: 100
+    temperature: 300.0
+    capacity: 1024
+sidecar: {method: opes_kernels}
+run: {steps: 50000, segment_steps: 100, checkpoint_every: 10, platform: CUDA, force_backend: molink, temperature_K: 300.0,
+      friction_per_ps: 1.0, timestep_ps: 0.002, seed: 20261222}

@@ -67,10 +67,15 @@ from ..spec.cv import DERIVED_KINDS
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 CV_KINDS = {"distance": 0, "angle": 1, "torsion": 2}
 POSITION = {"x": 3, "y": 4, "z": 5}
-NEED = {"distance": 2, "angle": 3, "torsion": 4, "position": 1}
-TERM_KINDS = {"harmonic": 0, "upper_wall": 1, "lower_wall": 2}
+VEC_KINDS = {("displacement", "x"): 14, ("displacement", "y"): 15, ("displacement", "z"): 16,   # module 0.8.29
+             ("axis_projection", "proj"): 17, ("axis_projection", "ext"): 18, ("vector_angle", "angle"): 19,
+             ("plane_distance", "signed"): 20, ("plane_distance", "abs"): 21}
+NEED = {"distance": 2, "angle": 3, "torsion": 4, "position": 1, "displacement": 2, "axis_projection": 3, "vector_angle": 4,
+        "plane_distance": 4}
+TERM_KINDS = {"harmonic": 0, "upper_wall": 1, "lower_wall": 2, "linear": 3}   # linear: module 0.8.23 (spec kind since 2026-12-22)
 PAIR_KINDS = ("coordination", "contacts")   # cv_kind 7 (module 0.3.0, M3)
 DRMSD_KINDS = ("drmsd",)                     # cv_kind 7 with pcv_fn 1 / pcv_sqrt (module 0.8.20, docs/design_drmsd.md)
+PAIR_FN = {"drmsd": 1, "native_q": 2, "dhenergy": 3}   # pcv_fn; 2, 3: module 0.8.29
 SS_KINDS = ("alpharmsd", "antibetarmsd")    # cv_kind 8: drmsd (module 0.3.0, M3), optimal / simple (0.8.1, A4)
 SS_TYPES = {"drmsd": 0, "optimal": 1, "simple": 2}
 MSD_KINDS = ("rmsd",)                        # cv_kind 9 (module 0.4.0, M3 R1)
@@ -109,6 +114,29 @@ def module_library(name: str) -> str:
     return path
 
 
+def module_version(path: str | None = None) -> tuple:
+    """(major, minor, patch) of an ost_geom_bias library, read from the version string its description carries; nothing
+    is loaded, so it works without a GPU. path: default the library this process would use (module_library)."""
+    import re
+    with open(path or module_library("ost_geom_bias"), "rb") as fh:
+        m = re.search(rb'"version":"(\d+)\.(\d+)\.(\d+)"', fh.read())
+    if m is None:
+        raise RuntimeError(f"{path or module_library('ost_geom_bias')}: no version string")
+    return tuple(int(x) for x in m.groups())
+
+
+def kernel_module_version(d: int, periodic: bool = False) -> tuple:
+    """the first module version whose ok_* evaluates d kernel dimensions (with angles: ok_per)."""
+    return (0, 8, 27) if periodic else (0, 8, 25) if d <= 4 else (0, 8, 26)
+
+
+def _need_module(c, version: tuple) -> None:
+    """refuse CV c by name if this process's ost_geom_bias is older than `version`"""
+    if module_version() < version:
+        raise RuntimeError(f"force_backend molink: CV {c.name} of kind {c.kind} needs ost_geom_bias >= {'.'.join(map(str, version))} "
+                           f"(this one is {'.'.join(map(str, module_version()))}); use force_backend torch")
+
+
 def _pair_entries(cfg: dict, c, use_pbc: bool) -> None:
     """Append a pair-sum CV (cv_kind 7, module 0.3.0): coordination / contacts, contract §1.1. The pair list is
     cv.pairs.pair_indices (the TorchForce leg's: unique unordered non-self pairs), weights 1 or the contacts weights."""
@@ -119,25 +147,40 @@ def _pair_entries(cfg: dict, c, use_pbc: bool) -> None:
     cfg["cv_pbc"].append(1 if (use_pbc and c.pbc) else 0)
     for k in ("pair_i", "pair_j", "pair_cv", "pair_w", "pcv_cv", "pcv_r0", "pcv_nn", "pcv_cut_start", "pcv_cut_end"):
         cfg.setdefault(k, [])
-    pairs = pair_indices(c)
     p = c.parameters
-    drmsd = c.kind == "drmsd"
-    w = list(p["reference"]) if drmsd else list(p["weights"]) if c.kind == "contacts" else [1.0] * len(pairs)
+    drmsd, fn = c.kind == "drmsd", PAIR_FN.get(c.kind, 0)
+    par, nn = (1.0, 2) if fn else (float(p["r0"]), int(p["nn"]))   # drmsd: not used by the module (pcv_fn 1)
+    if fn == 2:                                          # d0 = lambda r0 per pair, beta in pcv_r0
+        pairs, w, par = list(c.atoms), [p["lambda"] * v for v in p["reference"]], p["beta"]
+    elif fn == 3:                                        # C q_i q_j per pair (a pair met twice, A and B overlapping: summed), kappa
+        from ..cv.selection import dh_constants, dh_pairs
+        if p.get("charges") is None:
+            raise ValueError(f"CV {c.name}: dhenergy charges missing (PathABias fills them from the System)")
+        C, par = dh_constants(c)
+        q, sums = p["charges"], {}
+        for a, b, i, j in dh_pairs(c):
+            sums[min(a, b), max(a, b)] = sums.get((min(a, b), max(a, b)), 0.0) + C * q[i] * q[j]
+        pairs, w = list(sums), list(sums.values())
+    else:
+        pairs = pair_indices(c)
+        w = list(p["reference"]) if drmsd else list(p["weights"]) if c.kind == "contacts" else [1.0] * len(pairs)
+    if fn >= 2:
+        _need_module(c, (0, 8, 29))
     cfg["pair_i"] += [int(i) for i, _ in pairs]
     cfg["pair_j"] += [int(j) for _, j in pairs]
     cfg["pair_cv"] += [ci] * len(pairs)
     cfg["pair_w"] += [float(x) for x in w]
     cfg["pcv_cv"].append(ci)
-    cfg["pcv_r0"].append(1.0 if drmsd else float(p["r0"]))       # drmsd: not used by the module (pcv_fn 1)
-    cfg["pcv_nn"].append(2 if drmsd else int(p["nn"]))
+    cfg["pcv_r0"].append(float(par))
+    cfg["pcv_nn"].append(nn)
     cfg["pcv_cut_start"].append(float(p["cutoff_start"]) if "cutoff" in p else 0.0)
     cfg["pcv_cut_end"].append(float(p["cutoff"]) if "cutoff" in p else 0.0)
-    # module 0.8.20: pcv_fn / pcv_sqrt only once a drmsd CV exists (other configs stay byte-for-byte the same)
-    if drmsd and "pcv_fn" not in cfg:
+    # module 0.8.20: pcv_fn / pcv_sqrt only once a CV with fn > 0 exists (other configs stay byte-for-byte the same)
+    if fn and "pcv_fn" not in cfg:
         n_before = len(cfg["pcv_cv"]) - 1
         cfg["pcv_fn"], cfg["pcv_sqrt"] = [0] * n_before, [0] * n_before
     if "pcv_fn" in cfg:
-        cfg["pcv_fn"].append(1 if drmsd else 0)
+        cfg["pcv_fn"].append(fn)
         cfg["pcv_sqrt"].append(1 if drmsd and not p["squared"] else 0)
 
 
@@ -378,6 +421,54 @@ def _group_index(cfg: dict, group, center: str, whole: bool, masses, name: str) 
     return len(keys) - 1
 
 
+def _torsion_sums(names, byname: dict) -> dict:
+    """byname with every alphabeta / dihcor CV reachable from `names` written as a COMBINE of trigs of torsions (any module
+    with comb_func, >= 0.8.14): alphabeta = sum c (1 + cos(phi - ref)) / 2, dihcor = sum (1 + cos(phi - psi)) / 2, where
+    phi - psi is a combine of its own. Equal torsions of one CV are evaluated once. The added CVs live in this
+    configuration only, under names the user's CVs do not have."""
+    from ..spec.cv import CVSpec
+    out = dict(byname)
+    todo, seen = list(names), set()
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        c = out[name]
+        if c.kind in DERIVED_KINDS:
+            todo += list(c.parameters["args"])
+        if c.kind not in ("alphabeta", "dihcor"):
+            continue
+        tors, trigs, half = {}, [], []
+
+        def add(tag, *spec):
+            new = name + tag
+            while new in out:
+                new += "x"
+            out[new] = CVSpec(new, *spec)
+            return new
+
+        def torsion(atoms):
+            key = tuple(int(a) for a in atoms)
+            if key not in tors:
+                tors[key] = add(f"t{len(tors)}", "torsion", key, c.pbc, {})
+            return tors[key]
+
+        for i, t in enumerate(c.atoms):
+            if c.kind == "alphabeta":
+                arg, ref, cf = torsion(t), float(c.parameters["reference"][i]), float(c.parameters["coefficient"][i])
+            else:
+                ref, cf = 0.0, 1.0
+                arg = add(f"d{i}", "combine", (), True, {"args": [torsion(t[:4]), torsion(t[4:])], "coefficients": [1.0, -1.0],
+                                                         "offsets": [0.0, 0.0], "powers": [1.0, 1.0]})
+            trigs.append(add(f"c{i}", "trig", (), True, {"args": [arg], "function": "cos", "coefficient": 1.0,
+                                                         "multiplier": 1.0, "offset": ref}))
+            half.append(0.5 * cf)
+        out[name] = CVSpec(name, "combine", (), True, {"args": trigs, "coefficients": half, "offsets": [-1.0] * len(trigs),
+                                                       "powers": [1.0] * len(trigs)})
+    return out
+
+
 def _combine_cv(cfg: dict) -> int:
     """Append a COMBINE CV entry (cv_kind 11, module 0.6.0; contract §1) and return its module index; its rows are
     appended by _combine_rows once every CV has an index."""
@@ -444,8 +535,8 @@ def _cv_entries(cfg: dict, names, byname, use_pbc: bool, masses=None, hyd_list: 
     reference, weights, type, squared, PBC) becomes a COMBINE with coefficient 1 on it, so the MSD is evaluated once;
     same value, forces equal up to float rounding (the two dE/ds are added before the one gradient)."""
     from ..spec.cv import CVSpec
-    byname = dict(byname)
     names = list(names)
+    byname = _torsion_sums(names, byname)
     base = len(cfg["cv_kind"])
     extra = []
     for name in names:
@@ -471,7 +562,7 @@ def _cv_entries(cfg: dict, names, byname, use_pbc: bool, masses=None, hyd_list: 
             combs.append(c)
             _combine_cv(cfg)
             continue
-        if c.kind in PAIR_KINDS or c.kind in DRMSD_KINDS:
+        if c.kind in PAIR_KINDS or c.kind in PAIR_FN:
             _pair_entries(cfg, c, use_pbc)
             continue
         if c.kind in SS_KINDS:
@@ -494,12 +585,18 @@ def _cv_entries(cfg: dict, names, byname, use_pbc: bool, masses=None, hyd_list: 
             continue
         if c.kind not in NEED:
             raise ValueError(f"force_backend molink: CV {name} of kind {c.kind!r} has no MOLINK module yet "
-                             f"(M1: {sorted(NEED)}; M3: {list(PAIR_KINDS) + list(DRMSD_KINDS) + list(SS_KINDS) + list(MSD_KINDS) + list(GYRATE_KINDS)}; "
+                             f"(M1: {sorted(NEED)}; M3: {list(PAIR_KINDS) + list(PAIR_FN) + list(SS_KINDS) + list(MSD_KINDS) + list(GYRATE_KINDS)}; "
                              f"A1: {list(HYD_KINDS)}; A3: {list(PATH_KINDS)}; A6: {list(ST_KINDS)}; "
                              "docs/design_molink_leg.md)")
         if len(c.atoms) != NEED[c.kind]:
             raise ValueError(f"force_backend molink: CV {name} of kind {c.kind}: expected {NEED[c.kind]} points")
-        kind = POSITION[c.parameters["component"]] if c.kind == "position" else CV_KINDS[c.kind]
+        if c.kind in CV_KINDS:
+            kind = CV_KINDS[c.kind]
+        elif c.kind == "position":
+            kind = POSITION[c.parameters["component"]]
+        else:
+            kind = VEC_KINDS[c.kind, c.parameters.get("component", "angle")]
+            _need_module(c, (0, 8, 29))
         pbc = 1 if (use_pbc and c.pbc) else 0
         center = c.parameters.get("center", "mass")
         cfg["cv_kind"].append(kind)
@@ -559,15 +656,16 @@ def term_entries(cfg: dict, biases, byname, index: dict, param_names) -> None:
         for i, cv in enumerate(b.cvs):
             cfg["term_cv"].append(index[cv])
             cfg["term_kind"].append(TERM_KINDS[b.kind])
-            cfg["term_exp"].append(float(p["exp"][i]) if b.kind != "harmonic" else 2.0)
-            cfg["term_eps"].append(float(p["eps"][i]) if b.kind != "harmonic" else 1.0)
-            cfg["term_offset"].append(float(p["offset"][i]) if b.kind != "harmonic" else 0.0)
+            wall = b.kind in ("upper_wall", "lower_wall")
+            cfg["term_exp"].append(float(p["exp"][i]) if wall else 1.0 if b.kind == "linear" else 2.0)
+            cfg["term_eps"].append(float(p["eps"][i]) if wall else 1.0)
+            cfg["term_offset"].append(float(p["offset"][i]) if wall else 0.0)
             cfg["term_period"].append(float(byname[cv].period))
             cfg["term_kappa"].append(param_names.index(b.global_name("kappa", cv)))
             cfg["term_at"].append(param_names.index(b.global_name("at", cv)))
 
 
-TERM_LINEAR = 3   # module 0.8.23: E = kappa (s - at); not a spec bias kind (only cv_value_force uses it)
+TERM_LINEAR = TERM_KINDS["linear"]   # module 0.8.23: E = kappa (s - at)
 
 
 def cv_value_force(pa, byname: dict, cv: str, prefix: str):
@@ -663,7 +761,7 @@ SPLINE_MT_THREADS = 8
 
 def _spline_threads(n_points: int = 0) -> int:
     """Threads of ost_spline2d_mt (bitwise equal for any count: experiments/2026-11-05_spline_mt/RESULTS.md, 390
-    comparisons). OM_ES_SPLINE_THREADS overrides; otherwise 1 for small tables (threads did not help at 101x101 on 181)
+    comparisons). OM_ES_SPLINE_THREADS overrides; otherwise 1 for small tables (threads did not help at 101x101 on the dev host)
     and SPLINE_MT_THREADS (at most the CPU count) from SPLINE_MT_POINTS nodes on (2026-11-25, RTX 5090 host, PTP1B
     composite 218x316: 5.87 ms with 1 thread, 3.27 ms with 8; experiments/2026-11-25_ptp1b_job_async/RESULTS.md)."""
     env = os.environ.get("OM_ES_SPLINE_THREADS")
@@ -717,7 +815,7 @@ def table_fit_on(shape, periodic) -> bool:
 def _table_array(coeffs) -> np.ndarray:
     """Coefficients for MOLINKForce.setTableValues as a contiguous float64 ndarray: OpenMM's SWIG typemap for
     std::vector<double> (which molinkforce.i reuses) copies an ndarray in one go, whereas a Python list of 160k floats
-    costs ~15 ms on 181 (list build 10.6 + per-item conversion 4.6 ms vs 0.27 ms;
+    costs ~15 ms on the dev host (list build 10.6 + per-item conversion 4.6 ms vs 0.27 ms;
     experiments/2026-11-05_molink_table_commit/RESULTS.md). Values are identical."""
     return np.ascontiguousarray(coeffs, dtype=np.float64)
 
@@ -726,7 +824,7 @@ def set_pair_share(cfg: dict, on: bool) -> None:
     """CVGraph S2 (docs/design_cvgraph.md; module 0.8.8): pair terms with the same atoms, PBC flag and switch are
     evaluated once (same numbers as without sharing). Only sent when the module has pair CVs and sharing is on, so
     other configurations are byte-for-byte the 0.8.7 ones."""
-    if on and cfg.get("pair_i") and not any(cfg.get("pcv_fn", [])):   # 0.8.20: no sharing with drmsd terms
+    if on and cfg.get("pair_i") and not any(cfg.get("pcv_fn", [])):   # 0.8.20: no sharing with pcv_fn > 0
         cfg["pair_share"] = [1]
 
 
@@ -1098,15 +1196,10 @@ class OpesKernelsNative:
             raise ValueError(f"OpesKernelsNative: 1-8 kernel dimensions, got {self.d}")
         byname = {c.name: c for c in pa.cvs}
         per = [n for n in self.cv_names if byname[n].period > 0]
-        if per:
-            raise ValueError(f"OpesKernelsNative: kernels are not wrapped, periodic CVs {per} are not supported")
-        cfg = {k: [] for k in ("cv_kind", "cv_atoms", "cv_pbc")}
-        _table_module_cvs(cfg, self.cv_names, pa, byname, hydration_neighbor_list, steinhardt_neighbor_list, pair_share)
-        set_pair_share(cfg, pair_share)
-        lists = cfg.pop("_hyd_lists", [])
-        cfg.update({"ok_cv": list(range(self.n_in)), "ok_cap": [self.cap]})
-        if self.proj:
-            cfg["ok_dz"] = [self.d]
+        if per and self.proj:
+            raise ValueError(f"OpesKernelsNative: periodic CVs {per} cannot go through a projection")
+        cfg, lists = self.build_config(pa, self.cv_names, self.cap, dz, hydration_neighbor_list,
+                                       steinhardt_neighbor_list, pair_share)
         self.module_config = cfg
         empty = self.pack(np.zeros((0, self.d)), np.ones((0, self.d)), np.zeros(0), 0.0, 0.0, 0.0)
         f = molinkforce().MOLINKForce("abi.module")
@@ -1120,6 +1213,23 @@ class OpesKernelsNative:
             f.setForceGroup(force_group)
         self.force = f
         self.force_index = None if system is None else system.addForce(f)
+
+    @staticmethod
+    def build_config(pa, cv_names, capacity: int, dz: int | None = None, hyd_list: bool = False, st_list: bool = False,
+                     pair_share: bool = False):
+        """(module config, neighbour lists); needs no molink build, so runtime.check uses it to see whether the module
+        has these CVs."""
+        cfg = {k: [] for k in ("cv_kind", "cv_atoms", "cv_pbc")}
+        _table_module_cvs(cfg, list(cv_names), pa, {c.name: c for c in pa.cvs}, hyd_list, st_list, pair_share)
+        set_pair_share(cfg, pair_share)
+        lists = cfg.pop("_hyd_lists", [])
+        cfg.update({"ok_cv": list(range(len(cv_names))), "ok_cap": [int(capacity)]})
+        if dz is not None:
+            cfg["ok_dz"] = [int(dz)]
+        per = [1 if c.period > 0 else 0 for n in cv_names for c in pa.cvs if c.name == n]
+        if any(per):
+            cfg["ok_per"] = per                         # angles (module 0.8.27): von Mises kernels, bias/kernel_table.py
+        return cfg, lists
 
     def pack(self, centers, inv_s2, logw, log_z: float, log_eps: float, pref: float, A=None, b=None) -> np.ndarray:
         """the module table: the first n = len(logw) rows hold the kernels, the rest of the capacity is zero. With dz
@@ -1159,6 +1269,75 @@ class OpesKernelsNative:
         (OpenMM: "This Force is not present in the Context"); globals of inner forces follow the outer Context."""
         inner = cvforce.getInnerContext(outer_context)
         return molinkforce().MOLINKForce.cast(inner.getSystem().getForce(int(index))), inner
+
+
+def _need_kernel_module(name: str, d: int, periodic: bool = False) -> None:
+    need, have = kernel_module_version(d, periodic), module_version()
+    if have < need:
+        raise RuntimeError(f"bias {name}: {d} kernel dimensions{' with angles' if periodic else ''} need ost_geom_bias >= {'.'.join(map(str, need))}, "
+                           f"{module_library('ost_geom_bias')} is {'.'.join(map(str, have))} (choose a build with "
+                           "OM_ES_MOLINK_MODULES)")
+
+
+class KernelTableBias:
+    """Static bias kind kernel_table (2026-12-22, plan 12-16 T132): the fixed table of bias/kernel_table.py on one
+    OpesKernelsNative force. The table is uploaded before the Context exists and never changes."""
+
+    backend = "molink"
+
+    def __init__(self, pa: PathABias, spec, table, system: mm.System, **nl):
+        table.check_bias(spec, pa.cvs)
+        _need_kernel_module(spec.name, table.d, any(table.periodic))
+        self.spec, self.name, self.table = spec, spec.name, table
+        cap = spec.parameters.get("capacity") or max(1, table.n)
+        self.native = ok = OpesKernelsNative(pa, table.cvs, cap, system, dz=None if table.A is None else table.d, **nl)
+        self.force, self.force_index = ok.force, ok.force_index
+        self.packed = ok.pack(table.centers, 1.0 / table.sigma ** 2, table.logw, table.log_z, table.log_eps,
+                              table.pref, A=table.A, b=table.b)
+        ok.force.setTableValues(ok.table_index, self.packed)
+
+
+class PathBKernels:
+    """opes_kernels on the MD side (2026-12-22, plan 12-16 T133; Sidecar method sidecar/methods/opes_kernels.py): the
+    committed {kernels (n x (1 + 2d)), zed, kdenorm} become one OpesKernelsNative table upload. CV readout is the
+    PathABias readout (contract §5.5), as PathBMolink."""
+
+    method = "opes_kernels"
+    backend = "molink"
+
+    def __init__(self, pa: PathABias, spec, system: mm.System, **nl):
+        from ..sidecar.methods.opes import opes_constants
+        self.spec, self.name, self.cv_names = spec, spec.name, list(spec.cvs)
+        p = spec.parameters
+        self.A = None if p.get("projection") is None else np.array(p["projection"], dtype=np.float64)
+        self.b = None if self.A is None else np.array(p["projection_offset"], dtype=np.float64)
+        self.d = len(self.cv_names) if self.A is None else len(self.A)
+        from ..bias.kernel_table import periodic_flags
+        _need_kernel_module(spec.name, self.d, any(periodic_flags(spec.name, spec.cvs, {c.name: c for c in pa.cvs}, self.A is not None)))
+        c = opes_constants(p)
+        self.log_eps, self.pref = float(np.log(c["epsilon"])), c["kbt"] * c["prefactor"]
+        self.native = OpesKernelsNative(pa, self.cv_names, p["capacity"], system,
+                                        dz=None if self.A is None else self.d, **nl)
+        self.force, self.force_index = self.native.force, self.native.force_index
+        self.values = {"kernels": np.zeros((0, 1 + 2 * self.d)), "zed": 1.0, "kdenorm": 1.0}
+        self.force.setTableValues(self.native.table_index, self._pack(self.values))
+
+    def _pack(self, v) -> np.ndarray:
+        K = np.asarray(v["kernels"], dtype=np.float64).reshape(-1, 1 + 2 * self.d)
+        return self.native.pack(K[:, 1:1 + self.d], 1.0 / K[:, 1 + self.d:] ** 2,
+                                np.log(K[:, 0]) - np.log(float(v["kdenorm"])), float(np.log(float(v["zed"]))),
+                                self.log_eps, self.pref, A=self.A, b=self.b)
+
+    def set_values(self, context: mm.Context, values) -> None:
+        """commit a new kernel list (only between step() calls)."""
+        self.native.set_values(context, self._pack(values))
+        self.values = values
+
+    def cv_values(self, context: mm.Context) -> np.ndarray:
+        raise NotImplementedError("PathBKernels has no CustomCVForce readout; use the PathABias readout (§5.5)")
+
+    def check_inside(self, s, step: int) -> None:
+        pass   # no grid
 
 
 class PathBLowRankNative:

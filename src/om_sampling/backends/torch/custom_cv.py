@@ -5,6 +5,11 @@ The program (opcodes, operand indices) is a pair of int lists fixed at construct
 loop; no tensor -> host reads), the numeric constants a buffer: no host sync, CUDA-Graph friendly. Forces come from
 autograd through the torch operations (step / select / min / max: torch's subgradients, step has zero derivative as
 in Lepton).
+
+select (2026-12-23): both branches run, and torch.where alone would send 0 * inf = NaN back through a branch that is not
+selected (sqrt(-x) at x > 0). Inside a branch that is off, every operator therefore gets 0.5 as its operands
+(masked_fill: zero gradient to what is before it); all operators here are finite with finite derivatives at 0.5. The
+selected branch is untouched, its domain errors stay NaN. Programs without select run as before.
 """
 from typing import List
 
@@ -33,6 +38,7 @@ class CustomBlock(torch.nn.Module):
         x = s.index_select(0, self.args_t)
         c = self.consts.to(s.dtype)
         st: List[torch.Tensor] = []
+        off: List[torch.Tensor] = []                        # enclosing select branches: true = not selected
         for k in range(len(self.ops)):
             op = self.ops[k]
             if op == 0:                                     # OP_VAR
@@ -41,6 +47,8 @@ class CustomBlock(torch.nn.Module):
                 st.append(c[self.iargs[k]])
             elif op < 50:                                   # unary
                 a = st.pop()
+                if len(off) > 0:
+                    a = a.masked_fill(off[-1], 0.5)
                 if op == 10:
                     r = -a
                 elif op == 11:
@@ -91,6 +99,9 @@ class CustomBlock(torch.nn.Module):
             elif op < 90:                                   # binary
                 b = st.pop()
                 a = st.pop()
+                if len(off) > 0:
+                    a = a.masked_fill(off[-1], 0.5)
+                    b = b.masked_fill(off[-1], 0.5)
                 if op == 50:
                     r = a + b
                 elif op == 51:
@@ -108,7 +119,15 @@ class CustomBlock(torch.nn.Module):
                 else:
                     r = torch.maximum(a, b)
                 st.append(r)
+            elif op == 91:                                  # then: a of select(c, a, b) follows, c on top of st
+                m = st[-1] == 0
+                off.append(m if len(off) == 0 else m | off[-1])
+            elif op == 92:                                  # else: b follows, c below a
+                off.pop()
+                m = st[-2] != 0
+                off.append(m if len(off) == 0 else m | off[-1])
             else:                                           # select(c, a, b)
+                off.pop()
                 b = st.pop()
                 a = st.pop()
                 cnd = st.pop()
@@ -122,7 +141,7 @@ def _check_opcodes():
              "cosh", "tanh", "erf", "erfc", "step", "square", "cube", "recip", "abs"]
     want = {**{n: 10 + k for k, n in enumerate(names)},
             **{n: 50 + k for k, n in enumerate(["add", "sub", "mul", "div", "pow", "atan2", "min", "max"])},
-            "select": 90}
+            "select": 90, "then": 91, "else": 92}
     if not (OP_VAR == 0 and OP_CONST == 1 and want == _U):
         raise RuntimeError("custom_cv opcodes out of sync with spec.expression")
 

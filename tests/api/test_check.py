@@ -46,7 +46,7 @@ def test_check(tmp_path, capsys):
 def test_check_gpu(tmp_path):
     """--gpu (TODOLIST 1215 H83): on ala2 with a harmonic bias on phi, the CUDA (mixed, graphs) path A energy and
     forces against Reference; reported, and here bounded by 1e-4 relative: mixed precision hands the TorchForce
-    float32 positions, and the torsion's force came out 8.9e-6 relative off on 181 when this was written (energy
+    float32 positions, and the torsion's force came out 8.9e-6 relative off on the dev host when this was written (energy
     1.9e-6), so 1e-4 is ~10x the measured float32 scale, not tighter. Skipped without CUDA."""
     import openmm as mm
     from om_sampling.runtime.check import run

@@ -61,4 +61,4 @@ def test_smd_reverse_bar(tmp_path):
     print(f"  bar dF {b['dF']:.3f} +- {b['dF_se']:.3f} (exact {exact:.3f}); <W_R> {wr.mean():.3f}")
     assert abs(b["dF"] - exact) <= 4 * b["dF_se"] + 0.1
     assert wr.mean() >= -b["dF"] - 4 * b["dF_se"]
-    assert all((tmp_path / "o" / f"rev{k}" / "equil.npy").exists() for k in range(8))
+    assert all((tmp_path / "o" / f"rev{k}" / "equil.npz").exists() for k in range(8))

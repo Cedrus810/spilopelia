@@ -308,6 +308,26 @@ def evaluate(cvs, positions, box, masses, use_pbc: bool = True) -> dict:
             comp = cv.parameters["component"]
             out[cv.name] = float(np.linalg.norm(d) if comp == "norm" else d["xyz".index(comp)])
             continue
+        if cv.kind in ("cavity_volume", "pocket_water", "graph_heat_trace", "graph_fiedler", "piv"):
+            from .reference_blocks import value
+            out[cv.name] = value(cv, positions, box, mic if pbc else (lambda d, _: d))
+            continue
+        if cv.kind == "bridge2":                      # spec/cv.py bridge2: the plain sum over ordered pairs k != l
+            p = cv.parameters
+            A, B, K = cv.atoms
+
+            def qs(i, j, on, off):
+                if i == j:
+                    return 0.0
+                d = positions[j] - positions[i]
+                d = mic(d, box) if pbc else d
+                t = min(max((float(np.dot(d, d)) - on * on) / (off * off - on * on), 0.0), 1.0)
+                return 1.0 - t ** 3 * (10.0 - 15.0 * t + 6.0 * t * t)
+            uk = [sum(qs(a, k, p["r_on"], p["r_off"]) for a in A) for k in K]
+            vk = [sum(qs(b, k, p["r_on"], p["r_off"]) for b in B) for k in K]
+            out[cv.name] = float(sum(uk[i] * qs(K[i], K[j], p["rw_on"], p["rw_off"]) * vk[j]
+                                     for i in range(len(K)) if uk[i] > 0 for j in range(len(K)) if i != j and vk[j] > 0))
+            continue
         if cv.kind == "bridge":                       # PLUMED BRIDGE (spec/cv.py)
             p = cv.parameters
             A, B, K = cv.atoms

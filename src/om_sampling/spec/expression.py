@@ -23,7 +23,8 @@ UNARY = ("neg", "sqrt", "exp", "log", "sin", "cos", "tan", "sec", "csc", "cot", 
 BINARY = ("add", "sub", "mul", "div", "pow", "atan2", "min", "max")
 FUNCS = {**{f: 1 for f in UNARY if f != "neg"}, "atan2": 2, "min": 2, "max": 2, "select": 3}
 OP_VAR, OP_CONST = 0, 1
-OPCODE = {**{f: 10 + k for k, f in enumerate(UNARY)}, **{f: 50 + k for k, f in enumerate(BINARY)}, "select": 90}
+OPCODE = {**{f: 10 + k for k, f in enumerate(UNARY)}, **{f: 50 + k for k, f in enumerate(BINARY)}, "select": 90,
+          "then": 91, "else": 92}            # then / else: markers before the two branches of select, not functions
 _BINOP = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.Div: "div", ast.Pow: "pow"}
 _LEPTON_OP = {"add": "+", "sub": "-", "mul": "*", "div": "/", "pow": "^"}
 
@@ -67,7 +68,8 @@ def parse(func: str, var) -> ast.AST:
 
 
 def compile_program(func: str, var):
-    """(ops, iargs, consts): postfix opcodes; iargs[k] = the variable index (OP_VAR) or the constant index (OP_CONST)."""
+    """(ops, iargs, consts): postfix opcodes; iargs[k] = the variable index (OP_VAR) or the constant index (OP_CONST).
+    select(c, a, b) is emitted as c, then, a, else, b, select."""
     var = list(var)
     tree = parse(func, var)
     ops, iargs, consts = [], [], []
@@ -86,7 +88,9 @@ def compile_program(func: str, var):
         elif isinstance(n, ast.Name):
             ops.append(OP_VAR), iargs.append(var.index(n.id))
         else:
-            for a in n.args:
+            for k, a in enumerate(n.args):
+                if n.func.id == "select" and k > 0:
+                    ops.append(OPCODE["then" if k == 1 else "else"]), iargs.append(0)
                 emit(a)
             ops.append(OPCODE[n.func.id]), iargs.append(0)
     emit(tree)

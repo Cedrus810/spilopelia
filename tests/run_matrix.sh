@@ -5,8 +5,8 @@
 #
 # Groups (every test file carries its group(s) as module-level pytest marks; adding a mark adds the file):
 #   cpu   — quick CPU-only correctness (Reference platform; no plumed4dev, no GPU) — runs on any node
-#   plumed— PLUMED oracle comparisons (plumed4dev + mpirun; 181 only, GLIBC 2.43+)
-#   gpu   — CUDA GPU + CUDA Graphs (181)
+#   plumed— PLUMED oracle comparisons (plumed4dev + mpirun; PLUMED host only, GLIBC 2.43+)
+#   gpu   — CUDA GPU + CUDA Graphs (GPU host)
 #   crash — crash-recovery / fault injection
 #   all   — every test, no marker filter
 # Run inside an environment with openmm + openmm-torch (openmm_dev), or point PYTHON at it:

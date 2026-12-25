@@ -29,6 +29,8 @@ import sys
 
 import numpy as np
 
+from .path_start import frame_record, record, stop
+
 
 def _nm(v):
     """positions / box vectors with units: as given if they carry units (Quantity, or a list of Quantities), else nm."""
@@ -43,7 +45,7 @@ def _in_box(vals: dict, box) -> bool:
 
 
 def shoot(config_path, outdir, shots, a_box, b_box, max_steps=20000, check_every=50, threads=1, pdb=None,
-          positions=None, box_nm=None) -> dict:
+          positions=None, box_nm=None, start=None) -> dict:
     import openmm as mm
     import openmm.app as app
     import openmm.unit as u
@@ -95,7 +97,8 @@ def shoot(config_path, outdir, shots, a_box, b_box, max_steps=20000, check_every
                 outcome = "B"
                 break
         del c
-        return {"shot": k, "outcome": outcome, "steps": steps, "cvs": {n: float(v) for n, v in vals.items()}}
+        return {"shot": k, "outcome": outcome, "stop": stop(outcome), "velocity_seed": ro["seed"] + 1000000 + k,
+                "integrator_seed": ro["seed"] + k, "steps": steps, "cvs": {n: float(v) for n, v in vals.items()}}
 
     if threads > 1:
         from concurrent.futures import ThreadPoolExecutor
@@ -109,7 +112,8 @@ def shoot(config_path, outdir, shots, a_box, b_box, max_steps=20000, check_every
     p = nb / n if n else None
     out = {"shots": shots, "n_A": na, "n_B": nb, "undecided": shots - n, "p_B": p,
            "p_B_se": None if not n else math.sqrt(p * (1 - p) / n), "max_steps": max_steps,
-           "check_every": check_every, "start": pdb or "loader positions", "per_shot": res}
+           "check_every": check_every, "start": pdb or "loader positions",
+           "start_record": start or record(pdb), "per_shot": res}
     os.makedirs(outdir, exist_ok=True)
     with open(os.path.join(outdir, "committor.json"), "w") as fh:
         json.dump(out, fh, indent=1)
@@ -117,13 +121,14 @@ def shoot(config_path, outdir, shots, a_box, b_box, max_steps=20000, check_every
 
 
 def shoot_frames(config_path, outdir, shots, a_box, b_box, frames, boxes=None, max_steps=20000, check_every=50,
-                 threads=1, labels=None) -> dict:
+                 threads=1, labels=None, npy=None) -> dict:
     """Committor of every frame (positions (n_frames, n_atoms, 3) nm) and the p_B histogram summary."""
     pbs, per = [], []
     for i, x in enumerate(frames):
         lab = i if labels is None else labels[i]
         r = shoot(config_path, os.path.join(outdir, f"frame{lab}"), shots, a_box, b_box, max_steps, check_every,
-                  threads, positions=x, box_nm=None if boxes is None else boxes[i])
+                  threads, positions=x, box_nm=None if boxes is None else boxes[i],
+                  start=frame_record(npy, lab) if npy else {"source": "frames", "file": None, "index": int(lab)})
         per.append({"frame": int(lab), "p_B": r["p_B"], "n_A": r["n_A"], "n_B": r["n_B"], "undecided": r["undecided"]})
         if r["p_B"] is not None:
             pbs.append(r["p_B"])
@@ -171,7 +176,7 @@ def main(argv=None) -> int:
             boxes = None if t.unitcell_vectors is None else t.unitcell_vectors.astype(np.float64)
         idx = list(range(len(frames))) if a.frame_list is None else [int(v) for v in a.frame_list.split(",")]
         r = shoot_frames(a.config, a.outdir, a.shots, parse_state(a.a)[1], parse_state(a.b)[1], frames[idx],
-                         None if boxes is None else boxes[idx], a.max_steps, a.check_every, a.threads, idx)
+                         None if boxes is None else boxes[idx], a.max_steps, a.check_every, a.threads, idx, a.frames_npy or a.traj)
         print(json.dumps({k: v for k, v in r.items() if k != "frames"}))
         return 0
     r = shoot(a.config, a.outdir, a.shots, parse_state(a.a)[1], parse_state(a.b)[1], a.max_steps, a.check_every,

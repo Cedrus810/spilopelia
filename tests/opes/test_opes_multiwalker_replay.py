@@ -1,6 +1,6 @@
 """Multiple walkers sharing one OPES_METAD (docs/design_multibias.md §3, TODOLIST 1120-08): OPESMethod.on_round vs
 PLUMED OPES_METAD ... WALKERS_MPI (`mpirun -np N plumed driver --multi N`, diagnostics.opes_replay_multi). No GPU, no
-torch; needs plumed4dev + mpirun (181).
+torch; needs plumed4dev + mpirun (PLUMED host).
 
 N synthetic CV series (one per walker, same steps) are fed round by round: at every PACE step the update samples of all
 walkers go to on_round in walker order (MultiWorker strict). Compared, as in test_opes_replay:

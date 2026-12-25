@@ -13,7 +13,7 @@ config's loader and a fresh Context with the run: block's integrator (LangevinMi
   molink  + PathAMolink (MOLINK leg; OM_ES_MOLINK_BUILD, modules from OM_ES_MOLINK_MODULES or build/molink)
   molink_noshare  the same with CVGraph pair sharing off (ablation arm of TODOLIST 1120-07)
   plumed  + openmm-plumed PlumedForce(diagnostics.plumed_driver.plumed_input), one entry per PLUMED_NUM_THREADS
-          value; build = experiments/2026-11-16_plumed_all/build_all/python (local project notes: never rebuild PLUMED). A CV
+          value; build = experiments/2026-11-16_plumed_all/build_all/python (never rebuild PLUMED). A CV
           plumed_input cannot express, or a missing openmmplumed, makes this backend "unsupported"; the rest still run.
 The forces a backend adds go to force group 31.
 

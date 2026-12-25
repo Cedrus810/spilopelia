@@ -8,7 +8,7 @@ action with all four keywords omitted.
 Tolerance: double floor 1e4 * eps64 * max|Q| (G0 / path A rule, as test_plumed.py). POSITION note: PLUMED sets
 box (virial) derivatives for x/y/z that we do not propagate (docs/cv_gyrate_position_secondary.md); the frames
 keep a fixed box, so the atom-force comparison is unaffected. This test needs plumed4dev and therefore runs on
-181 only (local project notes).
+PLUMED host only.
 """
 
 import pytest

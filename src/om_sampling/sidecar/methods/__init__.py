@@ -23,6 +23,7 @@ from .ves import VESMethod
 from .opes_expanded import OPESExpandedMethod
 from .composite import CompositeMethod
 from .lowrank_opes import LowRankOPESMethod
+from .opes_kernels import KernelOPESMethod
 from .probe import ProbeMethod
 from .schedule import ScheduleMethod
 from .abmd import ABMDMethod
@@ -30,7 +31,7 @@ from .eds import EDSMethod
 from .maxent import MaxEntMethod
 from .statistics import SampleStatistics
 
-METHODS = {"schedule": ScheduleMethod, "probe": ProbeMethod, "metad": MetaDMethod, "opes": OPESMethod, "opes_explore": OPESExploreMethod, "pbmetad": PBMetaDMethod, "ves": VESMethod, "opes_expanded": OPESExpandedMethod, "eabf": EABFMethod, "string": StringMethod, "composite": CompositeMethod, "lowrank_opes": LowRankOPESMethod, "abmd": ABMDMethod, "eds": EDSMethod, "maxent": MaxEntMethod}  # probe: protocol tests only
+METHODS = {"schedule": ScheduleMethod, "probe": ProbeMethod, "metad": MetaDMethod, "opes": OPESMethod, "opes_explore": OPESExploreMethod, "pbmetad": PBMetaDMethod, "ves": VESMethod, "opes_expanded": OPESExpandedMethod, "eabf": EABFMethod, "string": StringMethod, "composite": CompositeMethod, "lowrank_opes": LowRankOPESMethod, "opes_kernels": KernelOPESMethod, "abmd": ABMDMethod, "eds": EDSMethod, "maxent": MaxEntMethod}  # probe: protocol tests only
 
 
 WORKER_KEYS = ("cv_names", "cv_periods")  # generic keys of the molink worker config (sidecar.process.WorkerConfig)
@@ -49,4 +50,4 @@ def make_method(name: str, config, options: dict):
     return METHODS[name](config, options)
 
 
-__all__ = ["METHODS", "make_method", "ScheduleMethod", "ABMDMethod", "EDSMethod", "MaxEntMethod", "ProbeMethod", "MetaDMethod", "OPESMethod", "OPESExploreMethod", "PBMetaDMethod", "VESMethod", "OPESExpandedMethod", "CompositeMethod", "LowRankOPESMethod", "EABFMethod", "StringMethod", "SampleStatistics"]
+__all__ = ["METHODS", "make_method", "ScheduleMethod", "ABMDMethod", "EDSMethod", "MaxEntMethod", "ProbeMethod", "MetaDMethod", "OPESMethod", "OPESExploreMethod", "PBMetaDMethod", "VESMethod", "OPESExpandedMethod", "CompositeMethod", "LowRankOPESMethod", "KernelOPESMethod", "EABFMethod", "StringMethod", "SampleStatistics"]

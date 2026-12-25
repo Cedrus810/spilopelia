@@ -158,7 +158,7 @@ def test_strict_equals_local(ala2, ref):
     assert np.abs(ref["final"][0][0] - ref["final"][1][0]).max() > 0.1  # the walkers really are different
 
 
-@pytest.mark.plumed  # plumed4dev + mpirun (181 only)
+@pytest.mark.plumed  # plumed4dev + mpirun (PLUMED host only)
 def test_hills_vs_plumed_walkers_mpi(ref):
     from om_sampling.diagnostics.plumed_driver import metad_replay_multi
     from om_sampling.spec import load_config

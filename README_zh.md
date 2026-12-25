@@ -7,7 +7,7 @@
 面向 **OpenMM** 的 GPU 原生增强采样运行时，将集体变量（CV）与偏置力计算**留在 GPU 内部**。在高端 GPU 上，无偏 MD 积分本身已经极快，传统在 CPU 端计算 CV 和偏置力（如主机端插件）的做法会成为主要瓶颈。Spilopelia 将 CV 与偏置评估移入 OpenMM 模拟循环内部，并提供两条可互换的力后端：
 
 - **PyTorch / TorchForce 后端**（可微数值参考与默认路径）；
-- **原生 CUDA 后端**——C-ABI 模块 `ost_geom_bias`（当前版本 **`0.8.22`**），通过 `MOLINKForce` 在 OpenMM CUDA 上下文内直接执行，支持可选异步旁路流重叠（`run.molink_async`）。
+- **原生 CUDA 后端**——C-ABI 模块 `ost_geom_bias`（当前版本 **`0.8.30`**），通过 `MOLINKForce` 在 OpenMM CUDA 上下文内直接执行，支持可选异步旁路流重叠（`run.molink_async`）。
 
 两条后端共用同一套采样运行层、偏置更新时序与联合 checkpoint/恢复合同。独立的 ZeroMQ **Sidecar** 进程负责历史依赖偏置更新、统计量与多 walker 协调，其状态与 OpenMM 状态一同写入联合 checkpoint，保证精确续跑。PLUMED 仅作为独立的数值与性能对照基准，生产运行不依赖它。
 
@@ -23,7 +23,7 @@
 
 | 方法 | 说明 |
 |---|---|
-| **静态偏置** | 网格插值表、谐振子约束、上下墙（upper/lower wall） |
+| **静态偏置** | 网格插值表、谐振子约束、上下墙（upper/lower wall）、恒力 `linear`、平底约束 `flat_bottom`、漏斗约束 `funnel`、外部网格 `external`（后三种只有 TorchForce 路径） |
 | **Well-Tempered MetaD** | 周期与非周期查表偏置，沉积生效时序与 PLUMED 对齐 |
 | **OPES_METAD** | 固定核宽，支持单 walker 与多 walker（`WALKERS_MPI` 语义）、分块增量缓存表；原生端支持 GPU 建表与二维双三次样条拟合（`0.8.22`） |
 | **Composite 组合偏置** | 多个独立查表偏置分量（OPES / MetaD）组合，支持分量定时冻结与多 walker |
@@ -32,17 +32,50 @@
 | **多 walker** | 单传输通道共享 Sidecar，支持不同 walker 使用独立初始结构与 GPU 分配 |
 | **PBMetaD** | $N$ 张一维表，原生 MOLINK 端内置 log-sum-exp 组合器 |
 | **OPES_METAD_EXPLORE、VES、OPES_EXPANDED** | 第一版（单 walker；OPES_EXPANDED 支持伞线 ECV），已完成确定性状态/力/恢复验收 |
-| **低秩 OPES**（`lowrank_opes`） | 第一版：局部坐标架低秩 OPES 密度，由 Sidecar 流式 EM 拟合；目前只有 TorchForce 路径（MOLINK 端尚未实现） |
+| **低秩 OPES**（`lowrank_opes`） | 第一版：局部坐标架低秩 OPES 密度，由 Sidecar 流式 EM 拟合；TorchForce 路径与 MOLINK 原生路径（模块 0.8.23 起）均可用，另有可选的子空间模式（0.8.24） |
+| **无网格 OPES**（`opes_kernels`） | 1–8 维核求和 OPES，可选对最多 64 个 CV 做线性投影，角度用 von Mises 核；单 walker，只有原生路径（模块 0.8.25 起；4 维以上 0.8.26，角度 0.8.27） |
+| **ABMD、EDS、MaxEnt** | 棘轮偏置；自适应线性偏置；拉格朗日乘子约束。都由 Sidecar 更新 |
+
+### 运行器（`python -m om_sampling.runtime.<名字>`，单进程，可续跑）
+
+| 名字 | 说明 |
+|---|---|
+| `reus`、`remd`、`rest2`、`hrex` | 副本交换：伞形窗口、温度、溶质回火、任意一组 OpenMM 全局参数 |
+| `st`、`anneal` | 模拟回火、模拟退火 |
+| `adcg` | 副本互斥（−α kT ln det M），其中一路始终无偏；强度交换不花物理能量 |
+| `we` | 加权系综：分箱、分裂 / 合并、稳态通量、walker 谱系 |
+| `tps`、`aimless`、`committor`、`ffs` | 路径采样、委托概率、前向通量采样 |
+| `smd`、`until` | 拉伸 MD（正反双向）、跑到指定状态为止 |
+| `gamd`、`alchemy` | 高斯加速 MD、炼金去耦 |
+| `build`、`prep`、`check`、`energy_decomp` | 建体系、预平衡、开跑前检查、能量分解 |
+
+`run.mts_slow_every: k`：CV / 偏置力每步算一次，体系的力算 k 次；`run.mts_integrator: middle` 用 LangevinMiddle 的写法。
+
+### 离线分析（`python -m om_sampling.analysis.<名字>`）
+
+- **自由能**：`opes_dg`、`umbrella`（MBAR / WHAM）、`metad_reweight`、`sum_hills`、`remd`、`hrex`、`gamd`、`smd_work`、`funnel_dg`、`boresch`、`fes_compare`、`blocks`
+- **动力学**：`transitions`、`kinetics`、`imetad`、`msm`、`we`
+- **找 CV**：`make_features`、`tica`（含 PCA）、`cart_pca`、`events`（读数里的罕见事件及其方向）、`subspace_export`、`make_path`、`lmax`
+- **结构与轨迹**：`driver`（事后算 CV）、`cluster`、`structure`、`hbonds`、`density`、`contact_freq`、`select_frames`
+- **核查**：`update_ledger`（每次偏置更新用了哪些样本）、`path_trace`、`rex_mixing`
+
+全部命令行工具：`python -m om_sampling`。每项的细节和日期见英文版 [`README.md`](README.md)。
 
 偏置表以 OpenMM `Continuous*` 样条表下发（`0.8.22` 中二维非周期 OPES 可直接由原生模块在 GPU 上按 kernel 构建并拟合样条）。联合 checkpoint 默认在后台线程异步写盘，表与 kernel 等数值数组采用 `.npz` 二进制存储。续跑身份校验使用 `run_id`、序列号与单调版本号（不使用内容哈希）。
 
-### 原生 CUDA CV 家族（`ost_geom_bias` 0.8.22）
+### 原生 CUDA CV 家族（`ost_geom_bias`）
 
 - **基础几何与组坐标**：`distance`、`angle`、`torsion`、`position`、组质心/中心 `COM` / `CENTER`（链式最小镜像重构）
 - **派生与组合**：嵌套 `COMBINE`、`trig`（带偏置角的 $\cos/\sin$ 周期嵌入）、`cvpath`（CV 空间路径）
 - **成对与接触**：`coordination`、`contacts`、`drmsd`（成对距离 RMSD）
 - **参考结构与路径**：`RMSD`（`OPTIMAL` / `SIMPLE`，支持不同对齐/位移权重）、`ALPHARMSD` / `ANTIBETARMSD`（`DRMSD`、`OPTIMAL`、`SIMPLE`）、`gyrate`、`PATHMSD`（共享参考帧 MSD 的 $s$ 与 $z$）
 - **溶剂与局域序参量**：`hydration`（可选 OpenMM 邻居表模式）、Steinhardt 序参量 `q4` / `q6` / `local_q4` / `local_q6`（单次成对定点原子力归约）
+- **扭转角求和**：`alphabeta`、`dihcor`（2026-12-22）
+- **模块 0.8.29 起**（默认构建已包含）：`displacement`、`axis_projection`、`vector_angle`、`plane_distance`、`native_q`、`dhenergy`
+
+### 只有 TorchForce 路径的 CV
+
+`model`（冻结的 TorchScript 模型）、`custom`（表达式）、`dipole`、`puckering`、`gyration_shape`、`plane_angle`、`point_distance`、`min_distance`、`contactmap_dist`、`hbond_count`、`cylinder_count`、`bridge`、`bridge2`、`cavity_volume`、`pocket_water`、`graph_heat_trace`、`pca_projection`、`cell`；`graph_fiedler`、`piv` 只作读数。原子组可写成 `"sel:resname=HOH name=O"`。
 
 ### 执行架构特性
 
@@ -159,7 +192,7 @@ PYTHONPATH=src:/path/to/molink:examples/user_system python -m om_sampling.runtim
 | 支柱 | 目标 |
 |---|---|
 | **1. 引擎吞吐** | 一键 4 fs 氢质量重分配（估算 ×2 ns/day；已完成：`run.hydrogen_mass_amu`）；自动多时间步长，仅服务重 CV |
-| **2. Grid-Free 高维 GPU-OPES** | 在 GPU 上直接对 OPES kernel 求值，1 维到 8 维以上、周期与非周期混合，不再重建 1D/2D 样条表（已开始：`lowrank_opes` 的 Sidecar 方法与 TorchForce 路径；MOLINK kernel 尚未实现） |
+| **2. Grid-Free 高维 GPU-OPES** | 在 GPU 上直接对 OPES kernel 求值，1 维到 8 维以上、周期与非周期混合，不再重建 1D/2D 样条表（已开始：`lowrank_opes` 两条力路径均可用；模块 0.8.27 支持最高 8 维的核求和 OPES，角度也可以，已是默认） |
 | **3. 零重启自适应加权系综（AWE）** | 通过常驻 worker 与 Sidecar 在内存中克隆 walker 状态（`TRANSPLANT_STATE`，目标 < 5 ms），用于稀有事件速率 |
 | **4. 闭环慢变量发现** | 原生高维物理特征 → 在线 TICA 或冻结的 DeepTICA 模型 → 热切换偏置，全部在单个 `Job` 内完成 |
 | **5. 跨节点弹性 Sidecar 算力池** | 不同型号 GPU 通过 `tcp://` 加入和退出运行中的 Sidecar，慢 walker 不阻塞其余 walker |
@@ -170,7 +203,7 @@ PYTHONPATH=src:/path/to/molink:examples/user_system python -m om_sampling.runtim
 
 ## 项目状态
 
-运行层与双力后端均已可用并通过回归测试，当前默认原生模块为 **`0.8.22`**。涵盖 DHFR、SERT OPES 与 PTP1B 复杂度阶梯、kernel 改版、成熟态边界优化及 900 ns 三组采样的预印本正在收口发布中。
+运行层与双力后端均已可用并通过回归测试，当前默认原生模块为 **`0.8.30`**（2026-12-23 换入，已跑全量回归）。涵盖 DHFR、SERT OPES 与 PTP1B 复杂度阶梯、kernel 改版、成熟态边界优化及 900 ns 三组采样的预印本正在收口发布中。
 
 ## 开源协议
 

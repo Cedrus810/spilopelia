@@ -2,30 +2,73 @@
 /mlcolvar/
 /plumed4dev/
 
-# internal local-agent working notes and tool dirs
-/local project notes
-/<local-drafts>/
+# internal local-agent working notes, handover docs, and tool dirs
+CLAUDE.md
+**/CLAUDE.md
+/.commit_drafts/
+/.compact_summaries/
+*_precompact.jsonl
+/.claude/
+/.zcode/
 /.agents/
 /.aws/
 /.codex/
+/STATE.md
 /TODOLIST.md
 /CODE_GAPS_2026-11-20.md
+*.bak_*
 
-# python
+# python / test caches / venv
 __pycache__/
 *.pyc
+.pytest_cache/
+.hypothesis/
+.venv/
+*.egg-info/
+.cache/
 
-# test run artifacts
+# test run artifacts and local builds
 /tests/_out/
-
-# local build artifacts (src/om_sampling/backends/molink/build.sh output)
 /build/
+runs/
 
-# experiment outputs, logs, and local run records
-/experiments/
-
-# paper working tree stays local (manuscript, figures, exports)
+# experiment outputs, logs, models, trajectories, and local run records
+experiments/
 /paper/
+*.pjrt
+*.mlir
+*.mlir.first
+*.pt2
+*.model
+*.chk
+*.chk.bak
+*.dcd
+*.pb
+*.pbtxt
+*.pkl
+*.npy
+!tests/data/ala2_frames.npy
+*.npz
+*.tar
+*.tar.gz
+*.cubin
+*.so
+*.err
+*.stderr
+*.stdout
+*.log
+*.out
+*.console
+*.pstats
+*.nsys-rep
+*.sqlite
+*.debug_options
+*.tmp
+*.bak
+*.before*
+*.o[0-9]*
+pids*.txt
+launch.txt
 
 # internal development notes, handovers, and drafts under docs/
 /docs/HANDOVER_*.md

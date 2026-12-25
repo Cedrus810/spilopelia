@@ -12,6 +12,8 @@ Per run directory (the output directory of one api.Job / SidecarRunner walker):
   * state.json            -> the Sidecar's method state at the last checkpoint (sidecar.state.lanes.method.method):
                              the final kernels, counters and Zed;
   * colvar.dat            -> the CV values at segment boundaries (FIELDS header; truncated on resume, so steps rise).
+lowrank_opes (2026-12-22): V from the final density model, "kernels" = its components. Discard at least up to freeze_after: before it the
+frames of the model, not only its weights, were still changing.
 The final bias V(s) is the method's own definition (OPESMethod.bias_and_derivatives: kT * prefactor *
 log(P(s)/Zed + epsilon), P the kernel sum / KDEnorm), evaluated here vectorised over all frames; weight
 w_t = exp((V(s_t) + U(s_t))/kT) (the usual OPES final-bias reweighting, applied after discarding the transient), U = the
@@ -48,7 +50,7 @@ import time
 
 import numpy as np
 
-SUPPORTED = ("opes", "opes_explore", "composite")
+SUPPORTED = ("opes", "opes_explore", "composite", "opes_kernels", "lowrank_opes")
 CHUNK = 1 << 22            # frames x kernels per numpy block (~100 MB of float64 temporaries)
 
 
@@ -102,6 +104,8 @@ def load_method(run_dir: str):
 def final_bias(m, x: np.ndarray) -> np.ndarray:
     """V(x) of an OPESMethod / OPESExploreMethod for frames x[n, d] (its bias CVs, in m.bias.cvs order): the same
     kernel sum and cutoff as OPESMethod._kernel / prob_and_derivatives (PLUMED's periodic difference), vectorised."""
+    if hasattr(m, "bias_values"):                      # opes_kernels (x = its bias CVs, before the projection), lowrank_opes
+        return m.bias_values(np.asarray(x, dtype=np.float64).reshape(-1, len(m.bias.cvs)))
     x = np.asarray(x, dtype=np.float64).reshape(-1, m.d)
     n = len(x)
     p = np.zeros(n)
@@ -130,6 +134,15 @@ def static_energy(cfg, names, data: np.ndarray):
     u = np.zeros(len(data))
     used = []
     for b in cfg.biases:
+        if b.kind == "kernel_table":                   # a fixed kernel table (bias/kernel_table.py)
+            from ..bias.kernel_table import KernelTable
+            if any(cv not in names for cv in b.cvs):
+                raise ValueError(f"static bias {b.name}: CVs {list(b.cvs)} not all in colvar columns {names}")
+            t = KernelTable.load(b.parameters["file"])
+            t.check_bias(b, cfg.cvs)
+            u += t.energy(data[:, [names.index(cv) for cv in b.cvs]])[0]
+            used.append(b.name)
+            continue
         if b.kind not in STATIC_KINDS:
             continue
         if b.update_schedule or b.kind == "abmd":
@@ -298,7 +311,7 @@ def run(run_dirs, states, discard=0.2, blocks=4, ns_per_day=None, points=10, fes
                "bias_cvs": list(m.bias.cvs) if len(comps) == 1 else {c.bias.name: list(c.bias.cvs) for c in comps},
                "static_biases": static, "state_step": int(st["step"]),
                "sidecar_ckpt_step": int(st["sidecar"].get("ckpt_step", st["step"])),
-               "kernels": len(m.kernels) if len(comps) == 1 else {c.bias.name: len(c.kernels) for c in comps},
+               "kernels": (len(m.kernels) if hasattr(m, "kernels") else m.R) if len(comps) == 1 else {c.bias.name: len(c.kernels) for c in comps},
                "colvar_last_step": int(data[-1, names.index("step")]) if len(data) else None,
                "sim_ns": float(t_ps[-1] - t_ps[0]) / 1000.0 if len(t_ps) else 0.0,
                "steps_per_wall_s": rate, "wall_rate_note": why,

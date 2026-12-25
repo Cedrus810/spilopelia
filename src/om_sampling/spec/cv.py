@@ -18,14 +18,14 @@ Conventions (fixed, tested):
     (minimum image if pbc; PLUMED DISTANCE COMPONENTS), nm, non-periodic.
     axis_projection -> points (a, b, c): u = b - a, w = c - a (minimum image if pbc); "component" proj = w . u / |u|
     (signed, nm) or ext = |w - proj u / |u|| (distance from the axis, nm; PLUMED PROJECTION_ON_AXIS AXIS_ATOMS=a,b
-    ATOM=c); non-periodic. Both 2026-12-15 (TODOLIST 1215 H3), TorchForce leg; groups as for distance ("center").
+    ATOM=c); non-periodic. Both 2026-12-15 (TODOLIST 1215 H3); groups as for distance ("center"). MOLINK: module >= 0.8.29.
     dipole -> PLUMED DIPOLE: atoms = a flat list of >= 2 single atoms, made whole by chaining (as gyrate) if pbc;
     charges q_i ("charges", e; default: the System's NonbondedForce charges, filled in by the TorchForce leg's
     PathABias) shifted by their mean so the group is neutral; mu = sum_i q_i' x_i; "component" norm (default, |mu|)
     | x | y | z; e nm, non-periodic. 2026-12-16 (TODOLIST 1215 H14), TorchForce leg.
     dihcor -> PLUMED DIHCOR: atoms = ((a1..a8), ...) one tuple of 8 single atoms per term (torsion a1-a4 and torsion
     a5-a8); s = sum_terms 0.5 (1 + cos(phi - psi)); minimum image on the bond vectors if pbc; dimensionless,
-    non-periodic. 2026-12-16 (TODOLIST 1215 H14), TorchForce leg.
+    non-periodic. 2026-12-16 (TODOLIST 1215 H14). MOLINK since 2026-12-22 (as torsion, combine and trig rows).
     puckering -> PLUMED PUCKERING (2026-12-16, TODOLIST 1215 H14): atoms = the 5 or 6 ring atoms in ring order (single
     atoms, made whole by chaining if pbc); "component" for 5: phs (rad, periodic), amp (rad), Zx, Zy (rad; from the
     torsions (1,2,3,4) and (3,4,0,1), Altona-Sundaralingam form as PLUMED); for 6 (Cremer-Pople): qx, qy, qz,
@@ -45,14 +45,14 @@ Conventions (fixed, tested):
     skipped), minimum image if pbc; kJ/mol, non-periodic. Parameters "ionic_strength" (M, default 1.0), "temperature"
     (K, default 300.0), "epsilon" (default 80.0) - PLUMED's defaults; "charges" (e, one per atom of A then B; default:
     the System's NonbondedForce charges, filled in by the TorchForce leg's PathABias). Dense pair list (no neighbour
-    list): meant for small groups. TorchForce leg.
+    list): meant for small groups. MOLINK: module >= 0.8.29.
     cell -> PLUMED VOLUME / CELL (2026-12-16, TODOLIST 1215 H37): no atoms (atoms = ()); "component" volume (default,
     nm^3, det of the box = ax by cz for OpenMM's reduced triclinic box) | ax | by | cz | bx | cx | cy (nm; box vectors
     a = (ax, 0, 0), b = (bx, by, 0), c = (cx, cy, cz)). Depends on the box only (no atom forces; a bias on it acts on
     the volume through the barostat's energy differences). Needs a periodic System. TorchForce leg.
     plane_distance -> points (a, b, c, d): n = (b - a) x (c - a) / |...| (minimum image if pbc), value = (d - a) . n
     ("component" signed, default, nm; abs = its absolute value): the distance of d from the plane through a, b, c,
-    signed by the right-hand rule. 2026-12-16 (TODOLIST 1215 H40), TorchForce leg; groups as for distance.
+    signed by the right-hand rule. 2026-12-16 (TODOLIST 1215 H40); groups as for distance. MOLINK: module >= 0.8.29.
     contactmap_dist -> PLUMED CONTACTMAP CMDIST (2026-12-16, TODOLIST 1215 H71): atoms = ((a, b), ...) pairs of single
     atoms, s_ij = 1 / (1 + (r / r0)^nn) (the coordination switch; "r0" nm, "nn" even, default 6), "reference" = one
     target value per pair (or "reference_distances" in nm, converted with the same switch), "weights" (default 1):
@@ -73,7 +73,8 @@ Conventions (fixed, tested):
     gradient (first-order perturbation of the quaternion eigenvector, as rmsd with align != displace). TorchForce leg.
     alphabeta -> PLUMED ALPHABETA (2026-12-16, TODOLIST 1215 H112): atoms = ((a, b, c, d), ...) one tuple of 4 single
     atoms per torsion; "reference" (rad) and "coefficient" (default 1): one value for all or one per torsion;
-    s = sum_i c_i (0.5 + 0.5 cos(phi_i - ref_i)); minimum image on the bond vectors if pbc; dimensionless. TorchForce leg.
+    s = sum_i c_i (0.5 + 0.5 cos(phi_i - ref_i)); minimum image on the bond vectors if pbc; dimensionless. MOLINK as
+    dihcor.
     min_distance -> PLUMED DISTANCES GROUPA=A GROUPB=B with MIN={BETA=b} (2026-12-16, TODOLIST 1215 H102): atoms =
     (A, B) two disjoint groups of single atoms, r over all A x B pairs (minimum image if pbc); "beta" (> 0, required, as
     PLUMED) and "type": min (default) b / log sum exp(b / r) | alt_min -(1/b) log sum exp(-b r) | max b log sum
@@ -83,7 +84,7 @@ Conventions (fixed, tested):
     H43): atoms = ((a, b), ...) explicit pairs of single atoms, "reference" = their native distances r0 (nm, > 0),
     Q = (1/N) sum_pairs 1 / (1 + exp(beta (r - lambda r0))), "beta" (nm^-1, default 50) and "lambda" (default 1.8:
     the paper's heavy-atom values); minimum image if pbc; dimensionless, non-periodic. cv.native.native_pairs builds
-    the pairs from a reference structure (heavy atoms of residues more than 3 apart within 0.45 nm). TorchForce leg.
+    the pairs from a reference structure (heavy atoms of residues more than 3 apart within 0.45 nm). MOLINK: module >= 0.8.29.
     cylinder_count -> smooth count of atoms inside a cylinder (channel / pore occupancy; 2026-12-16, TODOLIST 1215 H50):
     atoms = (a, b, (s_1, s_2, ...)): axis from point a to point b (atoms or groups, "center" as distance), counted atoms
     s_i (single atoms); with u = (b - a) / L, L = |b - a|, z_i = (s_i - a) . u, rho_i = |s_i - a - z_i u| (minimum
@@ -94,6 +95,25 @@ Conventions (fixed, tested):
     itself count 0, as PLUMED), s(r) = 1 / (1 + (r / r0)^nn) (PLUMED RATIONAL with MM = 2 NN, the coordination
     switch), "r0_a" / "r0_b" (nm; or "r0" for both), "nn" (even, default 6); minimum image if pbc. Evaluated as
     sum_k (sum_a s_A)(sum_b s_B): cost (|A| + |B|) |K|, dense (no neighbour list). Dimensionless. TorchForce leg.
+    bridge2 -> bridges through two different atoms of K (2026-12-22, plan 12-16 T142): atoms = (A, B, K) as bridge;
+    N = sum_{k != l in K} u_k W(r_kl) v_l, u_k = sum_{a in A} S(r_ak), v_l = sum_{b in B} S(r_lb); S = 1 up to "r_on", 0
+    from "r_off", W the same with "rw_on" / "rw_off" (nm; quintic smoothstep in r^2, contract §1.1). "max_waters" (default
+    32): the most atoms of K allowed within r_off of A, and of B; more -> NaN (not a truncated sum). One-water bridges
+    are not in it (bridge). Dimensionless, minimum image if pbc. TorchForce leg.
+    cavity_volume -> free volume of a pocket, nm^3 (2026-12-22, plan 12-16 T143): atoms = (a, b, c, P): frame origin a, x axis
+    a->b, c in the xy plane (atoms or groups, geometric centres), P = pocket atoms (single atoms). Voxels of "spacing" (nm)
+    fill "box_min" .. "box_max" (3 values each, nm, in that frame); V = dV sum_m exp(-alpha sum_i S_i(|r_i - g_m|)), S_i = 1
+    up to radius_i - smooth, 0 from radius_i + smooth ("radius" one value or one per atom of P, nm; "smooth" default 0.05;
+    "alpha" default 3). Cost voxels x |P|.
+    pocket_water -> the part of that volume taken by water: atoms = (a, b, c, P, W), W e.g. all water oxygens;
+    dV sum_m exp(-L_P) (1 - exp(-L_W)), "water_radius" (default 0.14), "max_waters" (default 64) atoms nearest to the box
+    centre are looked at; if more can reach the box -> NaN.
+    graph_heat_trace -> Tr exp(-t L), L = D - A of the graph on the points `atoms` (atoms or groups) with edges S(r) (1 up to
+    "r_on", 0 from "r_off", nm), "t" > 0: a smooth count of connected components for large t (T144).
+    graph_fiedler -> lambda_2 of the same L: 0 when the graph falls apart. Readout only (no bias: its gradient jumps at
+    lambda_2 = lambda_3).
+    piv -> permutation-invariant pair descriptor: atoms = (A, B), over the distinct pairs the values S(r): "power" q (1-8):
+    sum S^q; or "rank" k: the k-th largest S, readout only. All of these: minimum image if pbc, TorchForce leg.
     point_distance -> distance of one point (atom or group, "center" as distance) from a fixed point in space
     "point" = [x, y, z] (nm) (PLUMED FIXEDATOM + DISTANCE), minimum image if pbc; "component" norm (default, nm) | x |
     y | z (the minimum-imaged displacement point - fixed). 2026-12-16 (TODOLIST 1215 H56), TorchForce leg.
@@ -101,7 +121,7 @@ Conventions (fixed, tested):
     (f - d) (minimum image if pbc), "component" angle (default, [0, pi] rad) | acute (acos|cos|, [0, pi/2]: planes
     without orientation, e.g. ring stacking; not differentiable at pi/2). 2026-12-16 (TODOLIST 1215 H68), TorchForce leg.
     vector_angle -> points (a, b, c, d), angle between b - a and d - c in [0, pi] rad (minimum image if pbc;
-    "component" defaults to angle); non-periodic. 2026-12-16 (TODOLIST 1215 H25). PLUMED ANGLE ATOMS=a,b,c,d with 4
+    "component" defaults to angle); non-periodic; MOLINK: module >= 0.8.29. 2026-12-16 (TODOLIST 1215 H25). PLUMED ANGLE ATOMS=a,b,c,d with 4
     atoms takes the vectors a - b and d - c (colvar/Angle.cpp: delta(pos[1], pos[0]), delta(pos[2], pos[3])), i.e.
     pi minus this angle; this one is PLUMED ANGLE ATOMS=b,a,c,d (corrected 2026-12-16, H123: the earlier note said
     "PLUMED ANGLE with 4 atoms" without the order; the definition itself is unchanged).
@@ -151,12 +171,19 @@ TRIG_FUNCTIONS = ("cos", "sin")
 CELL_COMPONENTS = ("volume", "ax", "by", "cz", "bx", "cx", "cy")   # cell (2026-12-16, TODOLIST 1215 H37)
 KINDS = (tuple(GEOMETRIC_KINDS) + PAIR_KINDS + DRMSD_KINDS + RMSD_KINDS + SS_KINDS + ("gyrate", "position", "hydration")
          + DERIVED_KINDS + STEINHARDT_KINDS + MODEL_KINDS + CUSTOM_KINDS + tuple(VEC_KINDS)
-         + ("dipole", "dihcor", "puckering", "gyration_shape", "dhenergy", "cell", "native_q", "cylinder_count", "bridge", "point_distance", "contactmap_dist", "hbond_count", "pca_projection", "min_distance", "alphabeta"))
+         + ("dipole", "dihcor", "puckering", "gyration_shape", "dhenergy", "cell", "native_q", "cylinder_count", "bridge", "bridge2", "cavity_volume", "pocket_water", "graph_heat_trace", "graph_fiedler", "piv", "point_distance", "contactmap_dist", "hbond_count", "pca_projection", "min_distance", "alphabeta"))
 DEFAULT_UNITS = {"distance": "nm", "angle": "rad", "torsion": "rad", "combine": "", "trig": "", "cvpath": "",
                  "coordination": "", "contacts": "", "drmsd": "nm", "rmsd": "nm", "pathmsd": "",
                  "gyrate": "nm", "position": "nm", "alpharmsd": "", "antibetarmsd": "", "parabetarmsd": "", "hydration": "",
                  "q4": "", "q6": "", "local_q4": "", "local_q6": "", "model": "", "custom": "",
-                 "displacement": "nm", "axis_projection": "nm", "vector_angle": "rad", "plane_distance": "nm", "plane_angle": "rad", "dipole": "e nm", "dihcor": "", "puckering": "", "gyration_shape": "", "dhenergy": "kJ/mol", "cell": "nm", "native_q": "", "cylinder_count": "", "bridge": "", "point_distance": "nm", "contactmap_dist": "", "hbond_count": "", "pca_projection": "nm", "min_distance": "nm", "alphabeta": ""}
+                 "displacement": "nm", "axis_projection": "nm", "vector_angle": "rad", "plane_distance": "nm", "plane_angle": "rad", "dipole": "e nm", "dihcor": "", "puckering": "", "gyration_shape": "", "dhenergy": "kJ/mol", "cell": "nm", "native_q": "", "cylinder_count": "", "bridge": "", "bridge2": "", "cavity_volume": "nm^3", "pocket_water": "nm^3", "graph_heat_trace": "", "graph_fiedler": "", "piv": "", "point_distance": "nm", "contactmap_dist": "", "hbond_count": "", "pca_projection": "nm", "min_distance": "nm", "alphabeta": ""}
+READOUT_ONLY = ("graph_fiedler",)     # plus piv with rank: gradients that jump; no bias may act on them (readout_only)
+
+
+def readout_only(cv) -> bool:
+    return cv.kind in READOUT_ONLY or (cv.kind == "piv" and "rank" in cv.parameters)
+
+
 MIN_DISTANCE_TYPES = ("min", "alt_min", "max")   # PLUMED DISTANCES MIN / ALT_MIN / MAX (TODOLIST 1215 H102)
 RMSD_TYPES = ("optimal", "simple")
 SS_TYPES = ("drmsd", "optimal", "simple")
@@ -430,6 +457,67 @@ class CVSpec:
                 raise ValueError(f"CV {self.name}: nn must be a positive even integer >= 2")
             p["nn"] = nn
             unknown = set(p) - {"r0_a", "r0_b", "nn"}
+        elif self.kind == "bridge2":
+            if isinstance(self.atoms, str) or len(self.atoms) != 3:
+                raise ValueError(f"CV {self.name}: bridge2 needs atoms = (A, B, K) groups")
+            for on, off in (("r_on", "r_off"), ("rw_on", "rw_off")):
+                if on not in p or off not in p or not 0 < float(p[on]) < float(p[off]) < math.inf:
+                    raise ValueError(f"CV {self.name}: bridge2 needs 0 < {on} < {off} (nm)")
+                p[on], p[off] = float(p[on]), float(p[off])
+            m = p.get("max_waters", 32)
+            if isinstance(m, bool) or not isinstance(m, int) or m < 2:
+                raise ValueError(f"CV {self.name}: max_waters must be an integer >= 2")
+            p["max_waters"] = m
+            unknown = set(p) - {"r_on", "r_off", "rw_on", "rw_off", "max_waters"}
+        elif self.kind in ("cavity_volume", "pocket_water"):
+            n = 4 if self.kind == "cavity_volume" else 5
+            if isinstance(self.atoms, str) or len(self.atoms) != n:
+                raise ValueError(f"CV {self.name}: {self.kind} needs atoms = (a, b, c, pocket atoms{', waters' * (n == 5)})")
+            for k in ("box_min", "box_max"):
+                v = tuple(float(x) for x in (p.get(k) or ()))
+                if len(v) != 3 or not all(math.isfinite(x) for x in v):
+                    raise ValueError(f"CV {self.name}: {k} needs 3 values (nm)")
+                p[k] = v
+            if any(a >= b for a, b in zip(p["box_min"], p["box_max"])):
+                raise ValueError(f"CV {self.name}: box_min < box_max needed on every axis")
+            for k, dflt in (("spacing", None), ("smooth", 0.05), ("alpha", 3.0)) + ((("water_radius", 0.14),) if n == 5 else ()):
+                v = p.get(k, dflt)
+                if v is None or not (math.isfinite(float(v)) and float(v) > 0):
+                    raise ValueError(f"CV {self.name}: {self.kind} needs {k} finite and > 0")
+                p[k] = float(v)
+            r = p.get("radius")
+            if r is None:
+                raise ValueError(f"CV {self.name}: {self.kind} needs radius (nm; one value or one per pocket atom)")
+            p["radius"] = tuple(float(x) for x in r) if isinstance(r, (list, tuple)) else float(r)
+            rs = p["radius"] if isinstance(p["radius"], tuple) else (p["radius"],)
+            if any(not x > p["smooth"] for x in rs + ((p["water_radius"],) if n == 5 else ())):
+                raise ValueError(f"CV {self.name}: radii must be larger than smooth")
+            if n == 5:
+                p["max_waters"] = int(p.get("max_waters", 64))
+                if p["max_waters"] < 1:
+                    raise ValueError(f"CV {self.name}: max_waters must be >= 1")
+            unknown = set(p) - {"box_min", "box_max", "spacing", "smooth", "alpha", "radius"} - \
+                ({"water_radius", "max_waters"} if n == 5 else set())
+        elif self.kind in ("graph_heat_trace", "graph_fiedler", "piv"):
+            if isinstance(self.atoms, str) or len(self.atoms) < 2 or (self.kind == "piv" and len(self.atoms) != 2):
+                raise ValueError(f"CV {self.name}: {self.kind} needs " + ("atoms = (A, B)" if self.kind == "piv" else "at least 2 points"))
+            if "r_on" not in p or "r_off" not in p or not 0 < float(p["r_on"]) < float(p["r_off"]) < math.inf:
+                raise ValueError(f"CV {self.name}: {self.kind} needs 0 < r_on < r_off (nm)")
+            p["r_on"], p["r_off"] = float(p["r_on"]), float(p["r_off"])
+            allowed = {"r_on", "r_off"}
+            if self.kind == "graph_heat_trace":
+                p["t"] = float(p.get("t", 0.0))
+                if not (math.isfinite(p["t"]) and p["t"] > 0):
+                    raise ValueError(f"CV {self.name}: graph_heat_trace needs t > 0")
+                allowed.add("t")
+            if self.kind == "piv":
+                if ("power" in p) == ("rank" in p):
+                    raise ValueError(f"CV {self.name}: piv needs exactly one of power and rank")
+                k = "power" if "power" in p else "rank"
+                if isinstance(p[k], bool) or not isinstance(p[k], int) or p[k] < 1 or (k == "power" and p[k] > 8):
+                    raise ValueError(f"CV {self.name}: piv {k} must be an integer >= 1 (power <= 8)")
+                allowed.add(k)
+            unknown = set(p) - allowed
         elif self.kind == "cylinder_count":
             if isinstance(self.atoms, str) or len(self.atoms) != 3:
                 raise ValueError(f"CV {self.name}: cylinder_count needs atoms = (a, b, (counted atoms...))")

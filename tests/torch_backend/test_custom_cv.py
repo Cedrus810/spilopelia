@@ -4,7 +4,9 @@ CUSTOM are in tests/plumed_driver/test_custom_plumed.py, CUDA Graphs in test_new
 Here: the TorchScript CVSet vs the numpy reference on random 4-atom configurations (all double: 1e4 * eps64 * |value|,
 the G0 rule of test_cvset.py), autograd vs central finite differences of the reference (h 1e-6 nm; truncation ~h^2
 |f'''| << 1e-6), Lepton export round trip (to_lepton re-parsed gives the same value bit for bit is not required:
-1e4 * eps64), PLUMED's default VAR names, and the refusals (syntax, names, functions, arity, terminal structure)."""
+1e4 * eps64), PLUMED's default VAR names, and the refusals (syntax, names, functions, arity, terminal structure).
+select (2026-12-23): a branch that is not selected and has no finite value or derivative there leaves the value, the
+gradient and the bias force alone; a domain error of the selected branch stays NaN."""
 import numpy as np
 import pytest
 import torch
@@ -54,6 +56,72 @@ def test_values_and_forces_vs_reference():
     print(f"  custom CV: |torch - numpy| rel {worst_v:.1e}; |autograd - FD| rel {worst_f:.1e}")
     assert worst_v <= 1e4 * EPS64
     assert worst_f <= 1e-6
+
+
+SELECT_CASES = [                                     # (func, x): the branch not selected is NaN / inf in value or slope
+    ("select(step(x), x, sqrt(-x))", 1.0), ("select(step(x), x, sqrt((x-1)^2))", 1.0),
+    ("select(step(x), sqrt(x), x^2)", -1.5), ("select(step(-x), sqrt(-x), x^2)", 1.5),
+    ("select(step(x-1), log(x-1), 3*x)", 0.4), ("select(x, x^2, recip(x-2))", 2.0),
+    ("select(step(x), x^3, acos(x) + asin(x)*(-x)^0.5/(x-2))", 2.0), ("select(step(x), sin(x), atan2(x-1, x-1))", 1.0),
+    ("select(step(x), select(step(x-3), log(x-3), x^2), sqrt(-x))", 1.2),            # nested in the selected branch
+    ("select(step(x), 2*x, select(step(x+1), sqrt(-x), log(-x)))", 0.7),             # nested in the other branch
+    ("sqrt(x)*select(step(x), x, sqrt(-x)) + select(step(-x), log(-x), x)", 1.3),    # operators outside / after select
+    ("select(select(step(x), 0, sqrt(-x)), log(-x), x^2)", 1.1),                     # select in the condition
+]
+
+
+def _block(func, mode):
+    from om_sampling.backends.torch.custom_cv import CustomBlock
+    m = CustomBlock(func, ["x"], [0], 0).eval()
+    if mode != "eager":
+        m = torch.jit.script(m)
+    return torch.jit.freeze(m) if mode == "frozen" else m
+
+
+@pytest.mark.parametrize("mode", ["eager", "script", "frozen"])
+def test_select_ignores_other_branch(mode):
+    from om_sampling.spec.expression import evaluate
+    h = 1e-6
+    for func, x0 in SELECT_CASES:
+        block = _block(func, mode)
+        fd = (evaluate(func, "x", [x0 + h]) - evaluate(func, "x", [x0 - h])) / (2 * h)
+        for _ in range(3):                                # the profiling executor specialises on the first calls
+            x = torch.tensor([x0], dtype=torch.float64, requires_grad=True)
+            v = block(x)
+            g, = torch.autograd.grad(v.sum(), x)
+            ref = evaluate(func, "x", [x0])
+            assert abs(float(v) - ref) <= 1e4 * EPS64 * max(1.0, abs(ref)), (func, float(v), ref)
+            assert abs(float(g) - fd) <= 1e-6 * max(1.0, abs(fd)), (func, float(g), fd)
+    # the selected branch keeps its own domain error
+    x = torch.tensor([1.0], dtype=torch.float64, requires_grad=True)
+    v = _block("select(step(x), sqrt(-x), x)", mode)(x)
+    assert torch.isnan(v).all() and torch.isnan(torch.autograd.grad(v.sum(), x)[0]).all()
+
+
+@pytest.mark.parametrize("func", [SELECT_CASES[0][0], SELECT_CASES[1][0]])
+def test_select_bias_force(func):
+    """Harmonic bias on the custom CV through the TorchForce (Reference platform): f = d1 = 1 nm, so the force on
+    atoms 0 / 1 is -kappa (1 - at) along the bond."""
+    import openmm as mm
+    import openmm.unit as u
+    from om_sampling.runtime.openmm_torchforce import PathABias
+    from om_sampling.spec.bias import BiasSpec
+    from om_sampling.spec.cv import CVSpec
+    cvs = [CVSpec("d1", "distance", (0, 1), False), CVSpec("f", "custom", (), True, {"args": ["d1"], "func": func})]
+    s = mm.System()
+    for _ in range(2):
+        s.addParticle(12.0)
+    pa = PathABias(cvs, [BiasSpec("h", "harmonic", ("f",), {"kappa": 50.0, "at": 0.8})], s, None, cuda_graphs=False,
+                   readout_device="cpu")
+    assert pa.force_index is not None
+    c = mm.Context(s, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
+    c.setPositions(np.array([[0.0, 0, 0], [1.0, 0, 0]]) * u.nanometer)
+    st = c.getState(getEnergy=True, getForces=True)
+    e = st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+    f = st.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer)
+    want = np.array([[10.0, 0, 0], [-10.0, 0, 0]])
+    print(f"  {func}: E {e:.12f}, F {f[:, 0]}")
+    assert abs(e - 1.0) <= 1e4 * EPS64 and np.abs(f - want).max() <= 1e4 * EPS64 * 10.0
 
 
 def test_lepton_round_trip_and_default_var():

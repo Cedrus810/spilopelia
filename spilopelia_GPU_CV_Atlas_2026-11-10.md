@@ -6,7 +6,7 @@
 
 ## 0. 核查基础：哪些东西已经做了
 
-2026-11-13 按本地工作区源码、原始计时 JSON 和验收日志核对；最新实现与实验到 2026-11-11。设计基准仍为 `OpenMM_ES_Plan_v0.3.md`，数学与时序以 `docs/physics_contract.md` 为准。实现状态入口是 [STATUS](docs/STATUS.md)，接手入口是 [最新交接](docs/HANDOVER_2026-11-27.md)（2026-12-07 更新；11-13 版在 `docs/archive/handover/`）。
+2026-11-13 按本地工作区源码、原始计时 JSON 和验收日志核对；最新实现与实验到 2026-11-11。设计基准仍为 `OpenMM_ES_Plan_v0.3.md`，数学与时序以 `docs/physics_contract.md` 为准。实现状态入口是 [STATUS](docs/STATUS.md)。
 
 | 路线 | 当前状态 | 证据 |
 |---|---|---|
@@ -567,7 +567,7 @@ execution:
 | P3-b | SAXS/FRET/NOE/RDC | G8,G1 | 实验约束类 CV | ensemble/instantaneous 意义分离 |
 | P3-c | SOAP/ACE + frozen ML CV | G7,G11 | 能构建下一代 CV 特征库 | gradient 、模型域外检测 |
 
-上表保留族间长期优先级；2026-11-13 的近期状态和顺序如下。首批 COM/GYRATION、hydration、RMSD（含非等权）和 PATHMSD 已落地，A5 已有 hydration 接入。（2026-12-07：模块现为 0.8.22；A4、A6 已完成，E1 接口缺口已补；当前状态与顺序见 `docs/STATUS.md`、`docs/CONSTRUCTION_PLAN_2026-12-07.md`。下图和下表保留 11-13 的规划，已完成处在格内注明。）
+上表保留族间长期优先级；2026-11-13 的近期状态和顺序如下。首批 COM/GYRATION、hydration、RMSD（含非等权）和 PATHMSD 已落地，A5 已有 hydration 接入。（2026-12-07：模块现为 0.8.22；A4、A6 已完成，E1 接口缺口已补；当前状态与顺序见 `docs/STATUS.md`、`docs/archive/CONSTRUCTION_PLAN_2026-12-07.md`。下图和下表保留 11-13 的规划，已完成处在格内注明。）
 
 ```mermaid
 flowchart TD

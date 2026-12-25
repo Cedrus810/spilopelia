@@ -153,8 +153,15 @@ def resolve_cv(cv: CVSpec, topology=None, n_atoms: int | None = None) -> CVSpec:
         if any(isinstance(a, tuple) for a in acc):
             raise ValueError(f"CV {cv.name}: hbond_count acceptors are single atoms")
         atoms = (dh, acc)
-    elif cv.kind == "bridge":                       # (A, B, K): groups of single atoms, kept as tuples
+    elif cv.kind in ("bridge", "bridge2"):                       # (A, B, K): groups of single atoms, kept as tuples
         atoms = tuple((g,) if isinstance(g, int) else g for g in (resolve_entry(e, topology) for e in atoms))
+    elif cv.kind in ("cavity_volume", "pocket_water", "piv"):   # groups; the anchors may be single atoms
+        atoms = tuple((g,) if isinstance(g, int) else g for g in (resolve_entry(e, topology) for e in atoms))
+        r = cv.parameters.get("radius")
+        if isinstance(r, tuple) and len(r) != len(atoms[3]):
+            raise ValueError(f"CV {cv.name}: radius has {len(r)} values for {len(atoms[3])} pocket atoms")
+        if cv.kind == "piv" and cv.parameters.get("rank", 0) > len({(min(i, j), max(i, j)) for i in atoms[0] for j in atoms[1] if i != j}):
+            raise ValueError(f"CV {cv.name}: rank is larger than the number of pairs")
     elif cv.kind == "cylinder_count":               # (a, b, counted atoms as a tuple of single atoms)
         cnt = resolve_entry(atoms[2], topology)
         atoms = (resolve_entry(atoms[0], topology), resolve_entry(atoms[1], topology),

@@ -132,7 +132,9 @@ VES_KINDS = ("ves",)                                       # path B: V = sum a_i
 TABLE_KINDS = METAD_KINDS + OPES_KINDS + OPES_EXPLORE_KINDS + PBMETAD_KINDS + VES_KINDS + OPES_EXPANDED_KINDS  # biases committed as a path B table
 EABF_KINDS = ("eabf",)                                     # path B with an extended variable (PathBEABF)
 LOWRANK_KINDS = ("lowrank_opes",)                          # local-frame low-rank OPES (docs/design_lowrank_opes.md)
-BIAS_KINDS = STATIC_KINDS + TABLE_KINDS + EABF_KINDS + LOWRANK_KINDS
+OPES_KERNEL_KINDS = ("opes_kernels",)                      # OPES without a grid, 1-8 dimensions (Sidecar method opes_kernels)
+KERNEL_TABLE_KINDS = ("kernel_table",)                     # a fixed kernel table from a file (bias/kernel_table.py), no Sidecar
+BIAS_KINDS = STATIC_KINDS + TABLE_KINDS + EABF_KINDS + LOWRANK_KINDS + OPES_KERNEL_KINDS + KERNEL_TABLE_KINDS
 LOWRANK_DEFAULTS = {"rank": 8, "clusters": 4, "basis_n": 51, "basis_width": 0.1, "basis_lo": -2.5, "basis_hi": 2.5,
                     "reservoir": 2048, "em_sweeps": 10, "prior": 1e-8, "frame_every": 50, "seed": 20261207,
                     "subspace": None}   # subspace dz: readout-as-bias (docs/design_lowrank_opes.md 子空间模式)
@@ -199,6 +201,12 @@ class BiasSpec:
             return
         if self.kind in LOWRANK_KINDS:
             self._init_lowrank(n)
+            return
+        if self.kind in OPES_KERNEL_KINDS:
+            self._init_opes_kernels(n)
+            return
+        if self.kind in KERNEL_TABLE_KINDS:
+            self._init_kernel_table(n)
             return
         if self.kind == "funnel":
             self._init_funnel(n)
@@ -567,7 +575,7 @@ class BiasSpec:
         freeze_after (steps); optional biasfactor, epsilon and LOWRANK_DEFAULTS. No grid, any number of CVs."""
         p = dict(self.parameters)
         allowed = {"barrier", "temperature", "pace", "scale", "freeze_after", "biasfactor", "epsilon",
-                   "subspace_estimator", "subspace_W", *LOWRANK_DEFAULTS}   # optional keys, not in the defaults
+                   "subspace_estimator", "subspace_W", "subspace_events", *LOWRANK_DEFAULTS}   # optional keys, not in the defaults
         if set(p) - allowed:
             raise ValueError(f"bias {self.name}: unknown lowrank_opes parameters {sorted(set(p) - allowed)}")
         missing = [k for k in ("barrier", "temperature", "pace", "scale", "freeze_after") if k not in p]
@@ -591,8 +599,21 @@ class BiasSpec:
             out["subspace"] = int(out["subspace"])
             if not 1 <= out["subspace"] < n:
                 raise ValueError(f"bias {self.name}: subspace must be in 1 .. {n - 1} (number of cvs - 1)")
-        if out.get("subspace_estimator") not in (None, "cdiff", "lda"):   # optional (2026-12-10, slow_subspace.py)
-            raise ValueError(f"bias {self.name}: subspace_estimator must be 'cdiff' or 'lda'")
+        if out.get("subspace_estimator") not in (None, "cdiff", "lda", "event"):   # optional (2026-12-10, slow_subspace.py)
+            raise ValueError(f"bias {self.name}: subspace_estimator must be 'cdiff', 'lda' or 'event'")
+        if (out.get("subspace_estimator") == "event") != (out.get("subspace_events") is not None):
+            raise ValueError(f"bias {self.name}: subspace_estimator event and subspace_events {{reference: [a, b], calibrate: c}} go together")
+        if out.get("subspace_events") is not None:      # cdiff + the direction of an event at the freeze (2026-12-22, T151)
+            from ..sidecar.event_direction import check_parameters
+            if out["subspace"] is None or out.get("subspace_W") is not None:
+                raise ValueError(f"bias {self.name}: subspace_estimator event needs subspace and no subspace_W")
+            try:
+                out["subspace_events"] = check_parameters(out["subspace_events"])
+            except (TypeError, ValueError) as e:
+                raise ValueError(f"bias {self.name}: {e}") from None
+            if out["subspace_events"]["calibrate"] * out["pace"] >= out["freeze_after"]:
+                raise ValueError(f"bias {self.name}: subspace_events calibrates up to update {out['subspace_events']['calibrate']} (pace "
+                                 f"{out['pace']}), not before freeze_after {out['freeze_after']}: no event could be seen")
         if out.get("subspace_W") is not None:   # optional fixed W (2026-12-12, asked by IBS-OPES): dz rows x n cvs
             if out["subspace"] is None:
                 raise ValueError(f"bias {self.name}: subspace_W needs subspace")
@@ -601,6 +622,93 @@ class BiasSpec:
                 raise ValueError(f"bias {self.name}: subspace_W must be {out['subspace']} rows x {n} values "
                                  f"(subspace x number of cvs)")
             out["subspace_W"] = tuple(tuple(r) for r in W)
+        object.__setattr__(self, "parameters", out)
+
+    def _init_opes_kernels(self, n: int) -> None:
+        """opes_kernels (2026-12-22, plan 12-16 T133; sidecar/methods/opes_kernels.py): OPES_METAD on a kernel list, no
+        grid. sigma, barrier, pace, temperature, capacity; optional projection (d rows x n cvs) + projection_offset
+        (d, default 0): the kernels then live in y = A r + b and sigma has d values. d = 1-8, native module only."""
+        from ..bias.kernel_table import MAX_DIM, MAX_INPUTS
+        p = dict(self.parameters)
+        if self.update_schedule:
+            raise ValueError(f"bias {self.name}: opes_kernels takes no update_schedule")
+        need = ("sigma", "barrier", "pace", "temperature", "capacity")
+        flags = ("fixed_sigma", "no_zed", "recursive_merge_off")
+        allowed = {*need, *flags, "biasfactor", "epsilon", "compression_threshold", "sigma_min", "projection",
+                   "projection_offset"}
+        if set(p) - allowed:
+            raise ValueError(f"bias {self.name}: unknown opes_kernels parameters {sorted(set(p) - allowed)}")
+        missing = [k for k in need if k not in p]
+        if missing:
+            raise ValueError(f"bias {self.name}: opes_kernels needs {missing}")
+        if n > MAX_INPUTS:
+            raise ValueError(f"bias {self.name}: at most {MAX_INPUTS} cvs, got {n}")
+        out, d = {}, n
+        if p.get("projection") is not None:
+            A = [tuple(float(x) for x in row) for row in p["projection"]]
+            if any(len(r) != n for r in A):
+                raise ValueError(f"bias {self.name}: every projection row needs {n} values (one per cv), got "
+                                 f"{[len(r) for r in A]}")
+            d = len(A)
+            off = p.get("projection_offset")
+            off = [0.0] * d if off is None else [float(x) for x in off]
+            if len(off) != d:
+                raise ValueError(f"bias {self.name}: projection_offset has {len(off)} values for {d} rows")
+            if not all(math.isfinite(x) for r in A + [off] for x in r):
+                raise ValueError(f"bias {self.name}: projection values must be finite")
+            out["projection"], out["projection_offset"] = tuple(A), tuple(off)
+        elif p.get("projection_offset") is not None:
+            raise ValueError(f"bias {self.name}: projection_offset needs projection")
+        if not 1 <= d <= MAX_DIM:
+            raise ValueError(f"bias {self.name}: 1-{MAX_DIM} kernel dimensions, got {d}" +
+                             ("" if "projection" in out else " (give a projection to fewer)"))
+        for k in ("sigma", "sigma_min"):
+            if p.get(k) is None:
+                continue
+            v = [p[k]] * d if isinstance(p[k], (int, float)) else list(p[k])
+            if len(v) != d:
+                raise ValueError(f"bias {self.name}: {k} has {len(v)} values for {d} kernel dimensions")
+            out[k] = tuple(float(x) for x in v)
+        out["barrier"], out["temperature"] = float(p["barrier"]), float(p["temperature"])
+        out["pace"], out["capacity"] = int(p["pace"]), int(p["capacity"])
+        if p.get("biasfactor") is not None:
+            bf = p["biasfactor"]
+            out["biasfactor"] = "inf" if isinstance(bf, str) and bf.strip().lower() == "inf" else float(bf)
+        for k in ("epsilon", "compression_threshold"):
+            if p.get(k) is not None:
+                out[k] = float(p[k])
+        for k in flags:
+            if p.get(k) is not None:
+                if not isinstance(p[k], bool):
+                    raise ValueError(f"bias {self.name}: {k} must be true or false, got {p[k]!r}")
+                if p[k]:
+                    out[k] = True
+        if any(not s > 0 for s in out["sigma"]) or out["pace"] < 1 or out["barrier"] < 0 or out["temperature"] <= 0:
+            raise ValueError(f"bias {self.name}: sigma, pace, temperature must be > 0 and barrier >= 0")
+        if out["capacity"] < 1:
+            raise ValueError(f"bias {self.name}: capacity must be >= 1")
+        if "sigma_min" in out and any(m > s for m, s in zip(out["sigma_min"], out["sigma"])):
+            raise ValueError(f"bias {self.name}: sigma_min must not exceed sigma")
+        from ..sidecar.methods.opes import opes_constants
+        try:
+            opes_constants(out)
+        except ValueError as e:
+            raise ValueError(f"bias {self.name}: {e}") from None
+        object.__setattr__(self, "parameters", out)
+
+    def _init_kernel_table(self, n: int) -> None:
+        """kernel_table (2026-12-22, plan 12-16 T132): file = a bias/kernel_table.py .npz (kernels, projection and
+        constants live there); optional capacity (default: the number of kernels in the file)."""
+        p = dict(self.parameters)
+        if self.update_schedule:
+            raise ValueError(f"bias {self.name}: kernel_table takes no update_schedule")
+        if set(p) - {"file", "capacity"} or "file" not in p:
+            raise ValueError(f"bias {self.name}: kernel_table takes file and optionally capacity, got {sorted(p)}")
+        out = {"file": str(p["file"])}
+        if p.get("capacity") is not None:
+            out["capacity"] = int(p["capacity"])
+            if out["capacity"] < 1:
+                raise ValueError(f"bias {self.name}: capacity must be >= 1")
         object.__setattr__(self, "parameters", out)
 
     def _init_opes_explore(self, n: int) -> None:
@@ -815,7 +923,7 @@ class BiasSpec:
 
     def global_parameters(self) -> dict:
         """{global name: initial value} for kappa and at of every CV, in a fixed order ({} for metad)."""
-        if self.kind in TABLE_KINDS + EABF_KINDS:
+        if self.kind in TABLE_KINDS + EABF_KINDS + OPES_KERNEL_KINDS + KERNEL_TABLE_KINDS:
             return {}
         if self.kind == "funnel":
             return {self.global_name("kappa", self.cvs[1]): self.parameters["kappa"]}
@@ -856,12 +964,20 @@ class BiasSpec:
 
     def to_dict(self) -> dict:
         d = {"name": self.name, "kind": self.kind, "cvs": list(self.cvs)}
-        d.update({k: list(v) if isinstance(v, tuple) else v for k, v in self.parameters.items()})
+        d.update({k: _lists(v) for k, v in self.parameters.items()})
         if self.kind == "external":                   # kappa is the "scale" input
             d["scale"] = d.pop("kappa")
         if self.update_schedule:
             d["update_schedule"] = [{k: (list(v) if isinstance(v, tuple) else v) for k, v in kn.items()} for kn in self.update_schedule]
         return d
+
+
+def _lists(v):
+    """tuples -> lists at every level: a resume compares this with what came back from identity.json, where a nested
+    tuple (projection, subspace_W, excluded_region, subspace_events) is a list."""
+    if isinstance(v, dict):
+        return {k: _lists(x) for k, x in v.items()}
+    return [_lists(x) for x in v] if isinstance(v, (tuple, list)) else v
 
 
 def _number(x) -> float:

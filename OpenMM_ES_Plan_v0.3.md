@@ -3,7 +3,7 @@
 **总体设计与实施计划 v0.3.1**  
 **初版日期：2026-10-15；现状整理：2026-11-13**
 
-**状态：设计基准，已分阶段实现；本版取代 v0.2（`docs/archive/OpenMM_ES_Plan.md`）。现状、进度和证据见 `docs/STATUS.md`（Current snapshot）与各 RESULTS；入口另见 `docs/HANDOVER_2026-11-27.md`、`docs/CONSTRUCTION_PLAN_2026-12-07.md`、`docs/ROADMAP_v2_2026-11-29.md`。2026-12-07 精简前的全文：`docs/archive/OpenMM_ES_Plan_v0.3_full_2026-12-07.md`。**
+**状态：设计基准，已分阶段实现；本版取代 v0.2（`docs/archive/OpenMM_ES_Plan.md`）。现状、进度和证据见 `docs/STATUS.md`（Current snapshot）与各 RESULTS；路线图另见 `docs/ROADMAP_v2_2026-11-29.md`。**
 
 > **当前架构：共同的 CV／bias 语义、Sidecar、提交和恢复运行层，下接默认 TorchForce 与可选原生 MOLINKForce（0.8.22，能力以 STATUS 为准）。PythonTorchForce / JAX adapter 留作扩展，不提前开工。§0.1 的早期决定按当时日期保留；后续已授权的原生后端、openmm-plumed 对照和邻居集成优先于早期范围。**
 
@@ -21,7 +21,7 @@
 | PLUMED 的角色 | 数值 oracle，同时作为性能基线 `T_plumed` | **只用 `plumed driver` 做离线数值验证**；~~不做 openmm-plumed，性能对照里不包含 PLUMED~~ **作废（2026-10-30 起 openmm-plumed 对照已授权并进入性能账本，见 §8、§12）** |
 | 性能基线 | OpenMM-only / Custom*Force / PLUMED / Torch | **纯 OpenMM、原生 CustomCVForce / Custom*Force、TorchForce** 三类为主（§12） |
 | 协议里的 hash | 配置 hash、模型 / 偏置 hash | **去掉**。身份和去重靠 `run_id` + `seq` + 单调递增的版本号（§6.1） |
-| 硬件 | 1080Ti / 3090 / 4090 | 开发和正确性检查用 2080 Ti（181）；**性能结论在 4090 / 5090 上测** |
+| 硬件 | 1080Ti / 3090 / 4090 | 开发和正确性检查用 2080 Ti（`<dev-host>`）；**性能结论在 4090 / 5090 上测** |
 
 ### 0.1.1 v0.3.1（2026-10-15）
 
@@ -37,11 +37,11 @@
 - **Restrained string（用户 2026-10-20，S1–S6，方案 `docs/archive/design_string.md`）**：S1 采用迭代式 restrained string，带平均力和度规（Maragliano 2006）；S2 一个 image 就是一个 walker，共用一个 Sidecar，新增方法 `string`，§7.4 的编排层这次不建轨迹池和任务队列（FFS、swarms 时再建）；S3 度规在读数时由 float64 Jacobian 按质量加权算出；S4 自由端点；S5 CV 单位不同时必须给每个 CV 的 `scale`；S6 κ、T、D、Δτ、迭代数都由用户给，不设收敛阈值。
 - **方法优先级（用户 2026-10-20）**：ABF 家族（§7.3，先做 ②-a 子采样 eABF/CZAR），方案 `docs/archive/design_abf.md`，用户定 A1–A6（第一版：eABF + CZAR，单 walker，strict/async；lag 1；只做一维；PLUMED 默认参数；λ 出网格不停止、bias 为 0；先不用 PLUMED oracle——本地 PLUMED 没编进 DRR，用 numpy 参考 + 解析 FES）；ML-CV（§8 mlcolvar）从其他项目接入，这个项目里不做训练；副本交换家族（§7 没有列）没有纳入。
 - **跨节点（`tcp://`）的 walker 暂不做（用户 2026-10-16）**：协议本身不依赖 IPC，但没有测过。
-- **MOLINKForce 作为正式的第二条力路径（用户 2026-11-05）**：
-  - 用户原话：2026-11-05 "根据当前结果 我认为 MOLINKForce 已经开始大搞特搞起来了 同意吗"；2026-11-05 "你可以转起来。。。。明确 MOLINK 做起来 多个方法 都做起来"。之前（2026-11-02）是 "我们先做 试验。。。 当然 可以这么加。。。"，当时 §13 没改。
+- **MOLINKForce 作为正式的第二条力路径（2026-11-05）**：
+  - 决定：将 `MOLINKForce` 提升为正式的第二条力路径，覆盖多个采样方法。
   - 依据：RTX 5090、DHFR mixed，φ/ψ umbrella 每步额外开销 MOLINKForce +0.0035 ms，TorchForce 路径 A +0.246 ms，openmm-plumed +0.15–0.17 ms，原生 CustomCVForce +0.017 ms（只测了 φ/ψ；`experiments/2026-11-04_molink_vs_torch_5090/RESULTS.md`）。
   - 因此 §13 那条"不为最简单的几何 CV 自研一套 CUDA OpenMM 插件"作废；MOLINK 腿说明见 §7，做法见 `docs/archive/design_molink_leg.md`。ML-CV（TorchScript 导出的模型）仍走 TorchForce。
-- **MOLINK 腿往大做（用户 2026-11-10："我 觉得 不是不可以 我们往大做一做"）**：路线图 `spilopelia_GPU_CV_Atlas_2026-11-10.md`（194 个 CV 候选、12 个 GPU 原语），采用方式见 `docs/archive/design_molink_leg.md` §3.2。§13 的"不复制 PLUMED 所有的 action"仍然成立：Atlas 是候选库，每项开工前单独写方案。
+- **MOLINK 腿扩展（2026-11-10）**：路线图 `spilopelia_GPU_CV_Atlas_2026-11-10.md`（194 个 CV 候选、12 个 GPU 原语），采用方式见 `docs/archive/design_molink_leg.md` §3.2。§13 的"不复制 PLUMED 所有的 action"仍然成立：Atlas 是候选库，每项开工前单独写方案。
 
 ### 0.2 相对 v0.1 的修订（沿用 v0.2）
 
@@ -349,9 +349,9 @@ Torch V1 可以试用 `torch.multiprocessing` 共享 CUDA tensor。前提是用�
 
 **项目亮点（用户 2026-10-15）**：整个框架建立在 **openmm-torch** 之上。所有 CV 都是 TorchScript 模块，在 GPU 上、在 OpenMM 进程内计算；mlcolvar 这类 ML-CV 导出后可以直接作为 CV 子图接进来。这是本项目和 PLUMED（CPU）、PySAGES（JAX）的区别所在。下面所有方法共用同一个 CV 库，不同方法只在"bias 怎么表示""数据怎么流动"上有差别。
 
-**第二条力路径 MOLINKForce（用户 2026-11-05："明确 MOLINK 做起来 多个方法 都做起来"）**：CV + bias 也可以写成 openmm-ES 自己的 C ABI 模块（`.so`），由 molink 的 `MOLINKForce("abi.module")` 在 OpenMM 的 CUDA context 里执行，不经过 TorchForce 的插件开销。方法层（Sidecar、协议、段边界时序、checkpoint）两条腿共用；CV / bias 的语义按 `docs/physics_contract.md`，每个模块都要和 TorchForce 腿对拍。ML-CV 仍走 TorchForce。路线和验证见 `docs/archive/design_molink_leg.md`。
+**第二条力路径 MOLINKForce（2026-11-05）**：CV + bias 也可以写成 openmm-ES 自己的 C ABI 模块（`.so`），由 molink 的 `MOLINKForce("abi.module")` 在 OpenMM 的 CUDA context 里执行，不经过 TorchForce 的插件开销。方法层（Sidecar、协议、段边界时序、checkpoint）两条腿共用；CV / bias 的语义按 `docs/physics_contract.md`，每个模块都要和 TorchForce 腿对拍。ML-CV 仍走 TorchForce。路线和验证见 `docs/archive/design_molink_leg.md`。
 
-**目标**：逐步高度复刻主流增强采样方法（用户："慢慢来"）。复刻的范围大致和 PySAGES 的方法集对应。
+**目标**：逐步覆盖主流增强采样方法，范围大致与 PySAGES 的方法集对应。
 
 ### 7.1 按"runtime 需要提供什么"把方法分成三类
 
@@ -409,7 +409,7 @@ v0.3 原来的架构里没有这一层。建议在 Sidecar 和多 walker 的基�
 
 ### 7.5 解析模型体系（所有类别通用的验证手段）
 
-ala2 只能做冒烟（用户 2026-10-15："ala2 测不出来任何意义"），而且它的 FES 没有精确解。建议补一组**有精确解的低维模型**：一个或几个粒子在 `CustomExternalForce` 写的解析势上运动。第①、②类可以拿 FES 和精确解比较；第③类可以拿路径和速率比较。这些模型都是我们自己写的数学势函数，不涉及"自造测试体系"的问题；真实体系的研究等框架做出来以后，用用户的大体系做。
+ala2 主要适合冒烟验证，且其 FES 没有精确解析解。建议补一组**有精确解的低维模型**：一个或几个粒子在 `CustomExternalForce` 写的解析势上运动。第①、②类可以拿 FES 和精确解比较；第③类可以拿路径和速率比较。这些模型都是我们自己写的数学势函数，真实体系的研究在框架成熟后再接入大体系。
 
 ### 7.6 路线（替换 v0.3 原来的 P0–P3 表）
 
@@ -422,7 +422,7 @@ ala2 只能做冒烟（用户 2026-10-15："ala2 测不出来任何意义"），
 | P4 | 神经 / committor CV | FUNN、CFF、spectral ABF（建立在 ②-a 上）；多 walker | Sidecar 训练环境（Phase 4 前定） |
 | 4.5 | — | 每步统计的 ABF 家族（②-b）；超过 3 维的 bias（OPES 除外，见 §4.2） | openmm-torch 正式发布 `PythonTorchForce` |
 
-**OPES（用户 2026-10-15："慢慢实现"）**：OpenMM 本身没有 OPES。查过 openmm_dev：`openmm/app` 里只有 `metadynamics.py`，`openmm/`、`openmm/app/`、`openmmtools/` 的 .py 文件里都没有 "opes"。所以 OPES 要自己做，参考实现是 PLUMED 的 `src/opes/`。
+**OPES（2026-10-15）**：OpenMM 本身没有 OPES。查过 openmm_dev：`openmm/app` 里只有 `metadynamics.py`，`openmm/`、`openmm/app/`、`openmmtools/` 的 .py 文件里都没有 "opes"。所以 OPES 要自己做，参考实现是 PLUMED 的 `src/opes/`。
 
 **兼容策略**：Python / YAML API 优先；PLUMED 输入子集的 parser 放在 P1 后期。和 PLUMED 对比时，只要求同一 CV/Bias 的语义一致，不需要第一天就支持完整的 `plumed.dat`。[2]
 2026-10-18 已补首批严格子集（基本几何 CV、非周期输出 COMBINE、静态 restraint/walls；不支持的输入按行报错），
@@ -440,7 +440,6 @@ ala2 只能做冒烟（用户 2026-10-15："ala2 测不出来任何意义"），
 
 ```text
 openmm-ES/
-├── local project notes
 ├── OpenMM_ES_Plan_v0.3.md
 ├── pyproject.toml
 ├── mlcolvar/                 # 第三方源码，仅供参考，不进 src
@@ -524,7 +523,7 @@ openmm-ES/
   **G0 不通过 → 阻断 Phase 3 的 MetaD**，回到设计层面重新选方案（候选：每次沉积后 reinitialize、等 §4.4），不在路径 B 上一层层叠补丁。
 
   **G0 结果（2026-10-15，2080 Ti，ala2，1–3D 周期表，mixed/double × graphs 开/关）：通过。** 四项全部在噪声推出的容差内；版本 k 管第 (k·n, (k+1)·n] 步，与 setParameter 切换逐位一致，迟一步的对照能检测出来（`experiments/2026-10-15_G0/RESULTS.md`）。当时未覆盖：非周期表、跨分子 CV 的路径 B、NPT 下的路径 B。
-- [x] 用 Nsight Systems（181 上有 `/usr/bin/nsys`）看 Force 计算、kernel launch、D2D / CPU 传输和同步点，不预先承诺加速比。 **（RTX 5090 nsys：`experiments/2026-11-10_molink_perf/run_fulda/`、`experiments/2026-11-24_layer_streams/`、`experiments/2026-11-27_boundary_perf/`；拆分见 `docs/ACCELERATION_ROADMAP_2026-12-06.md` §2）**
+- [x] 用 Nsight Systems（`<dev-host>` 上有 `/usr/bin/nsys`）看 Force 计算、kernel launch、D2D / CPU 传输和同步点，不预先承诺加速比。 **（RTX 5090 nsys：`experiments/2026-11-10_molink_perf/<rtx5090-run>/`、`experiments/2026-11-24_layer_streams/`、`experiments/2026-11-27_boundary_perf/`；拆分见 `docs/ACCELERATION_ROADMAP_2026-12-06.md` §2）**
 
 **完成判据**：给出同一体系 `T_base` / `T_native` / `T_torchA` / `T_torchB` 的可重现实测值，并注明 GPU 型号；Torch 的力与原生实现、`plumed driver` 精确对齐；G0 有明确的通过 / 不通过结论和证据。
 

@@ -327,3 +327,35 @@ def test_opes_export(tmp_path, periodic):
         worst = max(worst, abs(got - float(final_bias(m, np.array([x]))[0])))
     print(f"  opes_export periodic={periodic}: max |external - V| at nodes {worst:.1e}")
     assert worst < 1e-9
+
+
+def test_lowrank_opes_reweights_a_known_double_well(tmp_path):
+    """lowrank_opes (2026-12-22): bias_values equals the method frame by frame; dG of a run whose frames are drawn from the analytic
+    p(x) exp(-V/kT) with the run's own final V agrees with the exact dG"""
+    from om_sampling.sidecar.methods.lowrank_opes import LowRankOPESMethod
+    from om_sampling.spec import config_from_dict
+    cfg = config_from_dict({"cvs": [{"name": "x", "kind": "distance", "atoms": [0, 1]}, {"name": "y", "kind": "distance", "atoms": [0, 2]}],
+                            "biases": [{"name": "b", "kind": "lowrank_opes", "cvs": ["x", "y"], "barrier": 20.0, "temperature": 300.0, "pace": 10, "scale": 0.5,
+                                        "freeze_after": 2000, "frame_every": 20, "rank": 4, "clusters": 2, "seed": 1}], "sidecar": {"method": "lowrank_opes"}})
+    m = LowRankOPESMethod(cfg, {})
+    kbt, rng = m.kbt, np.random.default_rng(5)
+    F = lambda x, y: 8.0 * ((x / 0.5) ** 2 - 1) ** 2 + 4.0 * x + 0.5 * 40.0 * y * y                                  # noqa: E731
+    gx, gy = np.meshgrid(np.linspace(-1, 1, 81), np.linspace(-1.2, 1.2, 41), indexing="ij")
+    G = np.c_[gx.ravel(), gy.ravel()]
+    e = F(gx, gy).ravel()
+
+    def draw(n):
+        p = np.exp(-(e + m.bias_values(G)) / kbt)
+        return G[rng.choice(len(G), n, p=p / p.sum())]
+    for k in range(300):
+        m.on_sample({"step": 10 * (k + 1), "sim_time_ps": 0.02 * k, "cv": draw(1)[0].tolist(), "update": True, "initial": False})
+    x = draw(8000)
+    assert np.allclose(m.bias_values(x[:50]), [m.bias_and_derivatives(q)[0] for q in x[:50]], rtol=1e-12)
+    assert np.ptp(m.bias_values(x)) > 5
+    _write_run(str(tmp_path / "r"), cfg, "lowrank_opes", m, x, ["x", "y"])
+    from om_sampling.analysis.opes_dg import parse_state, run
+    r = run([str(tmp_path / "r")], [parse_state("A:x=-1,0"), parse_state("B:x=0.0000001,1")], discard=0.0, blocks=8)["runs"][0]
+    p = np.exp(-e / kbt)
+    exact = -kbt * np.log(p[G[:, 0] > 1e-7].sum() / p[G[:, 0] <= 0].sum())
+    print(f"  lowrank_opes dG {r['dG']:.3f} +- {r['block_se']:.3f}, exact {exact:.3f}")
+    assert abs(r["dG"] - exact) < 5 * r["block_se"] and r["kernels"] == 4

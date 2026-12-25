@@ -177,11 +177,11 @@ GOOD = {"cv_kind": [7], "cv_atoms": [-1, -1, -1, -1], "cv_pbc": [0], "term_cv": 
 
 
 @pytest.mark.parametrize("change,reason", [
-    ({"pcv_fn": [2]}, "pcv_fn must be 0 \\(switch\\) or 1 \\(drmsd\\)"),
+    ({"pcv_fn": [4]}, "pcv_fn must be 0 \\(switch\\), 1 \\(drmsd\\), 2"),
     ({"pcv_fn": [0]}, "pcv_sqrt must be 0 or 1, and 1 only with pcv_fn 1"),
     ({"pcv_sqrt": [2]}, "pcv_sqrt must be 0 or 1"),
     ({"pair_w": [0.5, 0.0]}, "drmsd reference distance \\(pair_w\\) must be > 0"),
-    ({"pcv_cut_start": [0.1], "pcv_cut_end": [0.5]}, "pcv_fn 1 takes no cutoff"),
+    ({"pcv_cut_start": [0.1], "pcv_cut_end": [0.5]}, "pcv_fn 1.* no cutoff"),
     ({"pair_share": [1]}, "pair_share cannot be used with a drmsd pair CV"),
     ({"pcv_fn": [1, 0]}, "pcv_fn / pcv_sqrt must hold one entry per pair CV"),
 ])

@@ -1,5 +1,5 @@
 """Shared fixtures. Run from the project root with the openmm_dev environment:
-    PYTHONPATH=src:<molink> python -m pytest tests/<dir> -s
+    PYTHONPATH=src:${MOLINK_DIR:-../molink} python -m pytest tests/<dir> -s
 Every test prints the compared quantities, their noise and tolerance (global rule §8 / v0.3 §11)."""
 import os
 import sys
@@ -25,7 +25,7 @@ ALA2_DATA = os.environ.get(
 )
 EPS64 = float(np.finfo(np.float64).eps)
 # scratch outputs of test runs (plumed driver files, restart dirs); OM_ES_TEST_OUT overrides it so two runs of the same
-# tests (e.g. two windows / machines) do not share directories (2026-11-20, HANDOVER_2026-11-20 §4)
+# tests (e.g. two windows / machines) do not share directories (2026-11-20)
 OUT = os.environ.get("OM_ES_TEST_OUT") or os.path.join(ROOT, "tests", "_out")
 
 

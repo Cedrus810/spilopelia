@@ -924,7 +924,7 @@ from molink.runtime import sidecar_runner as _msr  # noqa: E402
 from molink.runtime.interfaces import MethodSpec  # noqa: E402
 from molink.runtime.segment import _named_diffs, _now, _trajectory_spec  # noqa: E402,F401  (old module-level helpers)
 
-TABLE_METHODS = ("metad", "opes", "opes_explore", "pbmetad", "ves", "opes_expanded", "eabf", "composite", "lowrank_opes")  # need metad=
+TABLE_METHODS = ("metad", "opes", "opes_explore", "pbmetad", "ves", "opes_expanded", "eabf", "composite", "lowrank_opes", "opes_kernels")  # need metad=
 
 
 def _cv_identity(cv) -> dict:
@@ -1005,6 +1005,7 @@ class _BiasIdentity:
         if self.metad is not None:  # the table/extended bias (PathBMetaD, PathBEABF, ...) is part of the identity
             comps = getattr(self.metad, "components", None)
             biases += [c.spec for c in comps] if comps is not None else [self.metad.spec]
+        biases += [t.spec for t in getattr(self.bias, "kernel_tables", ())]   # fixed tables (their arrays: api._fixed_table)
         out = {b.name: _bias_identity(b) for b in biases}
         for name, n in self.frozen.items():
             out[name] = dict(out[name], frozen_after_step=n)

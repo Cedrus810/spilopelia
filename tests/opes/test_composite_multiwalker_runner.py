@@ -180,7 +180,7 @@ def test_strict_equals_local(ala2, ref):
 
 
 @pytest.mark.gpu
-@pytest.mark.plumed   # plumed4dev + mpirun (181)
+@pytest.mark.plumed   # plumed4dev + mpirun (PLUMED host)
 def test_components_vs_plumed_walkers_mpi(ref):
     from dataclasses import replace
     from om_sampling.diagnostics.plumed_driver import metad_replay_multi, opes_replay_multi

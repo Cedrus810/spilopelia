@@ -1,0 +1,21 @@
+# OPES on 6 distances, no grid (ala2)
+#   export OM_ES_MOLINK_BUILD=<molink CUDA build>  OM_ES_MOLINK_MODULES=<dir with ost_geom_bias >= 0.8.26>
+#   python -m om_sampling.runtime.check  <this file>                     # module version, dimensions, CVs: before running
+#   python -m om_sampling.runtime.api    <this file> --outdir runs/x     # same command again = resume
+#   python -m om_sampling.analysis.opes_export runs/x                    # freeze the final bias as a kernel_table
+system: {loader: ala2}
+cvs:
+  - {name: r1x8, kind: distance, atoms: [1, 8]}
+  - {name: r1x14, kind: distance, atoms: [1, 14]}
+  - {name: r4x14, kind: distance, atoms: [4, 14]}
+  - {name: r4x16, kind: distance, atoms: [4, 16]}
+  - {name: r8x16, kind: distance, atoms: [8, 16]}
+  - {name: r10x18, kind: distance, atoms: [10, 18]}
+  - {name: r5x15, kind: distance, atoms: [5, 15]}
+  - {name: r6x18, kind: distance, atoms: [6, 18]}
+biases:
+  - {name: k, kind: opes_kernels, cvs: [r1x8, r1x14, r4x14, r4x16, r8x16, r10x18], sigma: 0.02, barrier: 15.0, pace: 100, temperature: 300.0,
+     capacity: 1024}
+sidecar: {method: opes_kernels}
+run: {steps: 50000, segment_steps: 100, checkpoint_every: 10, platform: CUDA, force_backend: molink, temperature_K: 300.0,
+      friction_per_ps: 1.0, timestep_ps: 0.002, seed: 20261222}

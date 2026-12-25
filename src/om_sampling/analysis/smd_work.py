@@ -18,7 +18,16 @@ or Hummer-Szabo; not done here). kJ/mol, kT from run.temperature_K. No conclusio
 With the forward final works W_F and the reverse final works W_R, the Crooks / Bennett acceptance-ratio estimate
 (Shirts et al., PRL 91, 140601 (2003)) solves sum_F f(M + (W_F - dF)/kT) = sum_R f(-M + (W_R + dF)/kT), f(x) =
 1 / (1 + e^x), M = ln(n_F / n_R), for dF (forward direction; bisection on the monotone difference) with a bootstrap
-standard error (runs resampled in both directions). Output "bar": {dF, dF_se, n_F, n_R}.
+standard error (runs resampled in both directions). Output "bar": {dF, dF_se, dF_ci95, n_F, n_R, ...}.
+Checks (2026-12-22, plan 12-16 ticket T140), errors: a run listed twice; a run that stops before the end of its schedule
+(its last work is not W(end)); a reverse protocol that is not the forward one backwards at every boundary (values,
+segment_steps, the other static biases, temperature). Without --reverse unfinished runs are still analysed up to the
+common length, with "complete": false.
+Diagnostics in "bar": overlap = N sum_n w_F(n) w_R(n) over the pooled works (the off-diagonal of the two-state MBAR
+overlap matrix, scaled: 1 = the distributions p_F(W) and p_R(-W) coincide, 0 = no work value is likely in both);
+ranges_overlap (do [min, max] of W_F and -W_R intersect); second_law_bounds [-<W_R>, <W_F>], between which dF lies on
+average; dissipation_mean (<W_F> + <W_R>) / 2, >= 0 on average (negative beyond noise = a sign or protocol error). With
+an overlap near 0 the BAR value rests on the tails and dF_se is too small: more replicas or a slower pull.
 
 --pmf CV --bins N [--range=lo,hi] (2026-12-16, TODOLIST 1215 H46): the unbiased free energy along CV by Hummer & Szabo
 (PNAS 98, 3658 (2001), eq. 7 with the histogram estimator): over boundaries t with Z_t = <exp(-W_t/kT)> (runs),
@@ -71,6 +80,47 @@ def work_series(cfg, names, data):
     return steps, W
 
 
+def protocol(cfg) -> dict:
+    """the pulling protocol of a run: segment_steps, last schedule step, and every static bias's parameters at each
+    boundary 0, n, ..., end."""
+    from ..spec.bias import STATIC_KINDS
+    n = int((cfg.extra.get("run") or {})["segment_steps"])
+    biases = [b for b in cfg.biases if b.kind in STATIC_KINDS]
+    end = max(int(b.update_schedule[-1]["step"]) for b in biases if b.update_schedule)
+    names = sorted({k for b in biases for k in b.global_parameters()})
+    rows = []
+    for step in range(0, end + 1, n):
+        p = {}
+        for b in biases:
+            p.update(b.global_parameters())
+            p.update(b.scheduled_values(step))
+        rows.append([p[k] for k in names])
+    return {"n": n, "end": end, "names": names, "values": np.array(rows),
+            "static": [{k: v for k, v in b.to_dict().items() if k not in ("update_schedule", "at", "kappa")} for b in biases]}
+
+
+def check_reverse(pf: dict, pr: dict, where: str) -> None:
+    """pr is pf run backwards, boundary by boundary (rounding of the linear interpolation allowed)."""
+    bad = [k for k in ("n", "end", "names", "static") if pf[k] != pr[k]]
+    if bad:
+        what = {"n": "segment_steps", "end": "length", "names": "bias parameters", "static": "static biases"}
+        raise ValueError(f"{where}: the reverse protocol differs from the forward one in {[what[k] for k in bad]}")
+    a, b = pf["values"], pr["values"][::-1]
+    if np.any(np.abs(a - b) > 1e-12 * np.maximum(1.0, np.abs(a))):
+        i, j = np.unravel_index(int(np.argmax(np.abs(a - b))), a.shape)
+        raise ValueError(f"{where}: not the forward protocol backwards: {pf['names'][j]} is {a[i, j]!r} at forward step "
+                         f"{i * pf['n']} and {b[i, j]!r} at the matching reverse step")
+
+
+def overlap(wf, wr, df: float, kt: float) -> float:
+    """the module docstring's overlap (0-1) at the BAR estimate df."""
+    w = np.concatenate([np.asarray(wf, dtype=np.float64), -np.asarray(wr, dtype=np.float64)])
+    nf, nr = len(wf), len(wr)
+    x = np.clip(-(w - df) / kt, -700, 700)
+    pf = 1.0 / (nf + nr * np.exp(x))
+    return float(len(w) * np.sum(pf * pf * np.exp(x)))
+
+
 def jarzynski(W: np.ndarray, kt: float) -> float:
     a = -W / kt
     return float(-kt * (np.log(np.mean(np.exp(a - a.max()))) + a.max()))
@@ -97,13 +147,20 @@ def bar(wf, wr, kt: float, tol: float = 1e-10) -> float:
     return 0.5 * (lo + hi)
 
 
-def final_works(run_dirs):
+def final_works(run_dirs, forward: dict | None = None):
+    """final works of complete runs; forward: the protocol they must run backwards."""
     from ..spec.config import load_config
     W, kts = [], set()
     for d in run_dirs:
         cfg = load_config(os.path.join(d, "config.resolved.yaml"))
         names, data = read_colvar(os.path.join(d, "colvar.dat"))
-        W.append(work_series(cfg, names, data)[1][-1])
+        pr = protocol(cfg)
+        if forward is not None:
+            check_reverse(forward, pr, d)
+        steps, w = work_series(cfg, names, data)
+        if steps[-1] < pr["end"]:
+            raise ValueError(f"{d}: stops at step {steps[-1]} of {pr['end']}; its final work is missing")
+        W.append(w[-1])
         kts.add(0.0083144626 * float((cfg.extra.get("run") or {})["temperature_K"]))
     return np.array(W), kts
 
@@ -133,10 +190,21 @@ def hummer_szabo(Z, W, kt, edges, u_tz):
 def run(run_dirs, bootstrap: int = 200, seed: int = 1, reverse=None, pmf_cv=None, bins=30, rng_z=None) -> dict:
     from ..spec.config import load_config
     series, kts, steps0, zs = [], set(), None, []
+    where = [os.path.realpath(d) for d in list(run_dirs) + list(reverse or [])]
+    if len(set(where)) != len(where):
+        raise ValueError(f"a run is listed twice: {sorted({d for d in where if where.count(d) > 1})}")
+    pf, short = None, []
     for d in run_dirs:
         cfg = load_config(os.path.join(d, "config.resolved.yaml"))
         names, data = read_colvar(os.path.join(d, "colvar.dat"))
         steps, W = work_series(cfg, names, data)
+        p = protocol(cfg)
+        pf = pf or p
+        if p["n"] != pf["n"] or p["end"] != pf["end"] or p["names"] != pf["names"] or p["static"] != pf["static"] \
+                or not np.array_equal(p["values"], pf["values"]):
+            raise ValueError(f"{d}: another protocol than {run_dirs[0]}")
+        if steps[-1] < p["end"]:
+            short.append((d, int(steps[-1])))
         if pmf_cv is not None:
             if pmf_cv not in names:
                 raise ValueError(f"--pmf {pmf_cv!r} not in colvar columns {names}")
@@ -161,7 +229,7 @@ def run(run_dirs, bootstrap: int = 200, seed: int = 1, reverse=None, pmf_cv=None
             row["dF_jarzynski_se"] = float(np.std([jarzynski(w[b], kt) for b in boot], ddof=1))
         out_rows.append(row)
     out = {"runs": list(run_dirs), "kT": kt, "boundaries": m, "work_final": [float(x) for x in Wm[:, -1]],
-           "series": out_rows}
+           "complete": not short, "protocol_end": pf["end"], "series": out_rows}
     if pmf_cv is not None:
         from ..bias.reference import energy
         from ..spec.bias import STATIC_KINDS
@@ -191,14 +259,22 @@ def run(run_dirs, bootstrap: int = 200, seed: int = 1, reverse=None, pmf_cv=None
             p["G_se"] = [None if not np.isfinite(v) else float(v) for v in se]
         out["pmf"] = p
     if reverse:
-        wr, kr = final_works(reverse)
+        if short:
+            raise ValueError(f"forward runs stop before step {pf['end']}: {short}; their final work is missing")
+        wr, kr = final_works(reverse, pf)
         if kr != {kt}:
             raise ValueError(f"reverse runs at a different temperature {sorted(kr)}")
         wf = Wm[:, -1]
-        b = {"dF": bar(wf, wr, kt), "n_F": int(len(wf)), "n_R": int(len(wr)), "work_reverse": wr.tolist()}
+        df = bar(wf, wr, kt)
+        b = {"dF": df, "overlap": overlap(wf, wr, df, kt),
+             "ranges_overlap": bool(wf.min() <= (-wr).max() and (-wr).min() <= wf.max()),
+             "second_law_bounds": [float(-wr.mean()), float(wf.mean())],
+             "dissipation_mean": float(0.5 * (wf.mean() + wr.mean())), "n_F": int(len(wf)), "n_R": int(len(wr)), "work_reverse": wr.tolist()}
         if bootstrap and len(wf) > 1 and len(wr) > 1:
-            b["dF_se"] = float(np.std([bar(wf[rng.integers(0, len(wf), len(wf))], wr[rng.integers(0, len(wr), len(wr))], kt)
-                                       for _ in range(bootstrap)], ddof=1))
+            bs = [bar(wf[rng.integers(0, len(wf), len(wf))], wr[rng.integers(0, len(wr), len(wr))], kt)
+                  for _ in range(bootstrap)]
+            b["dF_se"] = float(np.std(bs, ddof=1))
+            b["dF_ci95"] = [float(v) for v in np.percentile(bs, [2.5, 97.5])]
         out["bar"] = b
     return out
 

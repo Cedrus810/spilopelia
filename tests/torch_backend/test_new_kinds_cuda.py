@@ -61,6 +61,7 @@ def _specs(x):
            CVSpec("abt", "alphabeta", ((0, 1, 2, 3), (6, 7, 8, 9)), True, {"reference": [0.5, -1.0]}),   # H112
            CVSpec("cu", "custom", (), True, {"args": ["dx", "va", "mnd"],                                  # H132
                                               "func": "exp(-x^2)*cos(y) + max(x,z) - step(y-1)*sqrt(abs(z)+0.1)"}),
+           CVSpec("cs", "custom", (), True, {"args": ["mnd"], "func": "select(step(x), x, sqrt(-x))"}),   # 2026-12-23
            CVSpec("vol", "cell", (), True, {})]
     biases = [BiasSpec(f"b{c.name}", "harmonic", (c.name,), {"kappa": 50.0, "at": 0.1}) for c in cvs[:-1]]
     biases += [BiasSpec("lin", "linear", ("dx",), {"kappa": 3.0, "at": 0.0}),

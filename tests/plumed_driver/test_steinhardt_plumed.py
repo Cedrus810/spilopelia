@@ -1,4 +1,4 @@
-"""Steinhardt q4 / q6 (contract §1.5, docs/design_steinhardt.md V6) vs `plumed driver` (plumed4dev, 181 only: symfunc
+"""Steinhardt q4 / q6 (contract §1.5, docs/design_steinhardt.md V6) vs `plumed driver` (plumed4dev, PLUMED host only: symfunc
 is a default-off module, present there; plumed_portable lacks it, experiments/2026-11-13_steinhardt/probe_portable.log).
 
 PLUMED input: `Q<l> SPECIES=... SWITCH={CUSTOM FUNC=<the §1.1 switch in x2> R_0=1 D_MAX=cutoff NOSTRETCH}` (exactly 0

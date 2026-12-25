@@ -34,10 +34,11 @@ import sys
 import numpy as np
 
 from .committor import _in_box, _nm
+from .path_start import load_frame, record, stop
 
 
 def run(config_path, outdir, a_box, b_box, trials=100, init_shots=50, max_steps=20000, frame_every=10, pdb=None,
-        seed=1) -> dict:
+        seed=1, frames_npy=None, frame=0) -> dict:
     import openmm as mm
     import openmm.app as app
     import openmm.unit as u
@@ -62,7 +63,10 @@ def run(config_path, outdir, a_box, b_box, trials=100, init_shots=50, max_steps=
         integ = mm.LangevinMiddleIntegrator(T, ro["friction_per_ps"] / u.picosecond, ro["timestep_ps"] * u.picoseconds)
         integ.setRandomNumberSeed(ro["seed"] + h)
         ctx.append(mm.Context(job.system, integ, plat, props))
-    if pdb is not None:
+    if frames_npy is not None:
+        x, b = load_frame(frames_npy, frame)
+        pos0, box = _nm(x), (_nm(b) if b is not None else None if job.box is None else _nm(job.box))
+    elif pdb is not None:
         f = app.PDBFile(pdb)
         pos0, box = _nm(f.getPositions()), f.topology.getPeriodicBoxVectors()
     else:
@@ -119,6 +123,7 @@ def run(config_path, outdir, a_box, b_box, trials=100, init_shots=50, max_steps=
         st = json.load(open(st_path))
         rng.bit_generator.state = st["rng"]
         log, done = st["log"], st["trials_done"]
+        path_id, initial = st.get("path_id"), st.get("initial")          # None in a checkpoint from before T148
         z = np.load(path_npz)
         frames, cvl = list(z["frames"]), [list(r) for r in z["cvs"]]
         for h, c in enumerate(ctx):                      # integrator RNG state (Langevin noise) with the checkpoint
@@ -126,10 +131,11 @@ def run(config_path, outdir, a_box, b_box, trials=100, init_shots=50, max_steps=
         lines = open(paths_dat).readlines()[:st["paths_lines"]]
         open(paths_dat, "w").writelines(lines)
     else:
-        frames = None
+        frames, path_id, initial = None, -1, {"shots": []}
         p0 = np.asarray(pos0.value_in_unit(u.nanometer) if isinstance(pos0, u.Quantity) else pos0, dtype=np.float64)
         for k in range(init_shots):
             o1, o2, fr, cl, _ = shoot(p0, -1 - k)
+            initial["shots"].append({"velocity_seed": ro["seed"] + 999999 - k, "outcomes": [o1, o2], "stop": [stop(o1), stop(o2)]})
             if fr is not None:
                 frames, cvl = fr, cl
                 break
@@ -148,7 +154,7 @@ def run(config_path, outdir, a_box, b_box, trials=100, init_shots=50, max_steps=
             os.replace(os.path.join(ck, f"half{h}.chk.tmp"), os.path.join(ck, f"half{h}.chk"))
         np.savez(path_npz + ".tmp.npz", frames=np.array(frames), cvs=np.array(cvl))
         os.replace(path_npz + ".tmp.npz", path_npz)
-        st = {"rng": rng.bit_generator.state, "log": log, "trials_done": done,
+        st = {"path_id": path_id, "initial": initial, "rng": rng.bit_generator.state, "log": log, "trials_done": done,
               "paths_lines": sum(1 for _ in open(paths_dat))}
         with open(st_path + ".tmp", "w") as f:
             json.dump(st, f)
@@ -165,9 +171,11 @@ def run(config_path, outdir, a_box, b_box, trials=100, init_shots=50, max_steps=
             n_new = sum(1 for cv in cl if state_of(cv) is None)
             ok = rng.random() < min(1.0, len(interior) / max(n_new, 1))
         log.append({"trial": done, "shooting_frame": j, "shooting_point": dict(zip(names, cv0)),
-                    "outcomes": [o1, o2], "frames": None if fr is None else len(fr), "accepted": bool(ok)})
+                    "outcomes": [o1, o2], "frames": None if fr is None else len(fr), "accepted": bool(ok),
+                    "path_from": path_id, "stop": [stop(o1), stop(o2)], "velocity_seed": ro["seed"] + 1000000 + done,
+                    "integrator_seeds": [ro["seed"], ro["seed"] + 1]})
         if ok:
-            frames, cvl = fr, cl
+            frames, cvl, path_id = fr, cl, done
             with open(paths_dat, "a") as fh:
                 for jj, cv in enumerate(cvl):
                     fh.write(f"{done} {jj} " + " ".join(f"{v:.10e}" for v in cv) + "\n")
@@ -177,6 +185,7 @@ def run(config_path, outdir, a_box, b_box, trials=100, init_shots=50, max_steps=
     lens = [e["frames"] for e in acc]
     out = {"trials": len(log), "accepted": len(acc), "acceptance": len(acc) / len(log) if log else None,
            "mean_path_steps": float(np.mean(lens)) * frame_every if lens else None, "frame_every": frame_every,
+           "start_record": record(pdb, frames_npy, frame), "initial": initial,
            "log": log}
     with open(os.path.join(outdir, "tps.json"), "w") as fh:
         json.dump(out, fh, indent=1)
@@ -195,10 +204,12 @@ def main(argv=None) -> int:
     ap.add_argument("--max-steps", type=int, default=20000)
     ap.add_argument("--frame-every", type=int, default=10)
     ap.add_argument("--pdb", default=None)
+    ap.add_argument("--frames-npy", default=None, help="start from frame --frame of analysis.select_frames output")
+    ap.add_argument("--frame", type=int, default=0)
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args(argv)
     r = run(a.config, a.outdir, parse_state(a.a)[1], parse_state(a.b)[1], a.trials, a.init_shots, a.max_steps,
-            a.frame_every, a.pdb, a.seed)
+            a.frame_every, a.pdb, a.seed, a.frames_npy, a.frame)
     print(json.dumps({k: v for k, v in r.items() if k != "log"}))
     return 0
 

@@ -252,7 +252,7 @@ def plumed_input(cvs, biases, params: dict | None = None, use_pbc: bool = True, 
             line = (f"{cv.name}: {act} RESIDUES={residues} TYPE={p['type'].upper()} R_0={p['r_0']!r} "
                     f"D_0={p['d_0']!r} NN={p['nn']!r} MM={p['mm']!r}")
             if cv.kind in ("antibetarmsd", "parabetarmsd"):
-                line += f" STYLE={p['style'].upper()}"
+                line += f" STYLE={p['style']}"            # lower case: AntibetaRMSD.cpp compares style != "all" as written
                 if p.get("strands_cutoff", 0.0) > 0:
                     line += f" STRANDS_CUTOFF={p['strands_cutoff']!r}"
             lines.append(line + ("" if use_pbc and cv.pbc else " NOPBC"))
@@ -302,6 +302,8 @@ def plumed_input(cvs, biases, params: dict | None = None, use_pbc: bool = True, 
             lines.append(f"{cv.name}: COMBINE ARG={','.join(arg.get(a, a) for a in p['args'])} COEFFICIENTS={fmt(p['coefficients'])} "
                          f"PARAMETERS={fmt(p['offsets'])} POWERS={fmt(p['powers'])} PERIODIC=NO")
             continue
+        if cv.kind not in ("distance", "angle", "torsion"):      # was a bare KeyError / TypeError (2026-12-22, T149)
+            raise NotImplementedError(f"CV {cv.name}: no PLUMED translation is written for kind {cv.kind!r}")
         pbc = use_pbc and cv.pbc
         pts = [ref(e, cv.parameters.get("center", "mass"), pbc) for e in cv.atoms]
         act = {"distance": "DISTANCE", "angle": "ANGLE", "torsion": "TORSION"}[cv.kind]

@@ -15,6 +15,11 @@ boundary b includes it and is committed at b + 1. Target: {bias name: {"mu", "Q"
 frames, design_boundary_binary.md C1). State: every array, the reservoir, the counters and the RNG state, so a resume
 continues bit for bit.
 
+subspace_estimator event (2026-12-22, T151): cdiff, plus sidecar/event_direction.py watching the update samples. The frames that
+stay are made at the first update boundary at or after freeze_after (also when frame_every does not fall on it), and there the last
+of the dz directions is replaced by that of the strongest event seen (scaled so that the event stays inside the density basis); no
+event: cdiff. The state keeps the watcher and the W in use.
+
 Periodic CVs (2026-12-07, after the cos/sin toy D failed): kept as angles, never rotated (z = wrap(s)), with a periodic
 basis (NB wrapped Gaussians on [-pi, pi), width 2 pi / NB); the frames rotate the non-periodic block only; k-means
 clusters on [u_nonperiodic, cos(angles), sin(angles)].
@@ -64,6 +69,7 @@ class LowRankOPESMethod:
                 raise ValueError(f"lowrank_opes {b.name}: subspace needs non-periodic CVs only")
             self.dz = int(self.sub)
             self.est = p.get("subspace_estimator") or "cdiff"   # slow_subspace.py; cdiff = the 12-09 behaviour
+            self.ev_p = p.get("subspace_events")
             Wf = p.get("subspace_W")                            # fixed W (dz, dn) on u = s / scale: never refitted
             self.W_fixed = None if Wf is None else np.array(Wf, dtype=np.float64).reshape(self.dz, self.dn)
             self.fn, self.fp = np.arange(self.dz), np.zeros(0, dtype=int)
@@ -101,12 +107,19 @@ class LowRankOPESMethod:
         self.res_lw = np.zeros(0)
         self.nseen, self.nupd, self.fitted, self.frozen = 0, 0, False, False
         self._ph = None                                 # basis values of the reservoir per cluster frame (cache)
+        self.ev = self.W_used = self.ev_used = None
+        if self.sub is not None and self.ev_p is not None:
+            from ..event_direction import EventDirection
+            self.ev = EventDirection(self.dn, self.ev_p)
+        self.freezing = False
 
     def state(self) -> dict:
         return {"mu": self.mu.copy(), "Q": self.Q.copy(), "pi": self.pi.copy(), "w": self.w.copy(), "zed": self.zed,
                 "L": self.L, "W": self.W, "A": self.A.copy(), "B": self.B.copy(), "res_u": self.res_u.copy(),
                 "res_lw": self.res_lw.copy(), "nseen": self.nseen, "nupd": self.nupd, "fitted": self.fitted,
-                "frozen": self.frozen, "rng": self.rng.bit_generator.state}
+                "frozen": self.frozen, "rng": self.rng.bit_generator.state,
+                **({} if self.ev is None else {"events": self.ev.state(), "W_used": None if self.W_used is None else self.W_used.copy(),
+                                               "event_used": self.ev_used})}
 
     def load(self, state: dict) -> None:
         self._reset()
@@ -118,6 +131,10 @@ class LowRankOPESMethod:
         self.nseen, self.nupd = int(state["nseen"]), int(state["nupd"])
         self.fitted, self.frozen = bool(state["fitted"]), bool(state["frozen"])
         self.rng.bit_generator.state = state["rng"]
+        if self.ev is not None:
+            self.ev.load(state["events"])
+            self.W_used = None if state["W_used"] is None else np.array(state["W_used"], dtype=np.float64).reshape(self.dz, self.dn)
+            self.ev_used = state["event_used"]
 
     # ------------------------------------------------------------------------------------------------- model
     def _z(self, U):
@@ -192,6 +209,14 @@ class LowRankOPESMethod:
         dv = self.kbt * self.pref / q * dpu[0] / self.zed / self.scale
         return self.kbt * self.pref * math.log(q), [float(x) for x in dv]
 
+    def bias_values(self, x, chunk=4096) -> np.ndarray:
+        """V of frames x (n, CVs), vectorised (analysis.opes_dg); bias_and_derivatives frame by frame"""
+        U = np.asarray(x, dtype=np.float64).reshape(-1, self.dcv) / self.scale
+        if not self.fitted:
+            return np.zeros(len(U))
+        p = np.concatenate([self._density(U[a:a + chunk]) for a in range(0, len(U), chunk)]) if len(U) else np.zeros(0)
+        return self.kbt * self.pref * np.log(p / self.zed + self.eps)
+
     def _estep(self, U):
         ph, _ = self._phi(self._z(U))
         g = np.maximum(np.einsum("rjb,nrjb->nrj", self.w, ph), 1e-300)
@@ -224,7 +249,18 @@ class LowRankOPESMethod:
         """W (dz, dn) from the reservoir (design 子空间模式): the slow-subspace bus estimator (sidecar/slow_subspace.py)."""
         if self.sub is not None and self.W_fixed is not None:          # subspace_W given: the same W every frame
             return self.W_fixed.copy()
-        return slow_subspace(U, om, self.dz, self.rng, self.est)
+        if self.ev is None:
+            return slow_subspace(U, om, self.dz, self.rng, self.est)
+        W = slow_subspace(U, om, self.dz, self.rng, "cdiff")
+        e = self.ev.best() if self.freezing else None
+        if e is not None:
+            w = e["direction"]
+            # unit sd over the reservoir as the other rows; a short visit would then lie outside the density basis: keep its
+            # shift within 0.8 of the half range (12-22, ala2: a 12 ps visit in 2.3 ns lies 6 sd out)
+            W = np.vstack([W[:-1], w / max((U @ w).std() + 1e-12, e["shift"] / (0.4 * (self.c[-1] - self.c[0])))])
+            self.ev_used = [e["first"], e["last"], e["peak"]]
+        self.W_used = W.copy()
+        return W
 
     def _new_frame(self) -> None:
         self._ph = None                                                   # the frames change: rebuild on next use
@@ -310,12 +346,15 @@ class LowRankOPESMethod:
             recs.append((int(smp["step"]), s, self.bias_and_derivatives(s)[0] / self.kbt))
         for _, s, lw in recs:
             self._add_sample(s / self.scale, lw)
+            if self.ev is not None and not self.frozen:
+                self.ev.add(s / self.scale)
         step = recs[-1][0]
+        self.freezing = self.ev is not None and not self.frozen and step >= self.freeze_after
         self.nupd += 1
         if not self.fitted:
             if len(self.res_u) >= 20 * self.K:
                 self._new_frame()
-        elif not self.frozen and self.nupd % self.frame_every == 0:
+        elif not self.frozen and (self.nupd % self.frame_every == 0 or self.freezing):
             self._new_frame()
         else:
             self._mstep()
@@ -330,7 +369,7 @@ class LowRankOPESMethod:
 
     def summary(self, target: dict) -> dict:
         return {"samples": self.nseen, "updates": self.nupd, "fitted": self.fitted, "frozen": self.frozen,
-                "zed": self.zed}
+                "zed": self.zed, **({} if self.ev is None else {"events": self.ev.events, "event_used": self.ev_used})}
 
     def on_commit(self, msg: dict) -> None:
         pass

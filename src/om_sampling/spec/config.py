@@ -55,6 +55,17 @@ def config_from_dict(d: dict) -> Config:
     bnames = [b.name for b in biases]
     if len(set(bnames)) != len(bnames):
         raise ValueError(f"duplicate bias names in {bnames}")
+    from .cv import readout_only
+    byname = {c.name: c for c in cvs}
+
+    def jumps(n):
+        c = byname.get(n)
+        return [] if c is None else ([n] if readout_only(c) else [y for a in c.parameters.get("args", ()) for y in jumps(a)])
+    for b in biases:
+        bad = sorted({y for cv in b.cvs for y in jumps(cv)})
+        if bad:
+            raise ValueError(f"bias {b.name}: {bad} are readouts only (their gradient jumps where eigenvalues or ranks "
+                             "cross); bias graph_heat_trace or piv with power instead")
     for b in biases:
         missing = set(b.cvs) - set(names)
         if missing:

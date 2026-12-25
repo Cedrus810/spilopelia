@@ -1,5 +1,5 @@
 """local_q4 / local_q6 (docs/design_steinhardt.md §6, L-V3; user decision S2 = (c), 2026-11-14) vs `plumed driver`
-(plumed4dev, 181 only: symfunc is default-off; experiments/2026-11-13_steinhardt/probe_lq.log shows LOCAL_Q6 runs there).
+(plumed4dev, PLUMED host only: symfunc is default-off; verified against local probe).
 
 PLUMED input: `Q<l> SPECIES=...` and `LOCAL_Q<l> SPECIES=q<l>`, both with `SWITCH={CUSTOM FUNC=<the §1.1 switch in x2>
 R_0=1 D_MAX=cutoff NOSTRETCH}` (exactly 0 beyond the cutoff). Our CV from PLUMED's own matrices:

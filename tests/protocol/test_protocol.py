@@ -12,7 +12,7 @@ Exact checks (same inputs in the same seq order -> bitwise same float64 state, s
     a sequence hole the MD cannot replay raises SidecarError (no resync loop).
 Timing checks (lane independence): an injected delay of D = 2 s in one lane; the reply under test must come back in
 less than D / 2. Basis: without independent threads the reply would wait the full D; a local IPC round trip is
-~0.2 ms (181, measured 2026-10-16), so D / 2 leaves three orders of magnitude for scheduling noise.
+~0.2 ms (dev host, measured 2026-10-16), so D / 2 leaves three orders of magnitude for scheduling noise.
 """
 
 

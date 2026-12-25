@@ -39,6 +39,7 @@ import numpy as np
 
 from ..spec.bias import STATIC_KINDS
 from ..spec.config import dump_config, load_config
+from .integrators import set_temperature
 
 KB = 0.0083144626
 
@@ -111,7 +112,7 @@ class REMD:
                                                     ro["timestep_ps"] * u.picoseconds)
             else:
                 integ = job._mts_integrator(n_user)
-                integ.setTemperature(self.T[k] * u.kelvin)
+                set_temperature(integ, self.T[k])
             integ.setRandomNumberSeed(ro["seed"] + k)
             pk = dict(props)
             if self.devices and plat.getName() in ("CUDA", "OpenCL"):
@@ -156,7 +157,7 @@ class REMD:
                 lines = open(p).readlines()[:n]
                 open(p, "w").writelines(lines)
         for k, c in enumerate(self.ctx):                   # the slot's temperature (also after a resume)
-            c.getIntegrator().setTemperature(self.T[assign[k]] * u.kelvin)
+            set_temperature(c.getIntegrator(), self.T[assign[k]])
         head = "#! FIELDS step time_ps replica epot_kJmol " + " ".join(self.pa.cv_names) + "\n"
         files = []
         for w in range(self.K):
@@ -205,7 +206,7 @@ class REMD:
                         c = self.ctx[r]
                         v = c.getState(getVelocities=True).getVelocities(asNumpy=True)
                         c.setVelocities(v * np.sqrt(self.T[b] / self.T[a]))
-                        c.getIntegrator().setTemperature(self.T[b] * u.kelvin)
+                        set_temperature(c.getIntegrator(), self.T[b])
                     assign[i], assign[j] = w + 1, w
                     holder[w], holder[w + 1] = j, i
                     acc[w] += 1

@@ -32,6 +32,7 @@ import numpy as np
 
 from ..spec.bias import STATIC_KINDS
 from ..spec.config import load_config
+from .integrators import set_temperature
 
 KB = 0.0083144626
 
@@ -127,7 +128,7 @@ class ST:
             c.loadCheckpoint(open(os.path.join(ck, "st.chk"), "rb").read())
             lines = open(cv_path).readlines()[:st["colvar_lines"]]
             open(cv_path, "w").writelines(lines)
-        integ.setTemperature(self.T[slot] * u.kelvin)
+        set_temperature(integ, self.T[slot])
         head = "#! FIELDS step time_ps slot epot_kJmol " + " ".join(pa.cv_names) + "\n"
         fresh = not os.path.exists(cv_path)
         fh = open(cv_path, "a")
@@ -169,7 +170,7 @@ class ST:
                 if arg >= 0 or rng.random() < np.exp(arg):
                     v = c.getState(getVelocities=True).getVelocities(asNumpy=True)
                     c.setVelocities(v * np.sqrt(self.T[j] / self.T[slot]))
-                    integ.setTemperature(self.T[j] * u.kelvin)
+                    set_temperature(integ, self.T[j])
                     acc[slot] += 1
                     slot = j
             rounds += 1

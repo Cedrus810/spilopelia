@@ -56,6 +56,26 @@
  *   geomBiasKernel    as before; reads the pair CVs' s, writes their dE/ds;
  *   pairForceKernel   one warp per atom in a pair: lanes take its pairs strided (fixed), then a fixed shuffle tree;
  *                     -sum of dE/ds * +-grad, added to the forces geomBiasKernel wrote.
+ * 0.8.30 (2026-12-22, performance only, same bits): kernel-sum OPES (ok_*): the factors exp(m_t - M) of the final merge are
+ * computed by their own threads; thread 0 only adds, in the same order.
+ * 0.8.29 (2026-12-22): cv_kind 14-21, geometric CVs of spec/cv.py that had only the TorchForce leg; points are atoms or groups as
+ * for kinds 0-5, vectors minimum-imaged if cv_pbc. 14 / 15 / 16 displacement x / y / z of P1 - P0; axis_projection with
+ * u = P1 - P0, w = P2 - P0: 17 proj = w . u / |u|, 18 ext = |w - proj u / |u|| (gradient 0 at ext = 0); 19 vector_angle between
+ * P1 - P0 and P3 - P2; plane_distance (P3 - P0) . n, n = unit((P1 - P0) x (P2 - P0)): 20 signed, 21 abs (gradient 0 at 0).
+ * Kinds 0..13 unchanged. Also pcv_fn 2 = native contacts: pair_w is the distance d0 = lambda r0 (nm, > 0), pcv_r0 is beta (1/nm),
+ * term 1 / (1 + exp(beta (r - d0))) with weight 1 / (number of pairs); pcv_fn 3 = screened Coulomb: pair_w = C q_i q_j (kJ/mol nm),
+ * pcv_r0 = kappa (1/nm, >= 0), term pair_w exp(-kappa r) / r. As pcv_fn 1: no cutoff, no pair_share, padding pairs are 0.
+ * 0.8.28 (2026-12-22, performance only, same bits): hydKernel tests the solvent atoms of a warp (kHydPerWarp) against a sphere
+ * around the solute group in one pass, one per lane, and visits only those inside: SERT has 10 hydration CVs of 33781 waters x 1-21
+ * atoms, where a warp per water did nothing for 98 % of them. An atom outside is farther than r_off from every solute atom (triangle
+ * inequality for minimum-image distances), where q = 1 exactly: value 0, gradient 0, as before. No cull when the sphere (group
+ * radius + r_off) reaches half the shortest box diagonal, where the minimum-image formula need not give the nearest image.
+ * hydKernel<NT>: groups of up to 32 solute atoms use a version with 3 KB of shared memory per block instead of 25 (many more blocks at
+ * once). hyd_hot marks the solvent atoms with a gradient this time; pairForce kernels skip rows that hold nothing but slots of others.
+ * 0.8.27 (2026-12-22, plan 12-16 T145): optional ok_per [d flags]: kernel dimension j is an angle (radians, period 2 pi),
+ * its exponent term is is_kj (1 - cos(y_j - c_kj)) = 2 is_kj sin^2((y_j - c_kj) / 2) instead of 1/2 is_kj (y_j - c_kj)^2:
+ * equal for narrow kernels, smooth and periodic everywhere. Not with ok_dz (a projection has no period of its own).
+ * Without ok_per: 0.8.26 unchanged.
  * 0.8.26 (2026-12-15, asked by IBS-OPES, user chose "openmm-ES 放宽维数" for the 6D/7D mainline bias): ok_* kernel
  * dimension d (ok_cv without ok_dz, or ok_dz) 1-8 (was 1-4); table layout and formula unchanged. The per-thread G_j go
  * through lrD (64 threads x 4) in batches of 4: d <= 4 is one batch, the 0.8.25 arithmetic and order (bitwise);
@@ -447,6 +467,7 @@ struct GeomParams {                   // passed by value (CUDA >= 12.1 allows 32
     int lr_cvii[kMaxCV], lr_cvf[kMaxCV];   // per CV slot: position in the non-periodic block / angle factor (-1: none)
     double lr_scale[kMaxCV], lr_lo, lr_dc, lr_h, lr_kp, lr_eps;
     // 0.8.25: kernel-sum OPES (parameters and kernels in `table`), exclusive with table_dim, n_pb and n_lr
+    int ok_per[8], ok_anyper;        // 0.8.27: angle dimensions of the kernel sum
     int n_ok, ok_d, ok_proj, ok_cap, ok_cv[kMaxCV];   // ok_proj: y = A r + b from the table (ok_dz)
     // 0.8.16: per point k (atoms 0 .. n_unique - 1, then group points) its (CV, slot) entries c * 4 + a, CV then slot
     // ascending: entries fa_ca[fa_off[k] .. fa_off[k + 1])
@@ -595,6 +616,11 @@ struct PairParams {                   // passed by value to the pair / secondary
     int hyd_wfirst[kMaxCV + 1], hyd_lfirst[kMaxCV + 1], hyd_bfirst[kMaxCV + 1];
     double hyd_on2[kMaxCV], hyd_iw[kMaxCV];   // r_on^2, 1 / (r_off^2 - r_on^2)
     float hyd_pre2[kMaxCV];                   // 0.8.17: float prefilter (r_off + kStPreMargin)^2
+    const int* hyd_blk_s;                     // 0.8.28: device: the blocks of CVs with at most 32 solute atoms, then the others
+    const int* hyd_blk_l;
+    const int* row_hyd;                       //         device, n_rows: 1 = every entry of the row is a hydration solvent slot
+    int* hyd_hot;                             //         device scratch, n_atoms: solvent atom with a nonzero gradient; zeroed per use
+    int n_hyd_blk_s, n_hyd_blk_l;
     double box[9];
     double inv_box[3];                // 1 / box[0], 1 / box[4], 1 / box[8] (0.6.1: hydration's minimum image)
     // 0.7.0: hydration on molink's neighbor list
@@ -690,6 +716,22 @@ __global__ void pairValueKernel(const float* __restrict__ pos, const PairParams 
         f = dd * dd;
         dfdr2 = r > 0.0 ? dd / r : 0.0;              // d (r - d0)^2 / d r^2; padding pairs (r = 0, d0 = 0): 0
         w = q.cv_scale[c];
+    } else if (q.cv_fn[c] >= 2) {                     // 0.8.29: 2 native contacts, 3 screened Coulomb
+        const int i = q.pair_i[p], j = q.pair_j[p];
+        for (int k = 0; k < 3; k++) v[k] = (double) pos[3 * j + k] - (double) pos[3 * i + k];
+        if (q.cv_pbc[c]) mic(v, q.box);
+        const double r = sqrt(dot3(v, v)), b = q.cv_r02[c];
+        f = dfdr2 = 0.0;
+        if (r > 0.0 && w != 0.0) {                    // not a padding pair
+            if (q.cv_fn[c] == 2) {
+                f = 1.0 / (1.0 + exp(b * (r - w)));
+                dfdr2 = -b * f * (1.0 - f) / (2.0 * r);
+            } else {
+                f = exp(-b * r) / r;
+                dfdr2 = -(b + 1.0 / r) * f / (2.0 * r);
+            }
+        }
+        if (q.cv_fn[c] == 2) w = q.cv_scale[c];
     } else if (q.pair_share) {                        // 0.8.8: the same numbers, read from the shared evaluation
         const int u = q.pair_u[p];
         f = q.pu_f[u];
@@ -2111,7 +2153,7 @@ __device__ inline double hyd_q(const float* __restrict__ pos, const double* xi, 
 
 // 0.8.17: float prefilter (performance only), as stNearR: a pair it rejects is beyond r_off + 1e-3 nm in float, i.e.
 // beyond r_off exactly, where hyd_q returns q = 1 and dq = 0; so skipping hyd_q there gives the same numbers.
-__device__ inline bool hydNear(const float* __restrict__ pos, const PairParams& q, int ia, int ja, bool pbc, float pre2) {
+__device__ inline float hydR2(const float* __restrict__ pos, const PairParams& q, int ia, int ja, bool pbc) {
     float d[3];
     for (int a = 0; a < 3; a++) d[a] = pos[3 * ja + a] - pos[3 * ia + a];
     if (pbc) {
@@ -2122,7 +2164,11 @@ __device__ inline bool hydNear(const float* __restrict__ pos, const PairParams& 
         t = floorf(d[0] * q.finv[0] + 0.5f);
         for (int a = 0; a < 3; a++) d[a] -= q.fbox[a] * t;
     }
-    return d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < pre2;
+    return d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+}
+
+__device__ inline bool hydNear(const float* __restrict__ pos, const PairParams& q, int ia, int ja, bool pbc, float pre2) {
+    return hydR2(pos, q, ia, ja, pbc) < pre2;
 }
 
 __device__ inline double warp_prod(double v) {        // fixed tree; lane 0's product, broadcast to the warp
@@ -2132,11 +2178,12 @@ __device__ inline double warp_prod(double v) {        // fixed tree; lane 0's pr
 
 // Hydration (kind 10, 0.5.0; see the header). Block b belongs to hydration CV k = hyd_blk_k[b] and covers its solvent
 // atoms [bl * kHydPerBlock, (bl + 1) * kHydPerBlock), bl = b - hyd_bfirst[k].
-__global__ void hydKernel(const float* __restrict__ pos, const PairParams q) {
-    __shared__ double gacc[kHydWarps][32 * kHydMaxTiles][3];   // per warp: d(sum over its solvent atoms)/dx_j
-    __shared__ double tprod[kHydWarps][kHydMaxTiles];
+template <int NT>                      // 0.8.28: at most NT tiles of 32 solute atoms; blk = the blocks of such CVs
+__global__ void hydKernel(const float* __restrict__ pos, const PairParams q, const int* __restrict__ blk) {
+    __shared__ double gacc[kHydWarps][32 * NT][3];             // per warp: d(sum over its solvent atoms)/dx_j
+    __shared__ double tprod[kHydWarps][NT];
     __shared__ double vacc[kHydWarps];
-    const int b = blockIdx.x, k = q.hyd_blk_k[b], c = q.hyd_cv[k];
+    const int b = blk[blockIdx.x], k = q.hyd_blk_k[b], c = q.hyd_cv[k];
     const int wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int w0 = q.hyd_wfirst[k], nw = q.hyd_wfirst[k + 1] - w0;
     const int l0 = q.hyd_lfirst[k], nl = q.hyd_lfirst[k + 1] - l0, nt = (nl + 31) >> 5;
@@ -2149,12 +2196,31 @@ __global__ void hydKernel(const float* __restrict__ pos, const PairParams q) {
     for (int t = 0; t < nt; t++)
         for (int x = 0; x < 3; x++) gacc[wp][32 * t + lane][x] = 0.0;
     double vsum = 0.0;                                // lane 0: sum of (1 - prod) over this warp's solvent atoms
+    const int i0 = bl * kHydPerBlock + wp * kHydPerWarp;
+    unsigned inside = 0xffffffffu;                    // 0.8.28: bit r = solvent atom i0 + r may have a solute atom within r_off
+    if (!listm) {
+        float R2 = 0.0f;                              // the solute group's radius about its first atom
+        for (int t = 0; t < nt; t++)
+            if (32 * t + lane < nl) R2 = fmaxf(R2, hydR2(pos, q, L[0], L[32 * t + lane], pbc));
+        for (int h = 16; h > 0; h >>= 1) R2 = fmaxf(R2, __shfl_down_sync(kFull, R2, h));
+        const float lim = sqrtf(__shfl_sync(kFull, R2, 0)) + sqrtf(pre2) + static_cast<float>(kStPreMargin);
+        if (!pbc || lim < 0.5f * fminf(q.fbox[0], fminf(q.fbox[4], q.fbox[8]))) {
+            const bool mine = lane < kHydPerWarp && i0 + lane < nw;
+            const bool in = mine && hydR2(pos, q, L[0], q.hyd_solvent[w0 + i0 + lane], pbc) < lim * lim;
+            if (mine && !in) {                        // value 0, gradient exactly 0
+                const size_t slot = static_cast<size_t>(q.hyd_slot0) + w0 + i0 + lane;
+                for (int x = 0; x < 3; x++) q.pair_grad[3 * slot + x] = 0.0;
+            }
+            inside = __ballot_sync(kFull, in);
+        }
+    }
     for (int r = 0; r < kHydPerWarp; r++) {
-        const int i = bl * kHydPerBlock + wp * kHydPerWarp + r;   // uniform across the warp
+        const int i = i0 + r;                         // uniform across the warp
         if (i >= nw) break;
+        if (!((inside >> r) & 1u)) continue;
         const int ia = q.hyd_solvent[w0 + i];
-        unsigned m[kHydMaxTiles];                     // 0.7.0 list mode: solute j is listed with this solvent atom
-        for (int t = 0; t < kHydMaxTiles; t++) m[t] = 0xffffffffu;
+        unsigned m[NT];                               // 0.7.0 list mode: solute j is listed with this solvent atom
+        for (int t = 0; t < NT; t++) m[t] = 0xffffffffu;
         if (listm) {
             unsigned any = 0;
             for (int t = 0; t < nt; t++) {
@@ -2193,6 +2259,7 @@ __global__ void hydKernel(const float* __restrict__ pos, const PairParams q) {
             }
             continue;
         }
+        if (lane == 0) q.hyd_hot[ia] = 1;             // 0.8.28
         double gi[3] = {0.0, 0.0, 0.0};
         for (int t = 0; t < nt; t++) {
             const int j = 32 * t + lane;
@@ -2354,6 +2421,7 @@ __global__ void pairForceRow1Kernel(const PairParams q, float* __restrict__ forc
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= q.n_row1) return;
     const int r = q.row1[i];
+    if (q.n_hyd > 0 && q.row_hyd[r] && !q.hyd_hot[q.row_atom[r]]) return;   // 0.8.28: every term is zero
     double acc[3] = {0.0, 0.0, 0.0};
     const int e = q.row_start[r];
     const int p = q.ent_pair[e];
@@ -2367,6 +2435,7 @@ __global__ void pairForceKernel(const PairParams q, float* __restrict__ forces) 
     const int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;   // one warp per row
     if (w >= q.n_rowM) return;                        // whole warps leave together (blockDim is a multiple of 32)
     const int r = q.rowM[w];                          // 0.8.17: the rows with more than one entry
+    if (q.n_hyd > 0 && q.row_hyd[r] && !q.hyd_hot[q.row_atom[r]]) return;   // 0.8.28: every term is zero (whole warp)
     double acc[3] = {0.0, 0.0, 0.0};
     for (int e = q.row_start[r] + lane; e < q.row_start[r + 1]; e += 32) {
         const int p = q.ent_pair[e];
@@ -2495,6 +2564,62 @@ __global__ void geomBiasKernel(const float* __restrict__ pos, const GeomParams p
             s[c] = x[U[1]][0] - x[U[0]][0];
             g[c][1][0] = 1.0;
             g[c][0][0] = -1.0;
+        } else if (k >= 14 && k <= 16) {                  // 0.8.29: displacement component k - 14
+            double d[3];
+            vec(x, U[0], U[1], pbc, p.box, d);
+            s[c] = d[k - 14];
+            g[c][1][k - 14] = 1.0;
+            g[c][0][k - 14] = -1.0;
+        } else if (k == 17 || k == 18) {                  // 0.8.29: axis_projection proj / ext
+            double u[3], w[3], e[3];
+            vec(x, U[0], U[1], pbc, p.box, u);
+            vec(x, U[0], U[2], pbc, p.box, w);
+            const double n = sqrt(dot3(u, u)), pr = dot3(w, u) / n;
+            for (int i = 0; i < 3; i++) e[i] = w[i] - pr * u[i] / n;
+            const double ext = sqrt(dot3(e, e));
+            s[c] = k == 17 ? pr : ext;
+            for (int i = 0; i < 3; i++) {                 // e is normal to u: d proj / du = e / n, d ext / du = -(proj / n) e / ext
+                const double eh = ext > 0.0 ? e[i] / ext : 0.0;
+                const double dw = k == 17 ? u[i] / n : eh, du = k == 17 ? e[i] / n : -pr / n * eh;
+                g[c][2][i] = dw;
+                g[c][1][i] = du;
+                g[c][0][i] = -dw - du;
+            }
+        } else if (k == 19) {                             // 0.8.29: vector_angle, as the angle with two free origins
+            double r1[3], r2[3], cr[3];
+            vec(x, U[0], U[1], pbc, p.box, r1);
+            vec(x, U[2], U[3], pbc, p.box, r2);
+            cross3(r1, r2, cr);
+            const double cn = sqrt(dot3(cr, cr)), cs = dot3(r1, r2);
+            const double n1 = dot3(r1, r1), n2 = dot3(r2, r2);
+            s[c] = atan2(cn, cs);
+            for (int i = 0; i < 3; i++) {
+                const double d1 = -(r2[i] - cs * r1[i] / n1) / cn;
+                const double d2 = -(r1[i] - cs * r2[i] / n2) / cn;
+                g[c][1][i] = d1;
+                g[c][0][i] = -d1;
+                g[c][3][i] = d2;
+                g[c][2][i] = -d2;
+            }
+        } else if (k == 20 || k == 21) {                  // 0.8.29: plane_distance signed / abs
+            double r0[3], r1[3], r2[3], nv[3], h[3], g1[3], g2[3];
+            vec(x, U[0], U[1], pbc, p.box, r0);
+            vec(x, U[0], U[2], pbc, p.box, r1);
+            vec(x, U[0], U[3], pbc, p.box, r2);
+            cross3(r0, r1, nv);
+            const double L = sqrt(dot3(nv, nv)), v = dot3(r2, nv) / L;
+            const double sg = k == 20 ? 1.0 : (v > 0.0 ? 1.0 : (v < 0.0 ? -1.0 : 0.0));
+            s[c] = k == 20 ? v : fabs(v);
+            for (int i = 0; i < 3; i++) h[i] = (r2[i] - v * nv[i] / L) / L;   // dv / d(r0 x r1)
+            cross3(r1, h, g1);
+            cross3(h, r0, g2);
+            for (int i = 0; i < 3; i++) {
+                const double g3 = nv[i] / L;
+                g[c][1][i] = sg * g1[i];
+                g[c][2][i] = sg * g2[i];
+                g[c][3][i] = sg * g3;
+                g[c][0][i] = -sg * (g1[i] + g2[i] + g3);
+            }
         } else {                                          // position component k - 3
             double q[3] = {x[U[0]][0], x[U[0]][1], x[U[0]][2]};
             if (pbc) mic(q, p.box);
@@ -2742,7 +2867,29 @@ __global__ void geomBiasKernel(const float* __restrict__ pos, const GeomParams p
             for (int j = 0; j < d; j++) y[j] = s[p.ok_cv[j]];
         }
         double m = -INFINITY, S = 0.0;
-        for (int k = tid; k < n; k += nth) {
+        // 0.8.27: with angles its own loop, so that the loop below stays the 0.8.26 one (same contraction, same bits)
+        for (int k = p.ok_anyper ? tid : n; k < n; k += nth) {
+            const double* c = ker + (size_t) k * stride;
+            double a = c[2 * d], g[8];
+            for (int j = 0; j < d; j++) {
+                const double dj = y[j] - c[j];
+                if (p.ok_per[j]) {
+                    double sh, ch;
+                    sincos(0.5 * dj, &sh, &ch);
+                    a -= 2.0 * c[d + j] * sh * sh;
+                    g[j] = -2.0 * c[d + j] * sh * ch;
+                } else {
+                    a -= 0.5 * c[d + j] * dj * dj;
+                    g[j] = -c[d + j] * dj;
+                }
+            }
+            const bool top = a > m;
+            const double f = top ? exp(m - a) : exp(a - m);
+            S = top ? S * f + 1.0 : S + f;
+            for (int j = 0; j < d; j++) G[j] = top ? G[j] * f + g[j] : G[j] + f * g[j];
+            m = top ? a : m;
+        }
+        for (int k = p.ok_anyper ? n : tid; k < n; k += nth) {
             const double* c = ker + (size_t) k * stride;
             double a = c[2 * d], g[8];
             for (int j = 0; j < d; j++) {
@@ -2766,12 +2913,15 @@ __global__ void geomBiasKernel(const float* __restrict__ pos, const GeomParams p
         for (int j = 0; j < 4; j++) lrD[4 * tid + j] = j < d ? G[j] : 0.0;
         __syncthreads();                                  // n_ok is uniform over the block
         double M = -INFINITY, St = 0.0, Gt[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};   // thread 0's merge
+        for (int t = 0; t < nth; t++) M = lrG[t] > M ? lrG[t] : M;   // 0.8.30: every thread; then lrG[t] = its factor
+        __syncthreads();
+        lrG[tid] = S > 0.0 ? exp(m - M) : 0.0;
+        __syncthreads();
         if (tid == 0) {
-            for (int t = 0; t < nth; t++) M = lrG[t] > M ? lrG[t] : M;
             if (M > -INFINITY)
                 for (int t = 0; t < nth; t++) {
                     if (!(lrG[kGeomThreads + t] > 0.0)) continue;
-                    const double f = exp(lrG[t] - M);
+                    const double f = lrG[t];
                     St += lrG[kGeomThreads + t] * f;
                     for (int j = 0; j < d && j < 4; j++) Gt[j] += lrD[4 * t + j] * f;
                 }
@@ -2783,7 +2933,7 @@ __global__ void geomBiasKernel(const float* __restrict__ pos, const GeomParams p
             if (tid == 0 && M > -INFINITY)
                 for (int t = 0; t < nth; t++) {
                     if (!(lrG[kGeomThreads + t] > 0.0)) continue;
-                    const double f = exp(lrG[t] - M);
+                    const double f = lrG[t];
                     for (int j = 4; j < d; j++) Gt[j] += lrD[4 * t + j - 4] * f;
                 }
         }
@@ -3429,6 +3579,7 @@ struct GeomModule {
     std::vector<int> nl_na, nl_nb;
     int n_list_cv = 0;                    // hydration CVs in list mode
     void* d_hmask = nullptr;
+    void* d_hhot = nullptr;                   // 0.8.28: hyd_hot
     // pair CVs (kind 7): host arrays built at create, copied to the device once at the first enqueue
     PairParams q;                         // static part; device pointers set by ensure_device
     std::vector<int> h_int;               // pair_i, pair_j, pair_cv, row_atom, row_start, ent_pair, ent_sign, pcv_first, pcv_index
@@ -3437,7 +3588,7 @@ struct GeomModule {
     std::vector<double> h_msd;            // RMSD CVs: centred reference (3 per atom), align weights, displace weights
     int n_msd_atoms = 0;
     size_t hyd_gpart_len = 0;             // doubles of PairParams::hyd_gpart (0.5.0)
-    size_t off_int[40] = {0};
+    size_t off_int[43] = {0};
     int n_st_list = 0;                    // Steinhardt CVs in list mode (0.8.3)
     long long st_mask_words = 0;
     void* d_smask = nullptr;
@@ -3473,6 +3624,7 @@ struct GeomModule {
         if (d_gint) cudaFree(d_gint);
         if (d_gdbl) cudaFree(d_gdbl);
         if (d_hmask) cudaFree(d_hmask);
+        if (d_hhot) cudaFree(d_hhot);
         if (d_smask) cudaFree(d_smask);
         if (d_sfacc) cudaFree(d_sfacc);
         if (d_scsr) cudaFree(d_scsr);
@@ -3626,14 +3778,20 @@ std::string parse_pairs(const std::string& config, GeomModule* s) {
         if (qcv[k] != c || c < 0 || c >= n_cv || P.cv_kind[c] != 7) return where + "pcv_cv must index a CV of kind 7";
         if (pcv_of[c] >= 0) return where + "CV " + std::to_string(c) + " is listed twice in pcv_cv";
         pcv_of[c] = k;
-        if (!(qfn[k] == 0 || qfn[k] == 1)) return where + "pcv_fn must be 0 (switch) or 1 (drmsd)";
+        if (!(qfn[k] == 0 || qfn[k] == 1 || qfn[k] == 2 || qfn[k] == 3))
+            return where + "pcv_fn must be 0 (switch), 1 (drmsd), 2 (native contacts) or 3 (screened Coulomb)";
         if (!(qsqrt[k] == 0 || qsqrt[k] == 1) || (qsqrt[k] == 1 && qfn[k] != 1))
             return where + "pcv_sqrt must be 0 or 1, and 1 only with pcv_fn 1";
         Q.cv_fn[c] = static_cast<int>(qfn[k]);
         P.cv_sqrt[c] = static_cast<unsigned char>(qsqrt[k]);
         Q.cv_pbc[c] = P.cv_pbc[c];
-        if (qfn[k] == 1) {                            // 0.8.20 drmsd: no switch parameters; scale set from the pairs
-            if (qcs[k] != 0 || qce[k] != 0) return where + "pcv_fn 1 takes no cutoff (pcv_cut_start / end 0)";
+        if (qfn[k] != 0) {                            // 0.8.20 drmsd: no switch parameters; scale set from the pairs
+            if (qcs[k] != 0 || qce[k] != 0) return where + "pcv_fn 1, 2, 3 take no cutoff (pcv_cut_start / end 0)";
+            if (qfn[k] >= 2) {                        // 0.8.29: beta / kappa
+                if (!(std::isfinite(qr0[k]) && (qr0[k] > 0 || (qfn[k] == 3 && qr0[k] == 0))))
+                    return where + "pcv_fn 2 needs pcv_r0 = beta > 0, pcv_fn 3 pcv_r0 = kappa >= 0";
+                Q.cv_r02[c] = qr0[k];
+            }
             continue;
         }
         if (!(std::isfinite(qr0[k]) && qr0[k] > 0)) return where + "r0 must be finite and > 0";
@@ -4149,12 +4307,12 @@ std::string parse_pairs(const std::string& config, GeomModule* s) {
         if (a == b) return where + "self pair (" + std::to_string(a) + ", " + std::to_string(a) + ")";
         if (pc[p] != c || c < 0 || c >= n_cv || P.cv_kind[c] != 7) return where + "pair_cv must index a CV of kind 7";
         if (!std::isfinite(pw[p])) return where + "pair_w must be finite";
-        if (Q.cv_fn[c] == 1 && !(pw[p] > 0)) return where + "drmsd reference distance (pair_w) must be > 0";
-        if (Q.cv_fn[c] == 1) Q.cv_scale[c] += 1.0;   // count; inverted below
+        if ((Q.cv_fn[c] == 1 || Q.cv_fn[c] == 2) && !(pw[p] > 0)) return where + "drmsd reference distance (pair_w) must be > 0";
+        if (Q.cv_fn[c] == 1 || Q.cv_fn[c] == 2) Q.cv_scale[c] += 1.0;   // count; inverted below
         prs.push_back({static_cast<int>(std::min(a, b)), static_cast<int>(std::max(a, b)), c, pw[p]});
     }
     for (int c = 0; c < n_cv; c++)                     // 0.8.20: drmsd weight 1 / N
-        if (Q.cv_fn[c] == 1) {
+        if (Q.cv_fn[c] == 1 || Q.cv_fn[c] == 2) {
             if (Q.cv_scale[c] == 0) return "drmsd CV " + std::to_string(c) + " has no pairs";
             Q.cv_scale[c] = 1.0 / Q.cv_scale[c];
         }
@@ -4338,7 +4496,7 @@ std::string parse_pairs(const std::string& config, GeomModule* s) {
         return "pair_share must be [0] or [1]";
     Q.pair_share = (pshare.size() == 1 && pshare[0] == 1 && np > 0) ? 1 : 0;
     for (int c = 0; c < n_cv; c++)
-        if (Q.pair_share && Q.cv_fn[c] == 1) return "pair_share cannot be used with a drmsd pair CV (pcv_fn 1)";
+        if (Q.pair_share && Q.cv_fn[c] != 0) return "pair_share cannot be used with a drmsd pair CV (pcv_fn 1, 2, 3)";
     {
         std::vector<int> a_u, u_i, u_j, u_c;
         if (Q.pair_share) {
@@ -4366,6 +4524,19 @@ std::string parse_pairs(const std::string& config, GeomModule* s) {
     }
     put(38, row1);                                    // 0.8.17
     put(39, rowM);
+    {                                                 // 0.8.28
+        std::vector<int> bs, bl, rh(row_atom.size(), 1);
+        for (int b = 0; b < h_nblk; b++)
+            (Q.hyd_lfirst[h_blk_k[b] + 1] - Q.hyd_lfirst[h_blk_k[b]] <= 32 ? bs : bl).push_back(b);
+        for (size_t r = 0; r + 1 < row_start.size(); r++)
+            for (int e = row_start[r]; e < row_start[r + 1]; e++)
+                if (ent[e].slot < hyd_slot0 || ent[e].slot >= hyd_slot0 + h_wpos) rh[r] = 0;
+        put(40, bs);
+        put(41, bl);
+        put(42, rh);
+        Q.n_hyd_blk_s = static_cast<int>(bs.size());
+        Q.n_hyd_blk_l = static_cast<int>(bl.size());
+    }
     Q.n_row1 = static_cast<int>(row1.size());
     Q.n_rowM = static_cast<int>(rowM.size());
     s->h_ss_ref = ss_ref;
@@ -4476,6 +4647,14 @@ std::string ensure_device(GeomModule* s, cudaStream_t cs) {
     Q.st_map = I + s->off_int[33];
     Q.row1 = I + s->off_int[38];                      // 0.8.17
     Q.rowM = I + s->off_int[39];
+    Q.hyd_blk_s = I + s->off_int[40];                 // 0.8.28
+    Q.hyd_blk_l = I + s->off_int[41];
+    Q.row_hyd = I + s->off_int[42];
+    if (Q.n_hyd > 0) {
+        cudaError_t e6 = cudaMalloc(&s->d_hhot, static_cast<size_t>(s->n_atoms) * sizeof(int));
+        if (e6 != cudaSuccess) return std::string("CUDA allocation of the hydration atom flags: ") + cudaGetErrorString(e6);
+        Q.hyd_hot = static_cast<int*>(s->d_hhot);
+    }
     Q.pair_u = I + s->off_int[34];                    // 0.8.8 (S2)
     Q.pu_i = I + s->off_int[35];
     Q.pu_j = I + s->off_int[36];
@@ -4677,7 +4856,7 @@ std::string parse_create(const std::string& json, GeomModule* s) {
     std::vector<double> tbsrc, oscale, oeps, ocut2, ovac, ocap, ox, odx, on; // 0.8.22 OPES table from kernels
     std::vector<double> lrcv, lrper, lrscale, lrrank, lrcl, lrbasis, lrkp, lreps;   // 0.8.23 lowrank_opes
     std::vector<double> lrdz;                                                        // 0.8.24 subspace mode
-    std::vector<double> okcv, okcap, okdz;                                           // 0.8.25 kernel-sum OPES
+    std::vector<double> okcv, okcap, okdz, okper;                                           // 0.8.25 kernel-sum OPES
     const char* keys[] = {"cv_kind", "cv_atoms", "cv_pbc", "term_cv", "term_kind", "term_exp", "term_eps",
                           "term_offset", "term_period", "term_kappa", "term_at", "spring_a", "spring_b",
                           "spring_kappa", "spring_period", "table_cv", "table_min", "table_max", "table_n",
@@ -4685,12 +4864,12 @@ std::string parse_create(const std::string& json, GeomModule* s) {
                           "pb_periodic", "pb_lo", "pb_hi", "pb_kbt", "table_fit", "table_seq", "table_x",
                           "table_src", "opes_scale", "opes_eps", "opes_cut2", "opes_vac", "opes_cap", "opes_x",
                           "opes_dx", "opes_n", "lr_cv", "lr_per", "lr_scale", "lr_rank", "lr_clusters", "lr_basis",
-                          "lr_kp", "lr_eps", "lr_dz", "ok_cv", "ok_cap", "ok_dz"};
+                          "lr_kp", "lr_eps", "lr_dz", "ok_cv", "ok_cap", "ok_dz", "ok_per"};
     std::vector<double>* lists[] = {&kind, &atoms, &pbc, &tcv, &tkind, &texp, &teps, &toff, &tper, &tk, &ta,
                                     &sa, &sb, &sk, &sper, &tbcv, &tbmin, &tbmax, &tbn, &tbper, &tblo, &tbhi,
                                     &pbcv, &pbn, &pbmin, &pbmax, &pbper, &pblo, &pbhi, &pbkbt, &tbfit, &tbseq, &tbx,
                                     &tbsrc, &oscale, &oeps, &ocut2, &ovac, &ocap, &ox, &odx, &on, &lrcv, &lrper,
-                                    &lrscale, &lrrank, &lrcl, &lrbasis, &lrkp, &lreps, &lrdz, &okcv, &okcap, &okdz};
+                                    &lrscale, &lrrank, &lrcl, &lrbasis, &lrkp, &lreps, &lrdz, &okcv, &okcap, &okdz, &okper};
     static_assert(sizeof(keys) / sizeof(keys[0]) == sizeof(lists) / sizeof(lists[0]), "keys / lists");
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         std::string pr = i < 3 ? number_list(config, keys[i], *lists[i]) : optional_list(config, keys[i], *lists[i]);
@@ -4733,12 +4912,13 @@ std::string parse_create(const std::string& json, GeomModule* s) {
         if (cgrp.empty()) cgrp.assign(4 * static_cast<size_t>(n_cv), -1.0);
     }
     std::vector<int> uniq;
-    const int need[14] = {2, 3, 4, 1, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0};
+    const int need[22] = {2, 3, 4, 1, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 3, 3, 4, 4, 4};
     for (int c = 0; c < n_cv; c++) {
         const int k = static_cast<int>(kind[c]);
-        if (kind[c] != k || k < 0 || k > 13)
-            return "cv_kind must be 0..13 (distance, angle, torsion, position x/y/z, xdiff, pair sum, secondary structure, "
-                   "rmsd, hydration, combine, pathmsd, steinhardt)";
+        if (kind[c] != k || k < 0 || k > 21)
+            return "cv_kind must be 0..21 (distance, angle, torsion, position x/y/z, xdiff, pair sum, secondary structure, "
+                   "rmsd, hydration, combine, pathmsd, steinhardt, displacement x/y/z, axis projection proj/ext, vector angle, "
+                   "plane distance signed/abs)";
         P.cv_kind[c] = k;
         P.cv_pbc[c] = pbc[c] != 0 ? 1 : 0;
         s->any_pbc = s->any_pbc || P.cv_pbc[c];
@@ -4751,7 +4931,7 @@ std::string parse_create(const std::string& json, GeomModule* s) {
             }
             if (gv != -1) {                               // group point (0.6.0)
                 const long g = static_cast<long>(gv);
-                if (k > 5) return "CV " + std::to_string(c) + ": group points only for distance / angle / torsion / position";
+                if (k > 5 && k < 14) return "CV " + std::to_string(c) + ": group points only for distance / angle / torsion / position and kinds 14-21";
                 if (av != -1) return "CV " + std::to_string(c) + ": a slot has either an atom or a group (cv_atoms -1)";
                 if (gv != g || g < 0 || g >= P.n_grp)
                     return "CV " + std::to_string(c) + ": cv_grp must index a group (" + std::to_string(P.n_grp) + " groups)";
@@ -5158,6 +5338,11 @@ std::string parse_create(const std::string& json, GeomModule* s) {
         }
         if (n_ok > kMaxCV) return "ok_cv: at most " + std::to_string(kMaxCV) + " CVs";
         P.ok_d = d;
+        if (!okper.empty() && (P.ok_proj || static_cast<int>(okper.size()) != d))
+            return "ok_per: one flag per kernel dimension, not together with ok_dz";
+        for (int j = 0; j < 8; j++) P.ok_per[j] = j < static_cast<int>(okper.size()) && okper[j] != 0.0 ? 1 : 0;
+        P.ok_anyper = 0;
+        for (int j = 0; j < 8; j++) P.ok_anyper |= P.ok_per[j];
         for (int j = 0; j < n_ok; j++) {
             const int c = static_cast<int>(okcv[j]);
             if (okcv[j] != c || c < 0 || c >= n_cv) return "ok_cv out of range";
@@ -5168,8 +5353,8 @@ std::string parse_create(const std::string& json, GeomModule* s) {
             return "ok_cap: one integer in 1 .. 4194304 (kernel capacity)";
         P.ok_cap = cap;
         s->table_len = 4 + (P.ok_proj ? static_cast<size_t>(d) * n_ok + d : 0) + static_cast<size_t>(cap) * (2 * d + 1);
-    } else if (!okcap.empty() || !okdz.empty()) {
-        return "ok_cap / ok_dz without ok_cv";
+    } else if (!okcap.empty() || !okdz.empty() || !okper.empty()) {
+        return "ok_cap / ok_dz / ok_per without ok_cv";
     }
     P.use_box = s->any_pbc ? 1 : 0;
     // 0.7.0: the runtime's neighbor lists ("neighbor_lists": [{"name", "n_a", "n_b", "d_max"}, ...], top level)
@@ -5241,7 +5426,7 @@ molink_status molink_module_create(const molink_manifest_desc* desc, molink_modu
         delete s;
         return MOLINK_ERR_INVALID_ARG;
     }
-    s->describe_json = "{\"name\":\"ost_geom_bias\",\"version\":\"0.8.26\",\"variant\":\"native_cuda\",\"abi\":\"0.1\","
+    s->describe_json = "{\"name\":\"ost_geom_bias\",\"version\":\"0.8.30\",\"variant\":\"native_cuda\",\"abi\":\"0.1\","
                        "\"n_atoms\":" + std::to_string(s->n_atoms) + ",\"n_cv\":" + std::to_string(s->p.n_cv) +
                        ",\"n_terms\":" + std::to_string(s->p.n_terms) + ",\"n_globals\":" +
                        std::to_string(s->global_names.size()) + ",\"pbc\":" + (s->any_pbc ? "true" : "false") + ",\"n_springs\":" +
@@ -5483,7 +5668,9 @@ molink_status molink_module_enqueue(molink_module* m, molink_stream stream, cons
                         if (Q.hyd_list[k] >= 0) hydMaskKernel<<<grid > 0 ? grid : 1, 256, 0, sb[1]>>>(Q, k);
                 }
                 if (Q.n_hyd > 0) {
-                    hydKernel<<<Q.hyd_nblk, 32 * kHydWarps, 0, sb[1]>>>(pos, Q);
+                    cudaMemsetAsync(Q.hyd_hot, 0, static_cast<size_t>(Q.n_atoms) * sizeof(int), sb[1]);      // 0.8.28
+                    if (Q.n_hyd_blk_s > 0) hydKernel<1><<<Q.n_hyd_blk_s, 32 * kHydWarps, 0, sb[1]>>>(pos, Q, Q.hyd_blk_s);
+                    if (Q.n_hyd_blk_l > 0) hydKernel<kHydMaxTiles><<<Q.n_hyd_blk_l, 32 * kHydWarps, 0, sb[1]>>>(pos, Q, Q.hyd_blk_l);
                     hydSoluteKernel<<<(Q.hyd_ltot + 3) / 4, 128, 0, sb[1]>>>(Q);   // 4 warps = 4 solute atoms per block
                 }
                 const cudaStream_t cs_main = cs;               // 0.8.17: the Steinhardt chain below runs on sb[2]

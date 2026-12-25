@@ -1,8 +1,8 @@
 # 高维偏置探索报告（2026-12-06 至 12-07）
 
-整理日期：2026-12-07。用户原话："可以整理整理写成文档"。
+整理日期：2026-12-07。
 
-本文汇总两天里围绕"高维（d ≥ 4）自适应偏置"做的全部 toy 实验，以及由此得到的取舍。逐条数据与脚本在各实验目录的 `RESULTS.md`；方法设计在 [`design_lowrank_opes.md`](design_lowrank_opes.md)。所有实验都在 181 CPU 上跑解析势，用过阻尼 Langevin（③ 的第二轮另用欠阻尼），没有 GPU 计时，也没有真实分子体系。
+本文汇总两天里围绕"高维（d ≥ 4）自适应偏置"做的全部 toy 实验，以及由此得到的取舍。逐条数据与脚本在各实验目录的 `RESULTS.md`；方法设计在 [`design_lowrank_opes.md`](design_lowrank_opes.md)。所有实验都在 CPU host 上跑解析势，用过阻尼 Langevin（③ 的第二轮另用欠阻尼），没有 GPU 计时，也没有真实分子体系。
 
 ## 0. 结论
 
@@ -13,8 +13,8 @@
 
 ## 1. 来由
 
-- 2026-12-06：用户让看 v2 设计。`SPILOPELIA_2.0_PLAN_2026-12-06.md`（非本窗口所写）的 Pillar 2 计划做"Grid-Free 高维 GPU-OPES"：在线沉积、各向同性核、直接求和，覆盖 4–8 维。本窗口评审时说"风险在科学上，不在算力上"，用户回"试试"。
-- 2026-12-07：用户指出"不对哦 <home>/ibs-opes 项目里他就可以左"，随后两次贴入另一份方案（低秩 CP / Tensor-Train、SMC 克隆、非可逆旋度；旋正、流式 EM、欠阻尼旋度），每次都说"跑"或直接贴入。最后说"可以写 设计 写上去"，以及本文的"整理"。
+- 2026-12-06：评审 v2 设计时，`SPILOPELIA_2.0_PLAN_2026-12-06.md` 的 Pillar 2 计划做"Grid-Free 高维 GPU-OPES"（在线沉积、各向同性核、直接求和，覆盖 4–8 维）；经评估科学风险大于算力风险后启动 toy 实验验证。
+- 2026-12-07：围绕高维自适应偏置补测低秩 CP / 局域坐标架、非平衡开关加 SMC 克隆、以及非可逆旋度三个方向（方法设计见 `design_lowrank_opes.md`，相关参考项目 `<home>/ibs-opes`）。
 
 ## 2. 实验总览
 
@@ -126,7 +126,7 @@ SMC 设置：约束 K = 500，64 个粒子，100 个阶段，每条开关约 1.5
 
 ## 6. 对 2.0 PLAN 的意见
 
-`SPILOPELIA_2.0_PLAN_2026-12-06.md` 不是本窗口写的，2026-12-07 10:31 已由别的窗口按前两轮结果改过 Pillar 2 和 §6。按规则本窗口不改它，只报告：
+`SPILOPELIA_2.0_PLAN_2026-12-06.md` 已于 2026-12-07 10:31 按前两轮结果更新 Pillar 2 和 §6，以下仅列出仍待对齐的评审建议：
 
 1. **M2 的验收门。** "R=8 离散压进 ≤ 1.0 kJ/mol"比同预算下 OPES 自己的噪声（1.00）还紧，应改为与 OPES 做统计比较。
 2. **"5090 单步开销 < 5 µs"** 是估算，没有实测。
@@ -151,13 +151,13 @@ SMC 设置：约束 K = 500，64 个粒子，100 个阶段，每条开关约 1.5
 | `experiments/2026-12-07_lowrank_bias/run_lowrank.py` | E2、E5、E7。方法 `opes_iso`、`opes_aniso`、`pbmetad`、`cp`（批量）、`cps`（流式）、`cpr`（全局旋正）、`cpl`（局域）；秩用 `CP_RANK` 设，簇数用 `CP_K`，冻结步用 `CP_FREEZE` |
 | `experiments/2026-12-07_lowrank_bias/run_smc.py` | E3 |
 | `experiments/2026-12-07_lowrank_bias/run_curl.py`、`run_ud.py` | E4、E6 |
-| `experiments/2026-12-07_lowrank_bias/run_*.sh` | 批处理（每批 ≤ 40 个单线程进程，181 有 40 个物理核） |
+| `experiments/2026-12-07_lowrank_bias/run_*.sh` | 批处理（每批 ≤ 40 个单线程进程，CPU host 有 40 个物理核） |
 | `experiments/2026-12-07_lowrank_bias/summary*.txt`、`out*/` | 汇总与逐条 JSON |
 | `experiments/2026-12-07_lowrank_bias/RESULTS.md` | 三轮的完整实验记录 |
 
 ## 附录 B. 复现
 
-环境：`openmm_dev`。`PYTHONPATH=<repo>/src:<molink>`，`OMP_NUM_THREADS=1`。示例：
+环境：`openmm_dev`。`PYTHONPATH=$PWD/src:${MOLINK_DIR:-<molink>}`，`OMP_NUM_THREADS=1`。示例：
 
 ```bash
 cd experiments/2026-12-07_lowrank_bias

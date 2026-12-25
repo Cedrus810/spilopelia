@@ -1,4 +1,4 @@
-"""Static checks for project rules that used to live only as prose (local project notes "项目约定", OpenMM_ES_Plan_v0.3 §4.3 / §6.1,
+"""Static checks for project rules (OpenMM_ES_Plan_v0.3 §4.3 / §6.1,
 physics_contract §1.2). Pure stdlib AST scan of src/ (and examples/ for the /tmp rule): comments and docstrings are ignored,
 nothing is imported, runs in well under a second. Doc audit 2026-12-07."""
 import ast
@@ -154,7 +154,7 @@ def test_no_pubsub_sockets():
 
 
 def test_no_placeholder_backends():
-    """No empty JAX or PythonTorchForce scaffolding ahead of need (local project notes 项目约定)."""
+    """No empty JAX or PythonTorchForce scaffolding ahead of need."""
     hits = []
     for p in _py_files(PKG):
         tree = _parse(p)

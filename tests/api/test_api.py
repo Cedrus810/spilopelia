@@ -1,6 +1,6 @@
 """api.Job acceptance, CPU parts (v1 tooling acceptance V-T1 tamper matrix, V-T4 provenance contents, and the CPU
 share of V-T2 one-entry-three-systems; docs/design_v1_tool.md §6; delivery report
-docs/DELIVERY_2026-10-27_v1_tool.md). ala2 smokes and the PLUMED/GPU acceptance (A1/A2) stay on 181.
+docs/DELIVERY_2026-10-27_v1_tool.md). ala2 smokes and the PLUMED/GPU acceptance (A1/A2) run on the dev host.
 
 System: three particles on the Reference platform (particle 0 anchored), CVs d1 = distance(0, 1) and
 d2 = distance(1, 2), harmonic on d1 + upper wall on d2. Reference is deterministic, so the unchanged-resume case is
